@@ -66,6 +66,7 @@ stages:
     variables:
       producerTrivyArtifact: $[ stageDependencies.Build.Linux_Prometheus_Collector.outputs['sreTrivy.artifactName'] ]
       producerTrivyScan: $(Agent.TempDirectory)/producer-trivy-$(Build.BuildId)-$(System.JobId)
+      candidateImageTag: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
       baselineCollectorImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:195b238b026fcf7cfef5fddf66d4ea8b305ad093d99171b3079089a665030324
       scanEvidence: $(Agent.TempDirectory)/vulnerability-scan-$(Build.BuildId)-$(System.JobId)
       scanTools: $(Agent.TempDirectory)/vulnerability-scan-tools-$(Build.BuildId)-$(System.JobId)
@@ -109,6 +110,54 @@ stages:
         SCAN_EVIDENCE: $(scanEvidence)
         SCAN_TOOLS: $(scanTools)
         BASELINE_IMAGE: $(baselineCollectorImage)
+    - bash: |
+        set -u
+        inventory="$SCAN_EVIDENCE/native-inventory"
+        mkdir -p "$inventory"
+        printf '{}\n' > "$inventory/empty.yaml"
+        : > "$inventory/empty.ignore"
+        blocked() {
+          "$PYTHON" -c 'import json,sys; print("NATIVE_ADVISORY_REPORT "+json.dumps({"image":sys.argv[1],"platform":sys.argv[2],"verdict":"BLOCKED","gap":sys.argv[3]},separators=(",",":")))' \
+            "$2" "$1" "$3"
+        }
+        scan_native() {
+          local platform="$1" image="$2" result="$inventory/${platform//\//-}.json"
+          if [[ -z "$image" ]]; then
+            blocked "$platform" unavailable "candidate image digest unavailable"
+            return
+          fi
+          if ! "$PYTHON" -c 'import os,subprocess,sys; env={k:v for k,v in os.environ.items() if not k.upper().startswith("TRIVY_") or k.upper() in {"TRIVY_DB_REPOSITORY","TRIVY_JAVA_DB_REPOSITORY"} }; p=subprocess.run(sys.argv[1:],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); sys.exit(p.returncode)' \
+            "$SCAN_TOOLS/trivy" --config "$inventory/empty.yaml" --cache-dir "$PRODUCER_TRIVY_SCAN/cache" \
+            image --image-src remote --platform "$platform" --scanners vuln --list-all-pkgs \
+            --ignorefile "$inventory/empty.ignore" --ignore-unfixed --severity HIGH,CRITICAL,MEDIUM \
+            --format json --exit-code 0 --no-progress --timeout 20m --skip-db-update \
+            --output "$result" "$image"; then
+            blocked "$platform" "$image" "full Trivy package inventory unavailable"
+          elif ! PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
+            "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/native_advisories.py" \
+            --image "$image" --platform "$platform" --trivy-result "$result"; then
+            echo "##vso[task.logissue type=warning]Native advisory reporter failed for $platform"
+            blocked "$platform" "$image" "native advisory report unavailable"
+          fi
+        }
+        candidate_image="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["requestedRef"])' "$PRODUCER_TRIVY_SCAN/trivy/metadata.json" 2>/dev/null || true)"
+        scan_native linux/amd64 "$candidate_image"
+        arm64_image=""
+        if [[ -n "$candidate_image" ]]; then
+          arm64_image="$(PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
+            "$PYTHON" -c 'from scan_trivy import resolve_tag; import sys; images=resolve_tag("collector",sys.argv[1]); amd64=[x["ref"] for x in images if x["os"]=="linux" and x["arch"]=="amd64"]; arm64=[x["ref"] for x in images if x["os"]=="linux" and x["arch"]=="arm64"]; assert len(amd64)==len(arm64)==1 and amd64[0]==sys.argv[2]; print(arm64[0])' \
+            "$CANDIDATE_IMAGE_TAG" "$candidate_image" 2>/dev/null || true)"
+        fi
+        scan_native linux/arm64 "$arm64_image"
+      displayName: Report native advisory coverage for Linux images
+      condition: succeededOrFailed()
+      continueOnError: true
+      env:
+        CANDIDATE_IMAGE_TAG: $(candidateImageTag)
+        PRODUCER_TRIVY_SCAN: $(producerTrivyScan)
+        PYTHON: python3
+        SCAN_EVIDENCE: $(scanEvidence)
+        SCAN_TOOLS: $(scanTools)
     - bash: |
         set -euo pipefail
         PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
@@ -187,6 +236,33 @@ stages:
         WINDOWS_RELEASE: $(windowsRelease)
         SCAN_PUBLICATION: $(windowsPublication)
         SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+    - powershell: |
+        $ErrorActionPreference = 'Continue'
+        $env:PYTHONPATH = "$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\scan"
+        $resolve = 'from scan_trivy import resolve_tag; import sys; build={"2019":"17763","2022":"20348"}[sys.argv[2]]; images=[x["ref"] for x in resolve_tag("collector",sys.argv[1]) if x["os"]=="windows" and x["arch"]=="amd64" and x["osVersion"].startswith("10.0."+build+".")]; assert len(images)==1; print(images[0])'
+        $image = & python -c $resolve $env:WINDOWS_MANIFEST_DIGEST $env:WINDOWS_RELEASE
+        if ($LASTEXITCODE -ne 0 -or !$image) {
+          $report = @{ image = $env:WINDOWS_MANIFEST_DIGEST; platform = 'windows/amd64'; verdict = 'BLOCKED'; gap = 'candidate Windows child digest unavailable' } | ConvertTo-Json -Compress
+          Write-Host "NATIVE_ADVISORY_REPORT $report"
+          exit 0
+        }
+        & docker pull $image
+        $localId = 'unavailable'
+        if ($LASTEXITCODE -eq 0) {
+          $localId = & docker image inspect --format '{{.Id}}' $image
+          if ($LASTEXITCODE -ne 0) { $localId = 'unavailable' }
+        }
+        & python -B "$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\scan\native_advisories.py" `
+          --image $image --platform windows/amd64 --windows-local-id $localId
+        if ($LASTEXITCODE -ne 0) {
+          Write-Host "##vso[task.logissue type=warning]Native Windows advisory reporter failed"
+        }
+        exit 0
+      displayName: Report native advisory coverage for Windows images
+      condition: succeededOrFailed()
+      env:
+        WINDOWS_MANIFEST_DIGEST: $(WINDOWS_MANIFEST_DIGEST)
+        WINDOWS_RELEASE: $(windowsRelease)
 
 - ${{ each scenario in split(parameters.scenarios, ',') }}:
   - stage: Scenario_${{ replace(scenario, '-', '_') }}
