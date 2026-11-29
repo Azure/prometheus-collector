@@ -8,13 +8,12 @@ from pathlib import Path
 import runpy
 import shutil
 import subprocess
+import sys
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import yaml
-
-from filter_evidence import stage
 import scan_qualys
 import scan_trivy
 from scan_trivy import compare, main, print_comparison, scan_published_image
@@ -27,6 +26,7 @@ def test_published_image_scan_retains_the_selected_child(tmp_path):
     ]
     image = "containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector/images:tag"
     output = tmp_path / "artifact"
+    raw_outputs = []
 
     def fake_trivy(command, **kwargs):
         if "--version" in command:
@@ -44,11 +44,17 @@ def test_published_image_scan_retains_the_selected_child(tmp_path):
         assert kwargs["env"]["TRIVY_JAVA_DB_REPOSITORY"] == "java-mirror"
         assert "TRIVY_SECRET_CONFIG" not in kwargs["env"]
         result = Path(command[command.index("--output") + 1])
+        assert output not in result.parents
+        raw_outputs.append(result)
         result.parent.mkdir(parents=True, exist_ok=True)
+        kwargs["stdout"].write("secret match: trivy-secret-value\n")
         result.write_text(json.dumps({
             "Metadata": {
                 "RepoDigests": [images[0]["ref"]],
-                "ImageConfig": {"os": "linux", "architecture": "amd64"},
+                "ImageConfig": {
+                    "os": "linux", "architecture": "amd64",
+                    "config": {"Env": ["PASSWORD=trivy-config-secret"]},
+                },
                 "OS": {"Family": "alpine", "Name": "3.20"},
             },
             "Results": [{
@@ -57,6 +63,12 @@ def test_published_image_scan_retains_the_selected_child(tmp_path):
                 "Type": "alpine",
                 "Packages": [],
                 "Vulnerabilities": [],
+            }, {
+                "Target": "secret-file",
+                "Class": "secret",
+                "Type": "secret",
+                "Secrets": [{"Match": "trivy-secret-value",
+                             "Code": {"Lines": [{"Content": "password=trivy-secret-value"}]}}],
             }],
         }))
         database = Path(command[command.index("--cache-dir") + 1]) / "db"
@@ -75,13 +87,23 @@ def test_published_image_scan_retains_the_selected_child(tmp_path):
 
     resolve_tag.assert_called_once_with("collector", "tag")
     assert trivy.call_count == 3
-    result = json.loads((output / "trivy" / "result.json").read_text())
+    assert len(raw_outputs) == 1 and not raw_outputs[0].exists()
+    result_path = output / "trivy" / "result.json"
+    report_text = result_path.read_text()
+    result = json.loads(report_text)
     assert result["Metadata"]["RepoDigests"] == [images[0]["ref"]]
+    assert result["Metadata"]["ImageConfig"] == {"os": "linux", "architecture": "amd64"}
+    assert all(item.get("Class") != "secret" for item in result["Results"])
+    assert "trivy-secret-value" not in report_text
+    assert "trivy-config-secret" not in report_text
+    assert not (output / "trivy" / "scan.log").exists()
     assert (output / "cache" / "db").is_dir()
     assert not (output / "scan-work").exists()
     metadata = json.loads((output / "trivy" / "metadata.json").read_text())
     assert metadata["requestedRef"] == images[0]["ref"]
     assert metadata["configuration"]["scanners"] == ["vuln", "secret"]
+    assert metadata["resultScope"] == "vulnerability-only; secret matches omitted"
+    assert metadata["resultSha256"] == hashlib.sha256(result_path.read_bytes()).hexdigest()
 
     baseline = tmp_path / "baseline"
     shutil.copytree(output, baseline)
@@ -89,9 +111,13 @@ def test_published_image_scan_retains_the_selected_child(tmp_path):
         result_path = directory / "trivy" / "result.json"
         data = json.loads(result_path.read_text())
         data["Metadata"]["RepoDigests"] = [ref]
+        data["ArtifactName"] = ref
         data["Results"][0]["Target"] = ref + " (alpine 3.20)"
         if directory == output:
-            data["Results"].append({"Target": "secret-file", "Class": "secret", "Type": "secret"})
+            data["Results"].append({
+                "Target": "secret-file", "Class": "secret", "Type": "secret",
+                "Secrets": [{"Match": "trivy-secret-value"}],
+            })
         raw = json.dumps(data).encode()
         result_path.write_bytes(raw)
         metadata_path = directory / "trivy" / "metadata.json"
@@ -99,7 +125,65 @@ def test_published_image_scan_retains_the_selected_child(tmp_path):
         metadata["requestedRef"] = ref
         metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
         metadata_path.write_text(json.dumps(metadata))
+        if directory == output:
+            try:
+                scan_trivy.load(directory, datetime.now(timezone.utc))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Unsanitized secret results were accepted")
+            data["Results"] = [item for item in data["Results"] if item.get("Class") != "secret"]
+            raw = json.dumps(data).encode()
+            result_path.write_bytes(raw)
+            metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
+            metadata_path.write_text(json.dumps(metadata))
+            data["Metadata"]["ImageConfig"]["config"] = {"Env": ["PASSWORD=trivy-config-secret"]}
+            raw = json.dumps(data).encode()
+            result_path.write_bytes(raw)
+            metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
+            metadata_path.write_text(json.dumps(metadata))
+            try:
+                scan_trivy.load(directory, datetime.now(timezone.utc))
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Image-config credentials were accepted")
+            data["Metadata"]["ImageConfig"].pop("config")
+            raw = json.dumps(data).encode()
+            result_path.write_bytes(raw)
+            metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
+            metadata_path.write_text(json.dumps(metadata))
     assert compare(baseline, output)["verdict"] == "PASS"
+
+
+def test_failed_trivy_scan_removes_raw_secret_evidence(tmp_path):
+    image = "repo@sha256:" + "a" * 64
+    output = tmp_path / "failed-scan"
+    raw_outputs = []
+
+    def fake_trivy(command, **kwargs):
+        result = Path(command[command.index("--output") + 1])
+        assert output not in result.parents
+        raw_outputs.append(result)
+        result.parent.mkdir(parents=True, exist_ok=True)
+        result.write_text(json.dumps({"Results": [{
+            "Class": "secret", "Secrets": [{"Match": "trivy-secret-value"}],
+        }]}))
+        kwargs["stdout"].write("secret match: trivy-secret-value\n")
+        return SimpleNamespace(returncode=1, stdout="")
+
+    with patch("scan_trivy.subprocess.run", side_effect=fake_trivy):
+        try:
+            scan_trivy.scan(image, "linux/amd64", output)
+        except ValueError as error:
+            assert "Trivy exited 1" in str(error)
+        else:
+            raise AssertionError("A failed Trivy scan was accepted")
+
+    assert not (output / "trivy" / "result.json").exists()
+    assert not (output / "trivy" / "scan.log").exists()
+    assert "trivy-secret-value" not in (output / "trivy" / "metadata.json").read_text()
+    assert len(raw_outputs) == 1 and not raw_outputs[0].exists()
 
 
 def test_comparison_cli_uses_producer_scan(tmp_path):
@@ -178,21 +262,16 @@ def test_comparison_cli_reports_findings_and_blocks_incomplete_evidence(tmp_path
             raise AssertionError("Scan errors must not be reported as findings")
 
 
-def test_stage_redacts_credential_fields(tmp_path):
-    evidence = tmp_path / "private"
-    evidence.mkdir()
-    (evidence / "scan.log").write_text("password=hidden\n")
-    output = tmp_path / "published"
-    stage(evidence, output)
-    assert (output / "scan.log").read_text() == "password=[REDACTED]\n"
-
-
 def test_qualys_passes_token_over_stdin(tmp_path):
     token = "example-oidc-token"
     calls = []
+    private_logs = []
 
     def fake_run(command, **kwargs):
         calls.append((command, kwargs))
+        if hasattr(kwargs.get("stdout"), "write"):
+            private_logs.append(Path(kwargs["stdout"].name))
+            kwargs["stdout"].write("private-scanner-output=" + token)
         return SimpleNamespace(returncode=0, stdout="linux/amd64")
 
     directory = tmp_path / "qualys"
@@ -206,9 +285,118 @@ def test_qualys_passes_token_over_stdin(tmp_path):
     command, kwargs = scanner_calls[0]
     assert "mcr.microsoft.com/tvm-containers/shavsa/comet:v1-linux-amd64" in command
     assert token not in command and kwargs["input"] == token + "\n"
-    assert kwargs["stdout"] is subprocess.DEVNULL and kwargs["stderr"] is subprocess.DEVNULL
+    assert hasattr(kwargs["stdout"], "write") and kwargs["stderr"] is subprocess.STDOUT
     assert any(command[:3] == ["docker", "image", "rm"] for command, _ in calls)
+    assert not (directory / "scan.log").exists()
+    assert private_logs and all(not path.exists() and directory not in path.parents for path in private_logs)
     report.assert_called_once_with(directory)
+
+
+def test_qualys_failure_retains_only_safe_diagnostic_categories(tmp_path):
+    token = "private-oidc-token"
+
+    def fake_run(command, **kwargs):
+        if command[:2] == ["docker", "run"]:
+            kwargs["stdout"].write(f"Unauthorized token {token}\nQScanUtil exited with error 255\n")
+            return SimpleNamespace(returncode=255)
+        return SimpleNamespace(returncode=0, stdout="linux/amd64")
+
+    evidence = tmp_path / "failed"
+    with patch("scan_qualys.oidc_token", return_value=token), \
+            patch("scan_qualys.subprocess.run", side_effect=fake_run):
+        try:
+            scan_qualys.scan("repo@sha256:" + "a" * 64, evidence, "volume")
+        except ValueError as error:
+            assert "255" in str(error) and "authentication" in str(error)
+            assert token not in str(error)
+        else:
+            raise AssertionError("Scanner error was accepted")
+    metadata = json.loads((evidence / "metadata.json").read_text())
+    assert metadata["failureSignals"] == ["authentication", "qscanutil"]
+    assert token not in json.dumps(metadata)
+    assert list(evidence.iterdir()) == [evidence / "metadata.json"]
+
+
+def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
+    runner = runpy.run_path(str(Path(__file__).parents[2] / "otelcollector/test/scenarios/run-scenario.py"))
+    aggregate = runner["aggregate"]
+    evidence = tmp_path / "evidence"
+    scenario = evidence / "scenario-e2e-123-acns-1-1"
+    scenario.mkdir(parents=True)
+    (evidence / "scenario-e2e-123-acns-cilium-1-1").mkdir()
+    sha = "a" * 40
+    image = "repo@sha256:" + "b" * 64
+    result = {
+        "scenario": "acns", "buildId": "123", "sourceSha": sha, "runId": "run",
+        "status": "PASS", "settings": {"setting": {"status": "passed"}},
+        "suites": {"health": {"status": "passed"}},
+        "ingestion": {"status": "fresh", "marker": "run"},
+        "resources": {"retained": True},
+    }
+    for phase in ("before", "after"):
+        (scenario / f"images-{phase}.json").write_text(json.dumps([
+            {"component": "collector", "image": image, "imageID": "containerd://" + image}
+        ]))
+    scopes = [
+        "Linux/amd64 collector HIGH/CRITICAL/MEDIUM findings with fixes; not full image clearance",
+        "Linux/amd64 collector Qualys QIDs; not full image clearance",
+        "Windows Server 2019/amd64 collector Qualys QIDs; not full image clearance",
+        "Windows Server 2022/amd64 collector Qualys QIDs; not full image clearance",
+    ]
+    scans = []
+    windows2019 = "repo@sha256:" + "e" * 64
+    for index, scope in enumerate(scopes):
+        scan = evidence / f"vulnerability-{index}"
+        scan.mkdir()
+        path = scan / "comparison.json"
+        path.write_text(json.dumps({"scope": scope, "verdict": "FINDINGS", "candidate": {
+            "image": windows2019 if index == 2 else image}}))
+        scans.append(path)
+    args = SimpleNamespace(settings_root=Path("."), matrix=Path("."), evidence=evidence,
+                           build_id="123", source_sha=sha, output=tmp_path / "report.json",
+                           windows_manifest_digest="sha256:" + "d" * 64)
+    variants = {"setting": {}}
+    with patch.dict(aggregate.__globals__, {
+        "catalog": lambda _: (variants, {}),
+        "validate_matrix": lambda *args: {"scenarios": [{"id": "acns", "settingsVariants": list(variants),
+                                                        "clusterFeatures": []}]},
+        "health_suites": lambda: ["health"],
+        "resolve_tag": lambda *_: [{"ref": ref, "os": "windows", "arch": "amd64"}
+                                  for ref in (image, windows2019)],
+        "load": lambda path: {} if path == Path(".") else json.loads(path.read_text()),
+    }), redirect_stdout(StringIO()):
+        cases = ({}, {"settings": {}}, {"sourceSha": "c" * 40},
+                 {"coverageGaps": {}}, {"ingestion": {"status": "fresh", "marker": "other"}},
+                 {"resources": {"retained": False}}, {"suites": {"health": {"status": "failed"}}})
+        for index, change in enumerate(cases):
+            (scenario / "result.json").write_text(json.dumps(dict(result, **change)))
+            args.output = tmp_path / f"report-{index}.json"
+            assert aggregate(args) == int(index != 0)
+        for index, (setting, labels, key) in enumerate((
+                ("alias", ["config-processing-customer-settings-v1"], "aliasIngestion"),
+                ("collector-controls", [], "ksmAllowlist"),
+                ("windows", [], "nodeConfigMapIngestion"))):
+            variants.clear()
+            variants[setting] = {"ginkgoLabels": labels}
+            amended = dict(result, settings={setting: {"status": "passed"}})
+            (scenario / "result.json").write_text(json.dumps(amended))
+            args.output = tmp_path / f"missing-dependent-{index}.json"
+            assert aggregate(args) == 1
+            amended["settings"][setting][key] = {"status": "passed"}
+            (scenario / "result.json").write_text(json.dumps(amended))
+            args.output = tmp_path / f"passed-dependent-{index}.json"
+            assert aggregate(args) == 0
+        variants.clear()
+        variants["setting"] = {}
+        (scenario / "result.json").write_text(json.dumps(result))
+        scans[0].write_text(json.dumps({"scope": scopes[0], "verdict": "FINDINGS",
+                                      "candidate": {"image": "repo@sha256:" + "c" * 64}}))
+        args.output = tmp_path / "wrong-image.json"
+        assert aggregate(args) == 1
+        scans[0].unlink()
+        args.output = tmp_path / "missing-scan.json"
+        assert aggregate(args) == 1
+        assert json.loads(args.output.read_text())["scanEvidenceGaps"]
 
 
 def test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_path):
@@ -253,6 +441,8 @@ def test_windows_qualys_scanner_uses_process_isolation_without_capturing_output(
 
     def fake_run(command, **kwargs):
         calls.append((command, kwargs))
+        if hasattr(kwargs.get("stdout"), "write"):
+            kwargs["stdout"].write("private-scanner-output=" + token)
         if command[:3] == ["docker", "image", "inspect"]:
             return SimpleNamespace(returncode=0, stdout="windows/amd64")
         if command[:2] == ["docker", "run"]:
@@ -270,8 +460,8 @@ def test_windows_qualys_scanner_uses_process_isolation_without_capturing_output(
     assert "scan-volume:C:\\internal" in command
     assert "mcr.microsoft.com/tvm-containers/shavsa/comet:v1-windows-amd64" in command
     assert token not in command and kwargs["input"] == token + "\n"
-    assert kwargs["stdout"] is subprocess.DEVNULL and kwargs["stderr"] is subprocess.DEVNULL
-    assert token not in (directory / "scan.log").read_text(encoding="utf-8")
+    assert hasattr(kwargs["stdout"], "write") and kwargs["stderr"] is subprocess.STDOUT
+    assert not (directory / "scan.log").exists()
     report.assert_called_once_with(directory)
 
     directory = tmp_path / "failed-windows"
@@ -386,39 +576,39 @@ def test_windows_qualys_cli_reports_findings_and_blocks_errors(tmp_path):
         result = {"verdict": verdict, "scope": "Windows Server 2019/amd64", "notCovered": [],
                   "qids": [{"qid": "1", "status": "OPEN"}]}
         with patch("sys.argv", args), patch("scan_qualys.run_windows", return_value=result), \
-                patch("scan_qualys.stage") as stage, redirect_stdout(StringIO()) as text:
+                redirect_stdout(StringIO()) as text:
             assert scan_qualys.main() == expected
         assert '"qid": "1"' in text.getvalue()
-        stage.assert_called_once()
+        assert output.is_dir()
 
     args[-1] = str(tmp_path / "error")
-    with patch("sys.argv", args), patch("scan_qualys.run_windows", side_effect=ValueError("scanner failed")), \
-            patch("scan_qualys.stage") as stage:
+    with patch("sys.argv", args), patch("scan_qualys.run_windows", side_effect=ValueError("scanner failed")):
         try:
             scan_qualys.main()
         except ValueError as error:
             assert str(error) == "scanner failed"
         else:
             raise AssertionError("Windows scanner error was masked")
-    stage.assert_called_once()
 
 
-def test_comparison_logging_filters_secret_values(tmp_path):
+def test_comparison_logging_uses_public_fields(tmp_path):
     result = {
         "verdict": "FINDINGS", "scope": "test", "findingPolicy": "test",
         "baseline": {"requestedRef": "baseline"},
         "candidate": {"requestedRef": "candidate"},
-        "baselineFindings": [{"status": "OPEN", "finding": {"path": "token=fixture-value",
-                                                            "package": "example-secret-value"},
+        "baselineFindings": [{"status": "OPEN", "finding": {"path": "opt/example",
+                                                            "package": "example-package",
+                                                            "accessToken": "not-published"},
                               "candidateFinding": None}],
         "newFindings": [],
     }
     output = StringIO()
-    with patch.dict(os.environ, {"EXAMPLE_SECRET": "example-secret-value"}), redirect_stdout(output):
+    with redirect_stdout(output):
         assert print_comparison(result, tmp_path) == 0
-    assert "fixture-value" not in output.getvalue()
-    assert "example-secret-value" not in output.getvalue()
-    assert "[REDACTED]" in output.getvalue()
+    assert '"path": "opt/example"' in output.getvalue()
+    assert '"package": "example-package"' in output.getvalue()
+    assert "accessToken" not in output.getvalue()
+    assert "not-published" not in output.getvalue()
 
 
 def test_candidate_workflow_rendering():
@@ -597,6 +787,71 @@ def test_pipeline_evidence_jobs_use_build_jobs():
     assert lock["templateContext"] == {"type": "releaseJob", "isProduction": False}
     assert lock["environment"] == "Prometheus-Collector"
     assert scenario["dependsOn"] == lock["deployment"]
+    handoff = lock["strategy"]["runOnce"]["deploy"]["steps"][0]
+    assert handoff["name"] == "lockedEnvironment"
+    assert '[[ "$ENVIRONMENT_NAME" == Prometheus-Collector ]]' in handoff["bash"]
+    assert "variable=environmentName;isOutput=true]$ENVIRONMENT_NAME" in handoff["bash"]
+    assert scenario["variables"]["scenarioEnvironment"] == (
+        "$[ dependencies.LockScenarioEnvironment.outputs"
+        "['LockScenarioEnvironment.lockedEnvironment.environmentName'] ]"
+    )
+    steps = yaml.safe_load((Path(__file__).parent / "templates" /
+                            "azure-template-scenario.yml").read_text(encoding="utf-8"))["steps"]
+    runner = next(step for step in steps if step.get("displayName") ==
+                  "Run authenticated scenario through existing TestKube harness")
+    assert runner["env"]["ENVIRONMENT_NAME"] == "$(scenarioEnvironment)"
+    approval = next(stage for stage in stages if stage.get("stage") == "ScenarioApproval")
+    assert approval["condition"] == "and(succeeded(), eq(variables.IS_SRE_BRANCH, true))"
+    assert "VulnerabilityScan" in approval["dependsOn"]
+    assert any(isinstance(dependency, dict) and next(iter(dependency)).startswith("${{ each scenario")
+               for dependency in approval["dependsOn"])
+
+
+def test_scenario_publication_uses_private_evidence_boundary():
+    stages_path = Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml"
+    stages = yaml.safe_load(stages_path.read_text(encoding="utf-8"))["stages"]
+    scenario = next(value[0] for stage in stages for key, value in stage.items()
+                    if key.startswith("${{ each scenario"))
+    scenario_job = next(job for job in scenario["jobs"] if job.get("job") == "ScenarioTestkube")
+    assert scenario_job["templateContext"]["outputs"][0]["targetPath"] == "$(scenarioPublication)"
+
+    template = Path(__file__).parent / "templates" / "azure-template-scenario.yml"
+    steps = yaml.safe_load(template.read_text(encoding="utf-8"))["steps"]
+    cleanup = next(step for step in steps if step.get("displayName") == "Always remove private scenario evidence")
+    assert 'rm -rf -- "$SCENARIO_EVIDENCE-private"' in cleanup["bash"]
+    publish_results = next(step for step in steps if step.get("displayName") == "Always publish TestKube JUnit")
+    assert publish_results["inputs"]["searchFolder"] == "$(scenarioPublication)"
+    publication = next(step for step in steps if step.get("displayName") == "Stage safe scenario evidence")
+    assert publication["condition"] == "always()"
+    assert publication["env"]["SCENARIO_PUBLICATION"] == "$(scenarioPublication)"
+    script = publication["bash"].split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+    with TemporaryDirectory() as directory:
+        source = Path(directory) / "evidence"
+        target = Path(directory) / "publication"
+        (source / "chart-source").mkdir(parents=True)
+        (source / "rendered-chart" / "files").mkdir(parents=True)
+        (source / "testkube").mkdir()
+        (source / "chart-source" / "values.yaml").write_text("password: scenario-secret\n")
+        (source / "rendered-chart" / "files" / "manifests.yaml").write_text("token: scenario-secret\n")
+        (source / "commands.log").write_text("Authorization: Bearer scenario-secret\n")
+        (source / "commands.json").write_text(json.dumps({"command": ["--password", "scenario-secret"]}))
+        (source / "environment.json").write_text(json.dumps({"env": [{"name": "TOKEN", "value": "scenario-secret"}]}))
+        (source / "bootstrap.ps1").write_text("$token = 'scenario-secret'\n")
+        (source / "result.json").write_text(json.dumps({
+            "status": "PASS", "password": "scenario-secret",
+            "message": "Authorization: Bearer scenario-secret",
+        }))
+        (source / "testkube" / "junit.xml").write_text(
+            '<testsuite><system-out>password=scenario-secret</system-out></testsuite>'
+        )
+        subprocess.run([sys.executable, "-c", script, str(source), str(target)], check=True)
+        result = json.loads((target / "result.json").read_text(encoding="utf-8"))
+        assert result["status"] == "PASS"
+        assert result["password"] == "[REDACTED]"
+        assert "scenario-secret" not in json.dumps(result)
+        assert "[REDACTED]" in (target / "testkube" / "junit.xml").read_text(encoding="utf-8")
+        published = [path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file()]
+        assert sorted(published) == ["result.json", "testkube/junit.xml"]
 
 
 if __name__ == "__main__":
@@ -606,7 +861,6 @@ if __name__ == "__main__":
         test_comparison_cli_uses_producer_scan(tmp_path)
         test_compare_reports_findings_but_blocks_incomplete_coverage()
         test_comparison_cli_reports_findings_and_blocks_incomplete_evidence(tmp_path)
-        test_stage_redacts_credential_fields(tmp_path)
         test_qualys_passes_token_over_stdin(tmp_path)
         test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_path)
         test_windows_qualys_scanner_uses_process_isolation_without_capturing_output(tmp_path)
@@ -614,9 +868,10 @@ if __name__ == "__main__":
         test_windows_qualys_requires_immutable_manifest(tmp_path)
         test_windows_qualys_does_not_remove_existing_scanner_volume(tmp_path)
         test_windows_qualys_cli_reports_findings_and_blocks_errors(tmp_path)
-        test_comparison_logging_filters_secret_values(tmp_path)
+        test_comparison_logging_uses_public_fields(tmp_path)
         test_candidate_workflow_rendering()
         test_retained_ampls_fixture_is_not_reinitialized()
         test_network_probe_monitor_isolated_from_preexisting_resources()
         test_scenario_package_feed_auth_precedes_pip_install()
         test_pipeline_evidence_jobs_use_build_jobs()
+        test_scenario_publication_uses_private_evidence_boundary()

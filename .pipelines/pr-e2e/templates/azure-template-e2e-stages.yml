@@ -97,7 +97,7 @@ stages:
         chmod +x trivy
         installed="$("$SCAN_TOOLS/trivy" --version --format json | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["Version"])')"
         [[ "$installed" == "$version" ]] || { echo "Installed Trivy version does not match producer scan" >&2; exit 1; }
-        PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/build:$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
+        PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
           PATH="$SCAN_TOOLS:$PATH" "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_trivy.py" \
           --baseline-image "$BASELINE_IMAGE" \
           --platform linux/amd64 \
@@ -111,7 +111,7 @@ stages:
         BASELINE_IMAGE: $(baselineCollectorImage)
     - bash: |
         set -euo pipefail
-        PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/build" \
+        PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
           "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_qualys.py" \
           --baseline-image "$BASELINE_IMAGE" \
           --producer-scan "$PRODUCER_TRIVY_SCAN" --output "$SCAN_EVIDENCE/qualys"
@@ -125,18 +125,17 @@ stages:
         BASELINE_IMAGE: $(baselineCollectorImage)
     - bash: |
         set -euo pipefail
-        mkdir -p "$SCAN_EVIDENCE/publication-input"
+        [[ ! -e "$SCAN_PUBLICATION" ]] || { echo "Scan publication path must be new" >&2; exit 1; }
+        mkdir "$SCAN_PUBLICATION"
         if [[ -d "$SCAN_EVIDENCE/scans" ]]; then
-          mv "$SCAN_EVIDENCE/scans" "$SCAN_EVIDENCE/publication-input/"
+          mv "$SCAN_EVIDENCE/scans" "$SCAN_PUBLICATION/"
         fi
         if [[ -d "$SCAN_EVIDENCE/qualys" ]]; then
-          mv "$SCAN_EVIDENCE/qualys" "$SCAN_EVIDENCE/publication-input/"
+          mv "$SCAN_EVIDENCE/qualys" "$SCAN_PUBLICATION/"
         fi
         printf 'Vulnerability scan job status: %s\n' "$AGENT_JOBSTATUS" \
-          > "$SCAN_EVIDENCE/publication-input/scan-status.txt"
-        "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/build/filter_evidence.py" \
-          --evidence "$SCAN_EVIDENCE/publication-input" --output "$SCAN_PUBLICATION"
-      displayName: Always stage filtered scan evidence
+          > "$SCAN_PUBLICATION/scan-status.txt"
+      displayName: Always publish scan evidence
       condition: always()
       env:
         SCAN_EVIDENCE: $(scanEvidence)
@@ -212,7 +211,11 @@ stages:
         runOnce:
           deploy:
             steps:
-            - bash: echo "Scenario environment locked for this stage."
+            - bash: |
+                set -euo pipefail
+                [[ "$ENVIRONMENT_NAME" == Prometheus-Collector ]]
+                echo "##vso[task.setvariable variable=environmentName;isOutput=true]$ENVIRONMENT_NAME"
+              name: lockedEnvironment
     - job: ScenarioTestkube
       displayName: Test scenario ${{ scenario }}
       dependsOn: LockScenarioEnvironment
@@ -226,6 +229,7 @@ stages:
           targetPath: $(scenarioPublication)
           artifactName: scenario-e2e-$(scenarioAttempt)
       variables:
+        scenarioEnvironment: $[ dependencies.LockScenarioEnvironment.outputs['LockScenarioEnvironment.lockedEnvironment.environmentName'] ]
         IMAGE_TAG: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
         IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_IMAGE_TAG'] ]
         IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_IMAGE_TAG'] ]
@@ -234,9 +238,9 @@ stages:
         skipComponentGovernanceDetection: true
         scenarioAttempt: $(Build.BuildId)-${{ scenario }}-$(System.StageAttempt)-$(System.JobAttempt)
         scenarioEvidence: $(Agent.TempDirectory)/scenario-evidence-$(scenarioAttempt)
+        scenarioPublication: $(Agent.TempDirectory)/scenario-publication-$(scenarioAttempt)
         scenarioTools: $(Agent.TempDirectory)/scenario-tools-$(scenarioAttempt)
         scenarioPython: $(Agent.TempDirectory)/scenario-python-$(scenarioAttempt)
-        scenarioPublication: $(Build.ArtifactStagingDirectory)/scenario-$(scenarioAttempt)
       pool:
         name: Azure-Pipelines-CI-Test-EO
         image: ci-1es-managed-ubuntu-2204
@@ -247,3 +251,57 @@ stages:
           scenario: ${{ scenario }}
           scenarios: ${{ parameters.scenarios }}
           azureSubscription: ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)
+
+- stage: ScenarioApproval
+  displayName: Verify aggregate scenario evidence
+  dependsOn:
+  - Build
+  - TestRunnerImage
+  - VulnerabilityScan
+  - ${{ each scenario in split(parameters.scenarios, ',') }}:
+    - Scenario_${{ replace(scenario, '-', '_') }}
+  condition: and(succeeded(), eq(variables.IS_SRE_BRANCH, true))
+  jobs:
+  - job: Aggregate
+    variables:
+      windowsManifestDigest: $[ stageDependencies.Build.WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest'] ]
+    pool:
+      name: Azure-Pipelines-CI-Test-EO
+      image: ci-1es-managed-ubuntu-2204
+      os: linux
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        condition: always()
+        targetPath: $(Agent.TempDirectory)/scenario-approval.json
+        artifactName: scenario-approval-$(Build.BuildId)-$(System.JobAttempt)
+    steps:
+    - checkout: self
+      clean: true
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.11'
+    - task: PipAuthenticate@1
+      inputs:
+        artifactFeeds: github-private
+        onlyAddExtraIndex: false
+    - task: DownloadPipelineArtifact@2
+      inputs:
+        buildType: current
+        targetPath: $(Agent.TempDirectory)/scenario-aggregate
+        patterns: |
+          scenario-e2e-$(Build.BuildId)-*/**
+          vulnerability-*/**
+    - bash: |
+        set -euo pipefail
+        python3 -m venv "$AGENT_TEMPDIRECTORY/aggregate-python"
+        python="$AGENT_TEMPDIRECTORY/aggregate-python/bin/python"
+        "$python" -m pip install -r "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/requirements.txt"
+        "$python" -B "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/run-scenario.py" aggregate \
+          --evidence "$AGENT_TEMPDIRECTORY/scenario-aggregate" \
+          --build-id "$BUILD_BUILDID" --source-sha "$BUILD_SOURCEVERSION" \
+          --windows-manifest-digest "$WINDOWS_MANIFEST_DIGEST" \
+          --output "$AGENT_TEMPDIRECTORY/scenario-approval.json"
+      displayName: Require all retained scenarios and complete scanner evidence
+      env:
+        WINDOWS_MANIFEST_DIGEST: $(windowsManifestDigest)

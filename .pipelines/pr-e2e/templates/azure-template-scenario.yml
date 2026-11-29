@@ -131,7 +131,7 @@ steps:
       stop_bootstrap_watcher() {
         kill "$bootstrap_watcher" 2>/dev/null || true
         wait "$bootstrap_watcher" 2>/dev/null || true
-        rm -f -- "$SCENARIO_EVIDENCE/kubeconfig"
+        rm -f -- "$SCENARIO_EVIDENCE-private/kubeconfig"
       }
       trap stop_bootstrap_watcher EXIT
       trap 'exit 130' INT
@@ -143,6 +143,7 @@ steps:
         --max-run-seconds "$max_run_seconds" \
         --tools-bin "$SCENARIO_TOOLS" --evidence "$SCENARIO_EVIDENCE"
   env:
+    ENVIRONMENT_NAME: $(scenarioEnvironment)
     IMAGE_TAG: $(IMAGE_TAG)
     IMAGE_TAG_WINDOWS: $(IMAGE_TAG_WINDOWS)
     IMAGE_TAG_TARGET_ALLOCATOR: $(IMAGE_TAG_TARGET_ALLOCATOR)
@@ -174,7 +175,7 @@ steps:
 
 - bash: |
     set -euo pipefail
-    rm -f -- "$SCENARIO_EVIDENCE/kubeconfig"
+    rm -f -- "$SCENARIO_EVIDENCE-private/kubeconfig"
   displayName: "Always remove private scenario kubeconfig"
   condition: always()
   env:
@@ -182,17 +183,100 @@ steps:
 
 - bash: |
     set -euo pipefail
-    rm -f "$SCENARIO_EVIDENCE/kubeconfig"
-    python3 -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/build/filter_evidence.py" \
-      --evidence "$SCENARIO_EVIDENCE" --output "$SCENARIO_PUBLICATION"
-  displayName: "Always stage credential-filtered source/build/execution evidence"
+    rm -rf -- "$SCENARIO_EVIDENCE-private"
+  displayName: "Always remove private scenario evidence"
+  condition: always()
+  env:
+    SCENARIO_EVIDENCE: $(scenarioEvidence)
+
+- bash: |
+    set -euo pipefail
+    python3 - "$SCENARIO_EVIDENCE" "$SCENARIO_PUBLICATION" <<'PY'
+    import json
+    from pathlib import Path
+    import re
+    import sys
+
+    secret_field_pattern = (
+        r"(?:password|passwd|secret|api[_-]?key|(?:secret[_-]?)?access[_-]?key|"
+        r"account[_-]?key|connection[_-]?string|client[_-]?secret|access[_-]?token|"
+        r"refresh[_-]?token|authorization|private[_-]?key|client-key-data|"
+        r"client-certificate-data|token)"
+    )
+    secret_fields = re.compile(r"(?i)^" + secret_field_pattern + "$")
+    credential_resource = re.compile(r"""(?i)\bkind["']?\s*:\s*["']?(?:secret|config)\b""")
+    private_path = re.compile(
+        r"(?i)(?:^|/)(?:kubeconfig[^/]*|[.]kube|[.]azure|[.]git|cache|db|"
+        r"credentials[^/]*|[.]?env|config[.]json)(?:/|$)"
+    )
+
+    def redact(text):
+        text = re.sub(
+            r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+            "[REDACTED PRIVATE KEY]", text, flags=re.DOTALL,
+        )
+        text = re.sub(r"(?i)((?:bearer|basic)\s+)[A-Za-z0-9._~+/-]+=*", r"\1[REDACTED]", text)
+        text = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[REDACTED]@", text)
+        text = re.sub(
+            r"(?i)([?&](?:sig|token|access_token|client_secret|password)=)[^&\s\"'<>]+",
+            r"\1[REDACTED]", text,
+        )
+        return re.sub(
+            r"(?im)(\b" + secret_field_pattern + r"\s*[:=]\s*)"
+            r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,}<]+)",
+            r"\1[REDACTED]", text,
+        )
+
+    def sanitize(value):
+        if isinstance(value, dict):
+            if value.get("kind") in ("Secret", "Config"):
+                return {"kind": value["kind"], "publication": "credential resource omitted"}
+            return {
+                key: "[REDACTED]" if secret_fields.fullmatch(key) else sanitize(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [sanitize(item) for item in value]
+        if isinstance(value, str):
+            return "[REDACTED CREDENTIAL RESOURCE]" if credential_resource.search(value) else redact(value)
+        return value
+
+    source_input, publication_input = (Path(value) for value in sys.argv[1:])
+    if source_input.is_symlink() or publication_input.is_symlink() or publication_input.exists():
+        raise SystemExit("Scenario evidence source or publication path is unsafe")
+    source, publication = source_input.resolve(), publication_input.resolve()
+    if publication.is_relative_to(source) or source.is_relative_to(publication):
+        raise SystemExit("Scenario evidence source and publication paths must be separate")
+    if source.exists() and not source.is_dir():
+        raise SystemExit("Scenario evidence source must be a directory")
+    publication.mkdir(parents=True)
+    if source.is_dir():
+        for path in sorted(source.rglob("*")):
+            relative = path.relative_to(source)
+            name = relative.as_posix()
+            if path.is_symlink() or not path.resolve().is_relative_to(source):
+                raise SystemExit(f"Refuse linked or escaped scenario evidence: {name}")
+            if (not path.is_file() or path.name.casefold() in {"commands.json", "environment.json"}
+                    or path.suffix.lower() not in {".json", ".xml"}
+                    or private_path.search(name)):
+                continue
+            text = path.read_text(encoding="utf-8-sig")
+            if path.suffix.lower() == ".json":
+                text = json.dumps(sanitize(json.loads(text)), indent=2) + "\n"
+            else:
+                text = redact(text)
+            target = publication / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+    PY
+  displayName: "Stage safe scenario evidence"
   condition: always()
   env:
     SCENARIO_EVIDENCE: $(scenarioEvidence)
     SCENARIO_PUBLICATION: $(scenarioPublication)
 
 - task: PublishTestResults@2
-  displayName: "Always publish sanitized TestKube JUnit"
+  displayName: "Always publish TestKube JUnit"
   condition: always()
   inputs:
     testResultsFormat: JUnit

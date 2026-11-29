@@ -13,11 +13,11 @@
 RUN_EXISTING_WORKFLOW=false
 if [[ "${1:-}" == "--run-existing" ]]; then
     if [ $# -ne 3 ]; then
-        echo "Usage: $0 --run-existing <WORKFLOW_NAME> <EXECUTION_EVIDENCE_DIRECTORY>" >&2
+        echo "Usage: $0 --run-existing <RENDERED_WORKFLOW_MANIFEST> <EXECUTION_EVIDENCE_DIRECTORY>" >&2
         exit 2
     fi
     RUN_EXISTING_WORKFLOW=true
-    RUN_WORKFLOW_NAME="$2"
+    RUN_WORKFLOW_MANIFEST="$2"
     RUN_EXECUTION_DIRECTORY="$3"
     RESULTS_FILE=""
 else
@@ -74,6 +74,7 @@ fail_setup() {
 run_testworkflow() {
     local workflow="$1"
     local evidence_directory="$2"
+    local result_file="$3"
     local submission execution_id case_directory="" execution="" status=""
 
     if ! submission=$(kubectl testkube run testworkflow "$workflow" --output json); then
@@ -138,6 +139,16 @@ run_testworkflow() {
             return 1
         }
     fi
+    if [[ -n "$result_file" ]]; then
+        printf '%s\n' "$execution" > "$result_file" || {
+            echo "Error: Could not save TestKube results for $workflow" >&2
+            return 1
+        }
+        if ! jq empty "$result_file" 2>/dev/null; then
+            echo "Error: Failed to save valid JSON results from TestKube for $workflow" >&2
+            return 1
+        fi
+    fi
     if [[ -z "$status" || ! "$status" =~ ^(passed|failed|aborted|timeout|canceled|cancelled|skipped)$ ]]; then
         echo "Error: TestWorkflow $workflow did not reach a terminal status" >&2
         return 1
@@ -156,15 +167,71 @@ run_testworkflow() {
     fi
 
     echo "TestWorkflow $workflow completed with status $status (execution $execution_id)"
+    LAST_WORKFLOW_STATUS="$status"
+}
+
+load_workflow_names() {
+    local manifest="$1"
+    local resources names
+
+    if [[ ! -f "$manifest" ]]; then
+        echo "Error: Rendered TestWorkflow manifest does not exist: $manifest" >&2
+        return 1
+    fi
+
+    if ! resources=$(kubectl get -f "$manifest" -o json); then
+        echo "Error: Could not read TestWorkflows from $manifest" >&2
+        return 1
+    fi
+    if ! names=$(jq -er '
+        [(if .kind == "List" then .items[] else . end)
+         | select(.kind == "TestWorkflow")
+         | .metadata.name] as $workflows
+        | if ($workflows | length) > 0
+          and all($workflows[]; type == "string" and test("^[a-z0-9][a-z0-9-]*$"))
+          then $workflows[]
+          else error("no valid TestWorkflow resources")
+          end
+    ' <<< "$resources"); then
+        echo "Error: No valid TestWorkflow names found in $manifest" >&2
+        return 1
+    fi
+    names=${names//$'\r'/}
+    mapfile -t workflows <<< "$names"
+}
+
+run_workflows() {
+    local evidence_directory="$1"
+    local results_prefix="$2"
+    local wf result_file
+
+    failed_workflows=()
+    successful_workflows=()
+    for wf in "${workflows[@]}"; do
+        echo "Running workflow: $wf"
+        result_file=""
+        if [[ -n "$results_prefix" ]]; then
+            result_file="${results_prefix}-${wf}.json"
+        fi
+        if ! run_testworkflow "$wf" "$evidence_directory" "$result_file"; then
+            return 1
+        fi
+        if [[ "$LAST_WORKFLOW_STATUS" == "failed" ]]; then
+            failed_workflows+=("$wf")
+        else
+            successful_workflows+=("$wf")
+        fi
+    done
 }
 
 if [[ "$RUN_EXISTING_WORKFLOW" == true ]]; then
-    if [[ ! "$RUN_WORKFLOW_NAME" =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-        echo "Error: Invalid TestWorkflow name: $RUN_WORKFLOW_NAME" >&2
-        exit 2
+    if ! load_workflow_names "$RUN_WORKFLOW_MANIFEST"; then
+        exit 1
     fi
-    run_testworkflow "$RUN_WORKFLOW_NAME" "$RUN_EXECUTION_DIRECTORY"
-    exit $?
+    if ! run_workflows "$RUN_EXECUTION_DIRECTORY" ""; then
+        exit 1
+    fi
+    exit 0
 fi
 
 echo "================================================="
@@ -254,160 +321,38 @@ echo "✓ Cluster wait period completed"
 # Step 4: Run TestKube tests
 echo "Step 4: Starting TestKube workflow execution..."
 
-
-echo "Run testkube testworkflows"
-if [[ "$TARGET_ENV" == "ConfigTests" ]]; then
-    echo "Running in ConfigTests environment"
-    # Build workflow list for ConfigTests environment via template name
-    case "$SOURCE_TEMPLATE" in
-        testkube-config-test-all-targets-disabled-crs.yaml)
-            workflows=(configprocessingcommon alltargetsdisabled)
-            ;;
-        testkube-config-test-all-targets-enabled-crs.yaml)
-            workflows=(configprocessingcommon alltargetsenabled)
-            ;;
-        testkube-config-test-all-ds-targets-enabled-crs.yaml)
-            workflows=(configprocessingcommon alldstargetsenabled)
-            ;;
-        testkube-config-test-all-rs-targets-enabled-crs.yaml)
-            workflows=(configprocessingcommon allrstargetsenabled)
-            ;;
-        testkube-config-test-default-targets-on-crs.yaml)
-            workflows=(configprocessingcommon defaultsettingsenabled)
-            ;;
-        testkube-config-test-default-targets-on-v2-crs.yaml)
-            workflows=(configprocessingcommonv2 defaultsettingsenabledv2)
-            ;;
-        testkube-config-test-no-configmaps-crs.yaml)
-            workflows=(configprocessingcommon noconfigmaps)
-            ;;
-        testkube-config-test-only-custom-configmap-crs.yaml)
-            workflows=(configprocessingcommon customconfigmapallactions)
-            ;;
-        testkube-config-test-custom-configmap-error-crs.yaml)
-            workflows=(configprocessingcommon customconfigmaperror)
-            ;;
-        testkube-config-test-custom-node-configmap-crs.yaml)
-            workflows=(configprocessingcommon customnodeconfigmaps)
-            ;;
-        testkube-config-test-settings-error-crs.yaml)
-            workflows=(configprocessingcommon settingserror)
-            ;;
-        testkube-config-test-global-ext-labels-error-crs.yaml)
-            workflows=(configprocessingcommon extlabelserror)
-            ;;
-        testkube-config-test-global-settings-crs.yaml)
-            workflows=(configprocessingcommon globalextlabels)
-            ;;
-        testkube-config-test-controlplane-istio-crs.yaml)
-            workflows=(configprocessingcommon controlplaneistioenabled)
-            ;;
-        testkube-config-test-mip-false-crs.yaml)
-            workflows=(configprocessingmipfalse mipfalse)
-            ;;
-        testkube-config-test-partial-no-pcs-v1-crs.yaml)
-            workflows=(partialnopcsv1)
-            ;;
-        testkube-config-test-partial-no-pcs-v2-crs.yaml)
-            workflows=(partialnopcsv2)
-            ;;
-        testkube-config-test-basic-auth-smon-crs.yaml)
-            workflows=(basicauthsmon)
-            ;;
-        testkube-config-test-basic-auth-secret-update-crs.yaml)
-            workflows=(basicauthsecretupdate)
-            ;;
-        testkube-config-test-basic-auth-smon-v2-crs.yaml)
-            workflows=(basicauthsmonv2)
-            ;;
-        testkube-config-test-basic-auth-secret-update-v2-crs.yaml)
-            workflows=(basicauthsecretupdatev2)
-            ;;
-        testkube-config-test-deny-fs-access-crs.yaml)
-            workflows=(denyfsaccess)
-            ;;
-        *)
-            echo "Unknown ConfigTests source template: $SOURCE_TEMPLATE"
-            exit 1
-            ;;
-    esac
-else 
-    # Build workflow list dynamically from cluster (exclude livenessprobe)
-    mapfile -t workflows < <(kubectl testkube get testworkflows -o json | jq -r '.[].workflow.name')
-    if [[ ${#workflows[@]} -gt 0 ]]; then
-        if [[ "$TARGET_ENV" != *Nightly* ]]; then
-            # Filter out livenessprobe workflow without leaving empty entries
-            filtered=()
-            for wf in "${workflows[@]}"; do
-                [[ "$wf" == "livenessprobe" ]] && continue
-                filtered+=("$wf")
-            done
-            workflows=("${filtered[@]}")
-        else
-            # Keep livenessprobe if present but ensure it runs last
-            reordered=()
-            lp=()
-            for wf in "${workflows[@]}"; do
-                if [[ "$wf" == "livenessprobe" ]]; then
-                    lp+=("$wf")
-                else
-                    reordered+=("$wf")
-                fi
-            done
-            workflows=("${reordered[@]}" "${lp[@]}")
-        fi
+if ! load_workflow_names "./testkube/$TARGET_OUTPUT"; then
+    fail_setup "Failed to get TestWorkflows from generated output"
+fi
+if [[ "$TARGET_ENV" != "ConfigTests" ]]; then
+    if [[ "$TARGET_ENV" != *Nightly* ]]; then
+        filtered=()
+        for wf in "${workflows[@]}"; do
+            [[ "$wf" == "livenessprobe" ]] && continue
+            filtered+=("$wf")
+        done
+        workflows=("${filtered[@]}")
+    else
+        reordered=()
+        lp=()
+        for wf in "${workflows[@]}"; do
+            if [[ "$wf" == "livenessprobe" ]]; then
+                lp+=("$wf")
+            else
+                reordered+=("$wf")
+            fi
+        done
+        workflows=("${reordered[@]}" "${lp[@]}")
     fi
 fi
 if [[ ${#workflows[@]} -eq 0 ]]; then
-    echo "No testworkflows found via kubectl testkube get testworkflows"
+    fail_setup "No TestWorkflows remain after filtering"
+fi
+
+if ! run_workflows "" "testkube-results-${TARGET_ENV}"; then
+    echo "Error: TestKube workflow execution did not complete successfully" >&2
     exit 1
 fi
-failed_workflows=()
-successful_workflows=()
-
-for wf in "${workflows[@]}"; do
-    echo "Running workflow: $wf"
-    kubectl testkube run testworkflow "$wf"
-
-    echo "Waiting for execution to be created..."
-    sleep 5
-
-    echo "Fetching testworkflow executions for $wf..."
-    kubectl testkube get testworkflowexecution
-    execution_id=$(kubectl testkube get testworkflowexecution | grep -i "$wf" | head -n 1 | awk '{print $1}')
-
-    echo "Execution ID: $execution_id"
-
-    # Check if execution_id is empty
-    if [[ -z "$execution_id" ]]; then
-        echo "Error: Could not find execution ID for $wf"
-        exit 1
-    fi
-
-    # Watch until the testworkflow finishes
-    kubectl testkube watch testworkflowexecution $execution_id
-
-    # Get the results as a formatted json file
-    kubectl testkube get testworkflowexecution $execution_id --output json > "testkube-results-${TARGET_ENV}-${wf}.json"
-
-    # Verify the JSON is valid
-    if ! jq empty "testkube-results-${TARGET_ENV}-${wf}.json" 2>/dev/null; then
-        echo "Error: Failed to get valid JSON results from testkube for $wf"
-        echo "Contents of testkube-results-${TARGET_ENV}-${wf}.json:"
-        cat "testkube-results-${TARGET_ENV}-${wf}.json"
-        exit 1
-    fi
-
-    # For any test that has failed, print out the logs
-    if [[ $(jq -r '.result.status' "testkube-results-${TARGET_ENV}-${wf}.json") == "failed" ]]; then
-
-        echo "$wf TestWorkflow failed. Execution ID: $execution_id"
-
-        failed_workflows+=("${wf}")
-    else
-        successful_workflows+=("${wf}")
-    fi
-done
 
 echo "\n========== TestWorkflow Summary =========="
 if [[ ${#failed_workflows[@]} -gt 0 ]]; then

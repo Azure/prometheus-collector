@@ -12,21 +12,27 @@ kubectl() {
         apply)
             if [[ "$3" == *api-server-permissions.yaml ]]; then
                 [[ "$MOCK_CASE" != permissions-failure ]]
-            else
+            elif [[ "$3" == *generated.yaml ]]; then
                 [[ "$MOCK_CASE" != apply-failure ]] || return 1
-                if [[ "$MOCK_CASE" != new-workflows ]]; then
-                    [[ -f "$MOCK_DIR/configprocessingcommon-reset" && -f "$MOCK_DIR/customconfigmaperror-reset" ]] || {
-                        echo "metadata.resourceVersion: Invalid value: 0: must be specified for an update" >&2
-                        return 1
-                    }
+                if [[ "$MOCK_CASE" == regular-workflows ]]; then
+                    grep -q 'kind: TestWorkflow' "$3"
+                else
+                    grep -q 'config-processing-common-with-error-config-maps' "$3"
                 fi
-                grep -q 'config-processing-common-with-error-config-maps' "$3"
+            else
+                return 0
             fi
             ;;
         get)
             [[ "$MOCK_CASE" != list-failure ]] || return 1
-            if [[ "$MOCK_CASE" != new-workflows ]]; then
-                printf '%s\n' testworkflow.testworkflows.testkube.io/configprocessingcommon testworkflow.testworkflows.testkube.io/customconfigmaperror
+            if [[ "$2" == "-f" && "$*" == *"-o json"* ]]; then
+                [[ "$MOCK_CASE" != workflow-list-failure ]] || return 1
+                jq -nc --argjson names "$MOCK_WORKFLOWS" \
+                    '{kind:"List",items:[$names[] | {kind:"TestWorkflow",metadata:{name:.}}]}'
+            elif [[ "$2" == "-f" && "$MOCK_CASE" != new-workflows ]]; then
+                while IFS= read -r name; do
+                    printf 'testworkflow.testworkflows.testkube.io/%s\n' "$name"
+                done < <(jq -r '.[]' <<< "$MOCK_WORKFLOWS" | tr -d '\r')
             fi
             ;;
         annotate)
@@ -49,12 +55,6 @@ kubectl() {
                     ;;
                 get)
                     [[ "$3" == testworkflowexecution ]] || return 1
-                    if [[ $# -eq 3 ]]; then
-                        printf '%s\n' \
-                            'execution-configprocessingcommon TestWorkflow configprocessingcommon' \
-                            'execution-customconfigmaperror TestWorkflow customconfigmaperror'
-                        return 0
-                    fi
                     [[ "$5" == --output && "$6" == json ]] || return 1
                     status=passed
                     [[ "$MOCK_CASE" != execution-failure ]] || status=failed
@@ -81,15 +81,21 @@ kubectl() {
     esac
 }
 
+wget() { :; }
+sudo() { :; }
 sleep() { :; }
-export -f kubectl sleep
+export -f kubectl sleep sudo wget
 
-for scenario in existing-workflows new-workflows permissions-failure list-failure annotation-failure apply-failure generation-failure; do
+for scenario in existing-workflows new-workflows permissions-failure list-failure annotation-failure apply-failure generation-failure workflow-list-failure; do
     export MOCK_CASE="$scenario"
     export MOCK_DIR="$test_dir/$scenario"
     export BUILD_ARTIFACTSTAGINGDIRECTORY="$MOCK_DIR/results"
+    export MOCK_WORKFLOWS='["renderedcommon","renderedcustom"]'
     mkdir -p "$MOCK_DIR/testkube/config-processing-test-crs"
     cp "$script_dir/config-processing-test-crs/testkube-config-test-custom-configmap-error-crs.yaml" "$MOCK_DIR/testkube/config-processing-test-crs/"
+    sed -i -e 's/configprocessingcommon/renderedcommon/g' \
+        -e 's/customconfigmaperror/renderedcustom/g' \
+        "$MOCK_DIR/testkube/config-processing-test-crs/testkube-config-test-custom-configmap-error-crs.yaml"
     if [[ "$scenario" == generation-failure ]]; then
         rm "$MOCK_DIR/testkube/config-processing-test-crs/testkube-config-test-custom-configmap-error-crs.yaml"
     fi
@@ -107,9 +113,10 @@ for scenario in existing-workflows new-workflows permissions-failure list-failur
             echo "FAIL: $scenario did not complete successfully" >&2
             exit 1
         fi
-        grep -q 'testkube run testworkflow configprocessingcommon' "$MOCK_DIR/commands"
-        grep -q 'testkube run testworkflow customconfigmaperror' "$MOCK_DIR/commands"
-        if [[ "$scenario" == existing-workflows && (! -f "$MOCK_DIR/configprocessingcommon-reset" || ! -f "$MOCK_DIR/customconfigmaperror-reset") ]]; then
+        grep -q 'testkube run testworkflow renderedcommon --output json' "$MOCK_DIR/commands"
+        grep -q 'testkube run testworkflow renderedcustom --output json' "$MOCK_DIR/commands"
+        grep -Fq 'get -f ./testkube/generated.yaml -o json' "$MOCK_DIR/commands"
+        if [[ "$scenario" == existing-workflows && (! -f "$MOCK_DIR/renderedcommon-reset" || ! -f "$MOCK_DIR/renderedcustom-reset") ]]; then
             echo "FAIL: polluted last-applied annotations were not reset" >&2
             exit 1
         fi
@@ -131,22 +138,68 @@ for scenario in existing-workflows new-workflows permissions-failure list-failur
     echo "PASS: $scenario"
 done
 
+export MOCK_CASE=regular-workflows
+export MOCK_DIR="$test_dir/regular-workflows"
+export BUILD_ARTIFACTSTAGINGDIRECTORY="$MOCK_DIR/results"
+export MOCK_WORKFLOWS='["renderedfirst","livenessprobe","renderedlast"]'
+mkdir -p "$MOCK_DIR/testkube"
+cat > "$MOCK_DIR/testkube/source.yaml" <<'YAML'
+apiVersion: testworkflows.testkube.io/v1
+kind: TestWorkflow
+metadata:
+  name: renderedfirst
+---
+apiVersion: testworkflows.testkube.io/v1
+kind: TestWorkflow
+metadata:
+  name: livenessprobe
+---
+apiVersion: testworkflows.testkube.io/v1
+kind: TestWorkflow
+metadata:
+  name: renderedlast
+YAML
+if ! (
+    cd "$MOCK_DIR"
+    bash "$workflow_script" https://example.invalid test-client source.yaml generated.yaml false 0 AKS
+) > "$MOCK_DIR/output" 2>&1; then
+    cat "$MOCK_DIR/output"
+    echo "FAIL: regular workflow execution did not complete successfully" >&2
+    exit 1
+fi
+grep -q 'testkube run testworkflow renderedfirst --output json' "$MOCK_DIR/commands"
+grep -q 'testkube run testworkflow renderedlast --output json' "$MOCK_DIR/commands"
+grep -Fq 'get -f ./testkube/generated.yaml -o json' "$MOCK_DIR/commands"
+if grep -q 'testkube run testworkflow livenessprobe --output json' "$MOCK_DIR/commands" \
+    || grep -q 'testkube get testworkflows' "$MOCK_DIR/commands"; then
+    echo "FAIL: regular workflow selection included livenessprobe or discovered unrelated cluster workflows" >&2
+    exit 1
+fi
+[[ -f "$MOCK_DIR/testkube-results-AKS-renderedfirst.json" \
+    && -f "$MOCK_DIR/testkube-results-AKS-renderedlast.json" ]] || {
+    echo "FAIL: regular workflow execution evidence was not saved" >&2
+    exit 1
+}
+echo "PASS: regular-rendered-workflows"
+
 export MOCK_CASE=explicit-workflow
 export MOCK_DIR="$test_dir/explicit-workflow"
+export MOCK_WORKFLOWS='["renderedcustom"]'
 execution_directory="$MOCK_DIR/executions"
 mkdir -p "$MOCK_DIR"
-if ! bash "$workflow_script" --run-existing customconfigmaperror "$execution_directory" \
+printf 'kind: TestWorkflow\nmetadata:\n  name: renderedcustom\n' > "$MOCK_DIR/generated.yaml"
+if ! bash "$workflow_script" --run-existing "$MOCK_DIR/generated.yaml" "$execution_directory" \
     > "$MOCK_DIR/output" 2>&1; then
     cat "$MOCK_DIR/output"
     echo "FAIL: selected workflow execution did not complete successfully" >&2
     exit 1
 fi
 
-submission="$execution_directory/execution-customconfigmaperror/submission.json"
-execution="$execution_directory/execution-customconfigmaperror/execution.json"
-if ! jq -e '.id == "execution-customconfigmaperror"' "$submission" > /dev/null \
-    || ! jq -e '.id == "execution-customconfigmaperror" and .workflow.name == "customconfigmaperror" and .result.status == "passed"' "$execution" > /dev/null \
-    || [[ ! -f "$execution_directory/execution-customconfigmaperror/artifacts/artifact" ]]; then
+submission="$execution_directory/execution-renderedcustom/submission.json"
+execution="$execution_directory/execution-renderedcustom/execution.json"
+if ! jq -e '.id == "execution-renderedcustom"' "$submission" > /dev/null \
+    || ! jq -e '.id == "execution-renderedcustom" and .workflow.name == "renderedcustom" and .result.status == "passed"' "$execution" > /dev/null \
+    || [[ ! -f "$execution_directory/execution-renderedcustom/artifacts/artifact" ]]; then
     cat "$MOCK_DIR/output"
     echo "FAIL: selected workflow execution evidence was incomplete or mismatched" >&2
     exit 1
@@ -155,22 +208,25 @@ fi
     echo "FAIL: selected-workflow mode ran more than one workflow" >&2
     exit 1
 }
-grep -q 'testkube watch testworkflowexecution execution-customconfigmaperror' "$MOCK_DIR/commands"
-grep -q 'testkube get testworkflowexecution execution-customconfigmaperror --output json' "$MOCK_DIR/commands"
-grep -q 'testkube download artifacts execution-customconfigmaperror' "$MOCK_DIR/commands"
+grep -q 'testkube watch testworkflowexecution execution-renderedcustom' "$MOCK_DIR/commands"
+grep -q 'testkube get testworkflowexecution execution-renderedcustom --output json' "$MOCK_DIR/commands"
+grep -q 'testkube download artifacts execution-renderedcustom' "$MOCK_DIR/commands"
+grep -Fq "get -f $MOCK_DIR/generated.yaml -o json" "$MOCK_DIR/commands"
 echo "PASS: explicit-workflow"
 
 export MOCK_CASE=running-then-passed
 export MOCK_DIR="$test_dir/running-then-passed"
+export MOCK_WORKFLOWS='["renderedcustom"]'
 mkdir -p "$MOCK_DIR"
-if ! bash "$workflow_script" --run-existing customconfigmaperror "$MOCK_DIR/executions" \
+printf 'kind: TestWorkflow\nmetadata:\n  name: renderedcustom\n' > "$MOCK_DIR/generated.yaml"
+if ! bash "$workflow_script" --run-existing "$MOCK_DIR/generated.yaml" "$MOCK_DIR/executions" \
     > "$MOCK_DIR/output" 2>&1; then
     cat "$MOCK_DIR/output"
     echo "FAIL: selected workflow did not wait for a terminal execution status" >&2
     exit 1
 fi
 [[ $(cat "$MOCK_DIR/get-count") -eq 2 ]] \
-    && jq -e '.result.status == "passed"' "$MOCK_DIR/executions/execution-customconfigmaperror/execution.json" > /dev/null \
+    && jq -e '.result.status == "passed"' "$MOCK_DIR/executions/execution-renderedcustom/execution.json" > /dev/null \
     || {
     cat "$MOCK_DIR/output"
     echo "FAIL: selected workflow returned before the execution reached terminal status" >&2
@@ -180,28 +236,32 @@ echo "PASS: running-then-passed"
 
 export MOCK_CASE=execution-failure
 export MOCK_DIR="$test_dir/execution-failure"
+export MOCK_WORKFLOWS='["renderedcustom"]'
 mkdir -p "$MOCK_DIR"
-if ! bash "$workflow_script" --run-existing customconfigmaperror "$MOCK_DIR/executions" \
+printf 'kind: TestWorkflow\nmetadata:\n  name: renderedcustom\n' > "$MOCK_DIR/generated.yaml"
+if ! bash "$workflow_script" --run-existing "$MOCK_DIR/generated.yaml" "$MOCK_DIR/executions" \
     > "$MOCK_DIR/output" 2>&1; then
     cat "$MOCK_DIR/output"
     echo "FAIL: terminal workflow failure was not returned as execution evidence" >&2
     exit 1
 fi
 jq -e '.result.status == "failed"' \
-    "$MOCK_DIR/executions/execution-customconfigmaperror/execution.json" > /dev/null
+    "$MOCK_DIR/executions/execution-renderedcustom/execution.json" > /dev/null
 echo "PASS: terminal-workflow-failure"
 
 export MOCK_CASE=watch-failure
 export MOCK_DIR="$test_dir/watch-failure"
+export MOCK_WORKFLOWS='["renderedcustom"]'
 mkdir -p "$MOCK_DIR"
-if ! bash "$workflow_script" --run-existing customconfigmaperror "$MOCK_DIR/executions" \
+printf 'kind: TestWorkflow\nmetadata:\n  name: renderedcustom\n' > "$MOCK_DIR/generated.yaml"
+if ! bash "$workflow_script" --run-existing "$MOCK_DIR/generated.yaml" "$MOCK_DIR/executions" \
     > "$MOCK_DIR/output" 2>&1; then
     cat "$MOCK_DIR/output"
     echo "FAIL: watch failure prevented exact execution evidence from being returned" >&2
     exit 1
 fi
-[[ ! -f "$MOCK_DIR/executions/execution-customconfigmaperror/watch-failed" ]] \
-    && jq -e '.result.status == "passed"' "$MOCK_DIR/executions/execution-customconfigmaperror/execution.json" > /dev/null || {
+[[ ! -f "$MOCK_DIR/executions/execution-renderedcustom/watch-failed" ]] \
+    && jq -e '.result.status == "passed"' "$MOCK_DIR/executions/execution-renderedcustom/execution.json" > /dev/null || {
     echo "FAIL: a successful terminal execution was marked failed because watch errored" >&2
     exit 1
 }
@@ -209,14 +269,16 @@ echo "PASS: watch-failure"
 
 export MOCK_CASE=artifact-failure
 export MOCK_DIR="$test_dir/artifact-failure"
+export MOCK_WORKFLOWS='["renderedcustom"]'
 mkdir -p "$MOCK_DIR"
-if bash "$workflow_script" --run-existing customconfigmaperror "$MOCK_DIR/executions" \
+printf 'kind: TestWorkflow\nmetadata:\n  name: renderedcustom\n' > "$MOCK_DIR/generated.yaml"
+if bash "$workflow_script" --run-existing "$MOCK_DIR/generated.yaml" "$MOCK_DIR/executions" \
     > "$MOCK_DIR/output" 2>&1; then
     cat "$MOCK_DIR/output"
     echo "FAIL: artifact download failure was reported as success" >&2
     exit 1
 fi
-[[ -f "$MOCK_DIR/executions/execution-customconfigmaperror/execution.json" ]] || {
+[[ -f "$MOCK_DIR/executions/execution-renderedcustom/execution.json" ]] || {
     echo "FAIL: terminal execution evidence was not retained after artifact failure" >&2
     exit 1
 }

@@ -51,6 +51,11 @@ def save(path, value):
     Path(path).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
+def private_evidence_root(evidence, root=None):
+    root = root or evidence
+    return root.with_name(root.name + "-private") / evidence.relative_to(root)
+
+
 def resource_path(base, value, boundary):
     result = (Path(base) / value).resolve()
     if not result.is_relative_to(Path(boundary).resolve()) or not result.is_file():
@@ -422,7 +427,9 @@ def sibling_rbac_condition():
 class Host:
     def __init__(self, args, scenario, commands):
         self.args, self.scenario, self.commands = args, scenario, commands
-        self.kubeconfig = args.evidence / "kubeconfig"
+        self.private_evidence = private_evidence_root(args.evidence)
+        self.private_evidence.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.kubeconfig = self.private_evidence / "kubeconfig"
         self.receipt_path = args.evidence / "ownership.json"
         self.receipt = None
         self.reused = False
@@ -2081,17 +2088,19 @@ def public_testkube_reports(private_artifacts, staged_artifacts):
     return reports_passed and ran_test
 
 
-def publish_testkube_evidence(destination, workflow, host=None, env=None):
-    private_root = destination / ".azure" / "testkube-executions" / "ConfigTests" / workflow
-    verify_evidence_path(destination, private_root)
+def publish_testkube_evidence(destination, workflow, host=None, env=None, *, evidence_root=None):
+    private_base = private_evidence_root(
+        destination, evidence_root if host is None else host.args.evidence)
+    private_root = private_base / "testkube-executions" / "ConfigTests" / workflow
+    verify_evidence_path(private_base, private_root)
     submissions = list(private_root.glob("*/submission.json"))
     if len(submissions) != 1:
         raise ValueError(f"Expected one TestKube submission record for {workflow}, found {len(submissions)}")
     submission_path = submissions[0]
     case_dir = submission_path.parent
     execution_file = case_dir / "execution.json"
-    verify_evidence_path(destination, submission_path)
-    verify_evidence_path(destination, execution_file)
+    verify_evidence_path(private_base, submission_path)
+    verify_evidence_path(private_base, execution_file)
     submission = load(submission_path)
     execution_id = submission.get("id") if isinstance(submission, dict) else None
     if (not isinstance(execution_id, str)
@@ -2145,7 +2154,7 @@ def publish_testkube_evidence(destination, workflow, host=None, env=None):
                                       env=env, private=True)
                 finally:
                     host.commands.deadline = deadline
-            verify_evidence_path(destination, private_artifacts)
+            verify_evidence_path(private_base, private_artifacts)
             if not private_artifacts.is_dir():
                 raise RuntimeError("TestKube artifact directory is missing")
             reports_passed = public_testkube_reports(private_artifacts, staged_artifacts)
@@ -2205,9 +2214,10 @@ def settle_workflow(host, destination, workflow, env):
     if not (destination / "testkube-submission-started").exists():
         return (not (destination / "testkube-mutation-started").exists()
                 or (destination / "testkube-mutation-settled").exists())
-    private_root = destination / ".azure" / "testkube-executions" / "ConfigTests" / workflow
+    private_base = private_evidence_root(destination, host.args.evidence)
+    private_root = private_base / "testkube-executions" / "ConfigTests" / workflow
     try:
-        verify_evidence_path(destination, private_root)
+        verify_evidence_path(private_base, private_root)
     except ValueError as failure:
         print(f"Invalid execution evidence for {workflow}: {failure}", flush=True)
         return False
@@ -2217,13 +2227,13 @@ def settle_workflow(host, destination, workflow, env):
         return False
     try:
         submission = submissions[0]
-        verify_evidence_path(destination, submission)
+        verify_evidence_path(private_base, submission)
         execution_id = load(submission)["id"]
         if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", execution_id)
                 or submission.parent.name != execution_id):
             raise ValueError("invalid execution ID")
         execution_file = submission.parent / "execution.json"
-        verify_evidence_path(destination, execution_file)
+        verify_evidence_path(private_base, execution_file)
 
         if execution_file.exists():
             try:
@@ -2330,14 +2340,14 @@ def run_suite(host, suite, destination, expression, template="testkube-test-crs.
             raise RuntimeError(f"Failed to apply TestKube workflow: {error}") from error
         (destination / "testkube-mutation-settled").touch()
         (destination / "testkube-submission-started").touch()
-        # TestKube responses can contain environment values; the publisher excludes .azure.
-        execution_root = destination / ".azure" / "testkube-executions" / "ConfigTests" / workflow
-        verify_evidence_path(destination, execution_root)
+        private_base = private_evidence_root(destination, host.args.evidence)
+        execution_root = private_base / "testkube-executions" / "ConfigTests" / workflow
+        verify_evidence_path(private_base, execution_root)
         execution_root.mkdir(parents=True, exist_ok=True)
         runner = test_dir / "testkube" / "run-testkube-workflow.sh"
-        host.commands.run(["bash", str(runner), "--run-existing", workflow, str(execution_root)],
+        host.commands.run(["bash", str(runner), "--run-existing", f"./testkube/{target}", str(execution_root)],
                           cwd=cwd, env=env, private=True)
-        publish_testkube_evidence(destination, workflow)
+        publish_testkube_evidence(destination, workflow, evidence_root=host.args.evidence)
         published = True
         result = workflow_result(destination, workflow, source_sha, runner_image)
         print("TestKube execution evidence: " + json.dumps(result), flush=True)
@@ -3930,7 +3940,8 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
     env = deployment_env(args, resolved["kubernetesVersion"], proxy="private-api" in scenario["clusterFeatures"])
     host = Host(args, scenario, commands)
     transport = ExitStack()
-    outcome = {"scenario": scenario["id"], "runId": args.run_id, "executionEngine": "testkube",
+    outcome = {"scenario": scenario["id"], "runId": args.run_id, "buildId": os.environ["BUILD_BUILDID"],
+               "executionEngine": "testkube",
                "sourceSha": source, "status": "RUNNING", "settings": {}}
     reference_apps_ready = False
     baseline = None
@@ -4178,10 +4189,125 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
     return outcome
 
 
+def aggregate(args):
+    variants, _ = catalog(args.settings_root)
+    matrix = validate_matrix(load(args.matrix), variants)
+    report = {"buildId": args.build_id, "sourceSha": args.source_sha,
+              "status": "BLOCKED", "approval": "not-performed", "merge": "not-performed",
+              "scenarioErrors": [], "scanEvidenceGaps": [], "vulnerabilityFindings": []}
+    if not args.build_id or not re.fullmatch(r"[0-9a-f]{40,64}", args.source_sha or ""):
+        raise ValueError("Aggregate requires the current build ID and exact source SHA")
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.windows_manifest_digest or ""):
+        raise ValueError("Aggregate requires the immutable Windows build manifest")
+    windows_images = {image["ref"] for image in resolve_tag("collector", args.windows_manifest_digest)
+                      if image["os"] == "windows" and image["arch"] == "amd64"}
+    observed_images = set()
+    for row in matrix["scenarios"]:
+        if row.get("blockedReason"):
+            continue
+        name = row["id"]
+        artifact_name = re.compile(
+            rf"scenario-e2e-{re.escape(args.build_id)}-{re.escape(name)}-[1-9][0-9]*-[1-9][0-9]*")
+        artifacts = [path for path in args.evidence.iterdir() if artifact_name.fullmatch(path.name)]
+        try:
+            if len(artifacts) != 1:
+                raise ValueError("Expected one current-run scenario artifact")
+            evidence = artifacts[0]
+            result = load(evidence / "result.json")
+            if (not isinstance(result, dict) or result.get("scenario") != name
+                    or result.get("status") != "PASS" or result.get("sourceSha") != args.source_sha
+                    or str(result.get("buildId")) != args.build_id):
+                raise ValueError("Scenario did not pass for this build and source")
+            settings = result.get("settings")
+            if not isinstance(settings, dict) or set(settings) != set(scenario_settings(row, variants)):
+                raise ValueError("Incomplete settings coverage")
+            suites = result.get("suites")
+            expected_suites = set(health_suites())
+            if "otlp" in row["clusterFeatures"]:
+                expected_suites.add("otlp")
+            if "otlp" in row["clusterFeatures"] or {"ampls", "http-proxy"} <= set(row["clusterFeatures"]):
+                expected_suites.add("otlp-processes")
+            if not isinstance(suites, dict) or set(suites) != expected_suites:
+                raise ValueError("Incomplete health suite coverage")
+            for setting, execution in settings.items():
+                labels = set(variants[setting].get("ginkgoLabels", []))
+                required = []
+                if labels & {"config-processing-customer-settings-v1", "config-processing-customer-settings-v2"}:
+                    required.append("aliasIngestion")
+                if setting == "collector-controls":
+                    required.append("ksmAllowlist")
+                if setting == "windows":
+                    required.append("nodeConfigMapIngestion")
+                if not isinstance(execution, dict) or any(key not in execution for key in required):
+                    raise ValueError("Required dependent ingestion evidence is missing")
+            for execution in [*settings.values(), *suites.values()]:
+                if not isinstance(execution, dict) or execution.get("status") != "passed":
+                    raise ValueError("Missing passed TestKube execution")
+                for dependency in ("aliasIngestion", "ksmAllowlist", "nodeConfigMapIngestion"):
+                    if dependency in execution and (
+                            not isinstance(execution[dependency], dict)
+                            or execution[dependency].get("status") != "passed"):
+                        raise ValueError("Dependent ingestion execution did not pass")
+            ingestion = result.get("ingestion")
+            resources = result.get("resources")
+            if (not isinstance(ingestion, dict) or ingestion.get("status") != "fresh"
+                    or ingestion.get("marker") != result.get("runId")
+                    or not isinstance(resources, dict) or resources.get("retained") is not True):
+                raise ValueError("Fresh ingestion or retained resource evidence is missing")
+            if ("coverageGaps" in result and (
+                    not isinstance(result["coverageGaps"], list) or result["coverageGaps"])) or any(
+                    key in result for key in ("fixtureCleanupError", "retentionError", "error")):
+                raise ValueError("Scenario reports coverage or cleanup failure")
+            for phase in ("before", "after"):
+                images = load(evidence / f"images-{phase}.json")
+                if (not isinstance(images, list) or not images
+                        or any(not isinstance(image, dict) or not DIGEST.fullmatch(
+                            image.get("image", "")) or not image.get("imageID") for image in images)):
+                    raise ValueError("Runtime image evidence is incomplete")
+                observed_images.update(image["imageID"]
+                                       for image in images if image.get("component") == "collector")
+        except (ValueError, OSError, KeyError) as failure:
+            report["scenarioErrors"].append({"scenario": name, "error": str(failure)})
+    comparisons = {}
+    for path in args.evidence.glob("vulnerability-*/**/comparison.json"):
+        comparison = load(path)
+        if not isinstance(comparison, dict) or not isinstance(comparison.get("scope"), str):
+            raise ValueError("Malformed scan comparison")
+        scope = comparison["scope"]
+        comparisons.setdefault(scope, []).append(comparison)
+    required = (
+        "Linux/amd64 collector HIGH/CRITICAL/MEDIUM findings with fixes; not full image clearance",
+        "Linux/amd64 collector Qualys QIDs; not full image clearance",
+        "Windows Server 2019/amd64 collector Qualys QIDs; not full image clearance",
+        "Windows Server 2022/amd64 collector Qualys QIDs; not full image clearance",
+    )
+    for scope in required:
+        matches = comparisons.get(scope, [])
+        candidate = matches[0].get("candidate") if len(matches) == 1 else None
+        image = (candidate.get("image", candidate.get("requestedRef", ""))
+                 if isinstance(candidate, dict) else "")
+        if (len(matches) != 1 or matches[0].get("verdict") not in {"PASS", "COMPLETE", "FINDINGS"}
+                or not DIGEST.fullmatch(image)
+                or (scope.startswith("Windows Server ") and image not in windows_images)
+                or (not scope.startswith("Windows Server 2019/")
+                and not any(
+                    runtime.endswith(image.rsplit("@", 1)[-1]) for runtime in observed_images))):
+            report["scanEvidenceGaps"].append(scope)
+        elif matches[0]["verdict"] == "FINDINGS":
+            report["vulnerabilityFindings"].append(scope)
+    if not report["scenarioErrors"] and not report["scanEvidenceGaps"]:
+        report["status"] = "ELIGIBLE_FOR_HUMAN_REVIEW"
+    with args.output.open("x", encoding="utf-8") as output:
+        json.dump(report, output, indent=2)
+        output.write("\n")
+    print(json.dumps(report))
+    return int(report["status"] == "BLOCKED")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("validate", "compile", "plan", "preflight", "run",
-                                           "cleanup", "revoke-bootstrap", "close-private-api"))
+                                           "cleanup", "revoke-bootstrap", "close-private-api", "aggregate"))
     parser.add_argument("--matrix", type=Path, default=ROOT / "matrix.json")
     parser.add_argument("--settings-root", type=Path, default=ROOT / "settings")
     parser.add_argument("--scenario", default="default")
@@ -4192,8 +4318,16 @@ def main(argv=None):
     parser.add_argument("--kubectl", default="kubectl", help="kubectl executable name or absolute path")
     parser.add_argument("--tools-bin", type=Path, help="Directory containing scoped TestKube CLI/jq executables")
     parser.add_argument("--evidence", type=Path, required=True)
+    parser.add_argument("--build-id")
+    parser.add_argument("--source-sha")
+    parser.add_argument("--windows-manifest-digest")
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--max-run-seconds", type=int, default=14400)
     args = parser.parse_args(argv)
+    if args.action == "aggregate":
+        if args.output is None:
+            parser.error("Aggregate requires --output")
+        return aggregate(args)
     if args.action == "run":
         if os.environ.get("ENVIRONMENT_NAME") != "Prometheus-Collector":
             raise ValueError("Cluster scenarios require the Prometheus-Collector deployment environment")

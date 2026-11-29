@@ -259,11 +259,12 @@ def test_publication_keeps_test_results_without_raw_execution_environment(mode):
                 return ""
 
         args = SimpleNamespace(
-            source_sha="a" * 40, kubectl="kubectl", run_id=str(uuid.uuid4()), evidence=destination,
+            source_sha="a" * 40, kubectl="kubectl", run_id=str(uuid.uuid4()), evidence=root / "evidence",
         )
         host = SimpleNamespace(
             args=args, scenario={"platforms": ["linux"]}, query_endpoint="https://example",
-            query_client_id="client", cluster_name="cluster", kubeconfig=destination / "kubeconfig",
+            query_client_id="client", cluster_name="cluster",
+            kubeconfig=root / "evidence-private" / "kubeconfig",
             commands=Commands(), kube=lambda *_, **__: "",
         )
         runner = load_runner()
@@ -302,11 +303,16 @@ def test_publication_keeps_test_results_without_raw_execution_environment(mode):
                                                     "invalid-state", "report-mismatch", "split-reports",
                                                     "junit-status-mismatch"} else [])
 
-        filter_path = RUNNER.parents[3] / ".pipelines" / "pr-e2e" / "build" / "filter_evidence.py"
-        stage = runpy.run_path(str(filter_path))["stage"]
-        publication = root / "publication"
-        stage(root / "evidence", publication, environment={})
-        case = publication / "case" / "testkube-executions" / "ConfigTests" / "common" / "execution-id"
+        private_case = (root / "evidence-private" / "case" / "testkube-executions" /
+                        "ConfigTests" / "common" / "execution-id")
+        assert not private_case.is_relative_to(args.evidence)
+        raw_execution = private_case / "execution.json"
+        if mode == "passed":
+            assert raw_execution.is_file()
+        assert all(secret not in path.read_text() for path in args.evidence.rglob("*.json"))
+        if raw_execution.exists():
+            assert secret in raw_execution.read_text()
+        case = destination / "testkube-executions" / "ConfigTests" / "common" / "execution-id"
         published_execution = json.loads((case / "execution.json").read_text())
         assert published_execution["result"]["status"] == status
         assert published_execution["result"]["statusDetails"]["reason"] == "unschedulable"
@@ -318,7 +324,7 @@ def test_publication_keeps_test_results_without_raw_execution_environment(mode):
                     "invalid-junit", "invalid-ginkgo", "invalid-state", "report-mismatch",
                     "split-reports", "junit-status-mismatch"}:
             assert not (case / "artifacts").exists()
-            summary = json.loads((publication / "case" / "testkube-results-ConfigTests.json").read_text())
+            summary = json.loads((destination / "testkube-results-ConfigTests.json").read_text())
             assert summary["status"] == "failed" and summary["artifact_status"] == "unavailable"
         else:
             report = ET.parse(case / "artifacts" / "junit.xml").getroot()
@@ -334,11 +340,11 @@ def test_publication_keeps_test_results_without_raw_execution_environment(mode):
             if status == "failed":
                 assert specs[0]["Failure"]["Location"]["LineNumber"] == 3
             if mode in {"skipped-only", "suite-failed"}:
-                summary = json.loads((publication / "case" / "testkube-results-ConfigTests.json").read_text())
+                summary = json.loads((destination / "testkube-results-ConfigTests.json").read_text())
                 assert summary["status"] == "failed" and summary["artifact_status"] == "available"
                 if mode == "suite-failed":
                     assert cases[-1].find("failure") is not None
-        contents = "".join(path.read_text(encoding="utf-8") for path in publication.rglob("*") if path.is_file())
+        contents = "".join(path.read_text(encoding="utf-8") for path in destination.rglob("*") if path.is_file())
         assert secret not in contents
     finally:
         shutil.rmtree(root)
@@ -349,7 +355,9 @@ def test_summary_write_failure_is_atomic_and_publication_can_be_reconciled():
     root.mkdir()
     try:
         destination = root / "case"
-        case = destination / ".azure" / "testkube-executions" / "ConfigTests" / "common" / "execution-id"
+        destination.mkdir()
+        private_base = destination.with_name(destination.name + "-private")
+        case = private_base / "testkube-executions" / "ConfigTests" / "common" / "execution-id"
         (case / "artifacts").mkdir(parents=True)
         (case / "submission.json").write_text(json.dumps({"id": "execution-id"}))
         (case / "execution.json").write_text(json.dumps({
@@ -389,7 +397,9 @@ def test_failed_partial_report_removal_never_publishes_partial_data():
     root.mkdir()
     try:
         destination = root / "case"
-        case = destination / ".azure" / "testkube-executions" / "ConfigTests" / "common" / "execution-id"
+        destination.mkdir()
+        private_base = destination.with_name(destination.name + "-private")
+        case = private_base / "testkube-executions" / "ConfigTests" / "common" / "execution-id"
         (case / "artifacts").mkdir(parents=True)
         (case / "submission.json").write_text(json.dumps({"id": "execution-id"}))
         (case / "execution.json").write_text(json.dumps({
@@ -422,11 +432,7 @@ def test_failed_partial_report_removal_never_publishes_partial_data():
         assert not (public / "artifacts").exists()
         summary = json.loads((destination / "testkube-results-ConfigTests.json").read_text())
         assert summary["status"] == "failed" and summary["artifact_status"] == "unavailable"
-        filter_path = RUNNER.parents[3] / ".pipelines" / "pr-e2e" / "build" / "filter_evidence.py"
-        stage = runpy.run_path(str(filter_path))["stage"]
-        publication = root / "publication"
-        stage(destination, publication, environment={})
-        contents = "".join(path.read_text(encoding="utf-8") for path in publication.rglob("*") if path.is_file())
+        contents = "".join(path.read_text(encoding="utf-8") for path in destination.rglob("*") if path.is_file())
         assert "partial-secret" not in contents and "report-private-secret" not in contents
     finally:
         shutil.rmtree(root)
@@ -434,15 +440,17 @@ def test_failed_partial_report_removal_never_publishes_partial_data():
 
 @pytest.mark.parametrize("scope,linked", [
     ("case", ("submission.json",)), ("case", ("execution.json",)),
-    ("case", ("artifacts", "junit.xml")), ("destination", (".azure",)),
-    ("destination", (".azure", "testkube-executions", "ConfigTests", "common")),
+    ("case", ("artifacts", "junit.xml")),     ("destination", ("testkube-executions",)),
+    ("destination", ("testkube-executions", "ConfigTests", "common")),
 ])
 def test_linked_execution_evidence_cannot_be_published_or_used_to_abort(scope, linked):
     root = Path(".scenario-privacy-" + uuid.uuid4().hex)
     root.mkdir()
     try:
         destination = root / "case"
-        case = destination / ".azure" / "testkube-executions" / "ConfigTests" / "common" / "execution-id"
+        destination.mkdir()
+        private_base = destination.with_name(destination.name + "-private")
+        case = private_base / "testkube-executions" / "ConfigTests" / "common" / "execution-id"
         (case / "artifacts").mkdir(parents=True)
         (case / "submission.json").write_text(json.dumps({"id": "execution-id"}))
         (case / "execution.json").write_text(json.dumps({
@@ -453,12 +461,12 @@ def test_linked_execution_evidence_cannot_be_published_or_used_to_abort(scope, l
         (destination / "testkube-results-ConfigTests.json").write_text('{"executions":[]}')
         calls = []
         host = SimpleNamespace(
-            args=SimpleNamespace(kubectl="kubectl"),
+            args=SimpleNamespace(kubectl="kubectl", evidence=destination),
             commands=SimpleNamespace(deadline=None, run=lambda *args, **kwargs: calls.append(args)),
         )
         runner = load_runner()
         original_is_symlink = Path.is_symlink
-        link_path = (case if scope == "case" else destination).joinpath(*linked)
+        link_path = (case if scope == "case" else private_base).joinpath(*linked)
         is_symlink = lambda path: path == link_path or original_is_symlink(path)
         with patch.object(Path, "is_symlink", is_symlink):
             if scope == "case" and linked[0] == "artifacts":

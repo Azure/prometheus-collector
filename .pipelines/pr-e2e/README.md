@@ -11,7 +11,6 @@ stage IDs and must match the runnable rows in `matrix.json`.
 
 | Folder | Contents |
 |---|---|
-| `build/` | Candidate evidence filtering. |
 | `scan/` | Image resolution, Trivy/Qualys scans, and baseline comparisons. |
 | `templates/` | Appended SRE stages and cluster scenario steps. |
 
@@ -19,9 +18,10 @@ stage IDs and must match the runnable rows in `matrix.json`.
 
 1. Pipeline 440 pushes the collector, target allocator and config-reader images.
    On SRE branches, the collector's HIGH/CRITICAL/MEDIUM, fixed-only Trivy scan
-   emits JSON once, converts that same result to the table output, and retains the
-   full package inventory and DB snapshot for comparison. Other images keep the
-   ordinary filtered scan. Retries publish separate artifacts; the scan job's
+   emits vulnerability-only JSON, converts that retained result to table output,
+   and keeps the full package inventory and DB snapshot for comparison. Secret
+   matches are omitted from retained evidence. Other images keep the ordinary
+   filtered scan. Retries publish separate artifacts; the scan job's
    output variable selects its artifact through a native pipeline-artifact input.
 2. The SRE-only stages run after `Build` succeeds, using the same build ID and commit.
    Stage dependencies enforce Build success; no ADO API lookup or build receipt is
@@ -30,7 +30,7 @@ stage IDs and must match the runnable rows in `matrix.json`.
    CoMET uses each Windows producer job's immutable push digest as the child input.
 3. `scan_trivy.py` compares filtered build-image Trivy findings with the released
    baseline using the same scanner version and DB. Open and new findings are
-   reported and fail the comparison; missing evidence and scanner errors also
+   reported without failing the comparison; missing evidence and scanner errors
    block it. Scenario stages depend on `Build` and the runner import, not this
    scan stage, so the findings do not prevent scenario execution.
    Findings in collector binaries owned by the separate OpenTelemetry Collector
@@ -46,9 +46,22 @@ stage IDs and must match the runnable rows in `matrix.json`.
    latest Ginkgo runner into its ACR and passes its resolved digest to TestKube.
    Network probe ServiceMonitors use per-run names; cleanup removes only the
    monitor created by that execution.
-   Published evidence excludes YAML and
-   credential files and filters known secret patterns; it may not detect every
-   secret.
+   Published scenario artifacts contain sanitized JSON/XML only; raw YAML,
+   rendered manifests, command history, logs, and credential files are excluded.
+   Raw TestKube responses stay in a private temporary directory. Qualys wrapper
+   logs are private, temporary and not published. CoMET failures retain only
+   allowlisted diagnostic categories, never raw scanner text. Trivy retains vulnerability results
+   only, omitting raw secret matches and scan logs. These controls do not
+   guarantee that every secret is absent.
+5. `ScenarioApproval` depends on every scenario and scanner stage succeeding.
+   The existing scenario runner aggregates current-run artifacts, requiring
+   each retained setting and health suite, fresh ingestion, retained resources,
+   source/build identity and scan-to-runtime collector digest agreement.
+   Windows 2019 is built/scanned but has no retained node pool; its scan is
+   bound to the immutable build manifest, not a fictitious runtime.
+   Missing scanner evidence or reported coverage/cleanup gaps block review
+   readiness; ordinary findings remain visible without becoming scanner errors.
+   A skipped aggregate stage is not approval. No gate approves or merges a PR.
 
 Comparison reports retain `candidate` and `baseline` keys. Existing cluster
 installation modes and fixture resource names, including `candidate-addon`
@@ -57,7 +70,7 @@ and `candidate-*` resources, and the runner ACR repository path remain unchanged
 ## Run locally
 
 ```powershell
-$env:PYTHONPATH = ".pipelines\pr-e2e\build;.pipelines\pr-e2e\scan"
+$env:PYTHONPATH = ".pipelines\pr-e2e\scan"
 python .pipelines\pr-e2e\scan\scan_trivy.py --producer-scan <downloaded-scan-artifact> --baseline-image <repo@sha256:...> --platform linux/amd64 --output <dir>
 ```
 

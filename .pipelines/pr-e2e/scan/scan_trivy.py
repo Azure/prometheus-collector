@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.error import HTTPError
@@ -79,6 +80,26 @@ def utc(value):
     return parsed.astimezone(timezone.utc)
 
 
+def run_private_trivy_scan(command, environment):
+    with TemporaryDirectory(prefix="trivy-private-") as directory:
+        result_path = Path(directory) / "result.json"
+        log_path = Path(directory) / "scan.log"
+        command = command.copy()
+        command[command.index("--output") + 1] = str(result_path)
+        for attempt in range(5):
+            with log_path.open("w", encoding="utf-8") as log:
+                result = subprocess.run(command, env=environment, stdout=log,
+                                        stderr=subprocess.STDOUT, check=False)
+            retryable = b"TOOMANYREQUESTS" in log_path.read_bytes()
+            if result.returncode == 0 or attempt == 4 or not retryable:
+                break
+            print(f"Error: Too many requests to the Trivy server. Retrying ({attempt + 1}/5)",
+                  file=sys.stderr, flush=True)
+            time.sleep(5)
+        raw_result = result_path.read_bytes() if result.returncode == 0 else None
+        return result.returncode, raw_result
+
+
 def scan(image, platform, output, database_from=None):
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise ValueError("An immutable child image digest is required")
@@ -112,23 +133,64 @@ def scan(image, platform, output, database_from=None):
         shutil.copytree(database, output / "cache" / "db")
         command.insert(-1, "--skip-db-update")
     started = datetime.now(timezone.utc).isoformat()
-    for attempt in range(5):
-        with (trivy / "scan.log").open("w", encoding="utf-8") as log:
-            result = subprocess.run(command, env=environment, stdout=log, stderr=subprocess.STDOUT, check=False)
-        retryable = b"TOOMANYREQUESTS" in (trivy / "scan.log").read_bytes()
-        if result.returncode == 0 or attempt == 4 or not retryable:
-            break
-        print(f"Error: Too many requests to the Trivy server. Retrying ({attempt + 1}/5)", file=sys.stderr, flush=True)
-        time.sleep(5)
+    exit_code, raw_result = run_private_trivy_scan(command, environment)
     metadata = {
-        "exitCode": result.returncode, "startedUtc": started,
+        "exitCode": exit_code, "startedUtc": started,
         "finishedUtc": datetime.now(timezone.utc).isoformat(),
         "requestedRef": image, "platform": platform, "command": command,
         "scope": "discovery-only; not CoMET/QID or full-image clearance",
     }
-    (trivy / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-    if result.returncode:
-        raise ValueError(f"Trivy exited {result.returncode}; diagnostics retained in {trivy}")
+    if exit_code:
+        (trivy / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        raise ValueError(f"Trivy exited {exit_code}; scan metadata retained in {trivy}")
+    result_path = trivy / "result.json"
+    sanitized = False
+    try:
+        scanned = json.loads(raw_result.decode("utf-8-sig"))
+        source_metadata = scanned["Metadata"]
+        if image not in source_metadata["RepoDigests"]:
+            raise ValueError("Trivy result does not match the requested child digest")
+        actual_os, actual_arch = platform.split("/")
+        config_data = source_metadata["ImageConfig"]
+        if config_data["os"] != actual_os or config_data["architecture"] != actual_arch:
+            raise ValueError("Trivy result platform mismatch")
+        results = []
+        for item in scanned["Results"]:
+            if item.get("Class") not in ("os-pkgs", "lang-pkgs"):
+                continue
+            results.append({
+                "Target": item["Target"],
+                "Class": item["Class"],
+                "Type": item.get("Type"),
+                "Packages": [{"Name": package["Name"]} for package in item.get("Packages", [])],
+                "Vulnerabilities": [
+                    {key: vulnerability[key] for key in (
+                        "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Severity", "PkgPath",
+                    ) if key in vulnerability}
+                    for vulnerability in item.get("Vulnerabilities") or []
+                ],
+            })
+        data = {
+            "SchemaVersion": 2,
+            "ArtifactName": image,
+            "ArtifactType": "container_image",
+            "Metadata": {
+                "RepoDigests": [image],
+                "ImageConfig": {"os": config_data["os"], "architecture": config_data["architecture"]},
+                "OS": {
+                    "Family": source_metadata["OS"]["Family"],
+                    "Name": source_metadata["OS"]["Name"],
+                },
+            },
+            "Results": results,
+        }
+        result_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        sanitized = True
+        metadata["resultScope"] = "vulnerability-only; secret matches omitted"
+        metadata["resultSha256"] = hashlib.sha256(result_path.read_bytes()).hexdigest()
+    finally:
+        if not sanitized:
+            result_path.unlink(missing_ok=True)
     version = subprocess.run(
         ["trivy", "--cache-dir", str(output / "cache"), "--version", "--format", "json"],
         env=environment, capture_output=True, text=True, check=True,
@@ -146,14 +208,6 @@ def scan(image, platform, output, database_from=None):
     now = datetime.now(timezone.utc)
     if not now - timedelta(hours=24) <= database_time <= now + timedelta(minutes=5):
         raise ValueError("Trivy database freshness is not established")
-    data = json.loads((trivy / "result.json").read_text(encoding="utf-8-sig"))
-    if image not in data["Metadata"]["RepoDigests"]:
-        raise ValueError("Trivy result does not match the requested child digest")
-    actual_os, actual_arch = platform.split("/")
-    config_data = data["Metadata"]["ImageConfig"]
-    if config_data["os"] != actual_os or config_data["architecture"] != actual_arch:
-        raise ValueError("Trivy result platform mismatch")
-    metadata["resultSha256"] = hashlib.sha256((trivy / "result.json").read_bytes()).hexdigest()
     (trivy / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     return data
 
@@ -198,6 +252,31 @@ def load(directory, now, *, binary_targets=False):
             or hashlib.sha256(raw).hexdigest() != metadata["resultSha256"]
             or metadata["requestedRef"] not in data["Metadata"]["RepoDigests"]):
         raise ValueError("Unbound or unsuccessful Trivy scan")
+    if (metadata.get("resultScope") != "vulnerability-only; secret matches omitted"
+            or any(item.get("Class") not in ("os-pkgs", "lang-pkgs")
+                   for item in data.get("Results", []))):
+        raise ValueError("Trivy evidence contains results outside the vulnerability-only scope")
+    report_metadata = data["Metadata"]
+    if (set(data) != {"SchemaVersion", "ArtifactName", "ArtifactType", "Metadata", "Results"}
+            or data["SchemaVersion"] != 2
+            or data["ArtifactType"] != "container_image"
+            or data["ArtifactName"] != metadata["requestedRef"]
+            or set(report_metadata) != {"RepoDigests", "ImageConfig", "OS"}
+            or report_metadata["RepoDigests"] != [metadata["requestedRef"]]
+            or set(report_metadata["ImageConfig"]) != {"os", "architecture"}
+            or set(report_metadata["OS"]) != {"Family", "Name"}):
+        raise ValueError("Trivy evidence contains fields outside the public report schema")
+    vulnerability_fields = {
+        "VulnerabilityID", "PkgName", "InstalledVersion", "FixedVersion", "Severity", "PkgPath",
+    }
+    required_vulnerability_fields = {"VulnerabilityID", "PkgName", "InstalledVersion", "Severity"}
+    for item in data["Results"]:
+        if (set(item) != {"Target", "Class", "Type", "Packages", "Vulnerabilities"}
+                or any(set(package) != {"Name"} for package in item["Packages"])
+                or any(not required_vulnerability_fields.issubset(vulnerability)
+                       or set(vulnerability) - vulnerability_fields
+                       for vulnerability in item["Vulnerabilities"])):
+            raise ValueError("Trivy evidence contains fields outside the public report schema")
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", metadata["requestedRef"]):
         raise ValueError("Expected child digest")
     config = data["Metadata"]["ImageConfig"]
@@ -340,13 +419,8 @@ def run_comparison(baseline, platform, output, producer_scan):
 
 
 def print_comparison(result, output):
-    from filter_evidence import filter_json
-
     print(json.dumps({"verdict": result["verdict"], "scope": result["scope"], "findingPolicy": result["findingPolicy"],
                       "comparison": str(output / "comparison.json")}, indent=2))
-    secrets = sorted({value for key, value in os.environ.items()
-                      if len(value) >= 8 and re.search(r"(?i)token|secret|password", key)},
-                     key=len, reverse=True)
     fields = ("id", "package", "path", "digest", "installed", "fixed", "severity")
     reasons = {"OPEN": "finding remains in candidate", "CLOSED": "finding absent from covered package",
                "NOT_REPORTED": "baseline finding or package not reported",
@@ -360,7 +434,7 @@ def print_comparison(result, output):
                 for key in fields if (value := finding.get(key)) is not None}
 
     def log_row(label, row):
-        text = json.dumps(filter_json(row, secrets), ensure_ascii=True)
+        text = json.dumps(row, ensure_ascii=True)
         if len(text) <= 3000:
             print(label + " " + text)
         else:
