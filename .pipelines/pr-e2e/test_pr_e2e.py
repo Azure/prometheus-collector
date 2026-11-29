@@ -292,12 +292,12 @@ def test_qualys_passes_token_over_stdin(tmp_path):
     report.assert_called_once_with(directory)
 
 
-def test_qualys_failure_retains_only_safe_diagnostic_categories(tmp_path):
+def test_qualys_failure_retains_only_safe_diagnostic_categories(tmp_path, capsys):
     token = "private-oidc-token"
 
     def fake_run(command, **kwargs):
         if command[:2] == ["docker", "run"]:
-            kwargs["stdout"].write(f"Unauthorized token {token}\nQScanUtil exited with error 255\n")
+            kwargs["stdout"].write(f"Unauthorized token {token} eyJa.b.c\nQScanUtil exited with error 255\n")
             return SimpleNamespace(returncode=255)
         return SimpleNamespace(returncode=0, stdout="linux/amd64")
 
@@ -314,6 +314,8 @@ def test_qualys_failure_retains_only_safe_diagnostic_categories(tmp_path):
     metadata = json.loads((evidence / "metadata.json").read_text())
     assert metadata["failureSignals"] == ["authentication", "qscanutil"]
     assert token not in json.dumps(metadata)
+    printed = capsys.readouterr().err
+    assert "QScanUtil exited" in printed and token not in printed and "eyJa" not in printed
     assert list(evidence.iterdir()) == [evidence / "metadata.json"]
 
 

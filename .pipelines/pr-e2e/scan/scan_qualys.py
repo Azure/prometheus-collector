@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -164,6 +165,10 @@ def scan(image, directory, volume, windows=False):
                     "exitCode": result.returncode, "failureSignals": signals,
                 }, indent=2) + "\n", encoding="utf-8")
                 if result.returncode not in (0, 1):
+                    # ponytail: bounded redacted tail; raw scan.log stays private.
+                    tail = diagnostics.replace(token, "***").splitlines()[-40:]
+                    print("\n".join(re.sub(r"eyJ[\w-]+\.[\w-]+\.[\w-]*", "***", line) for line in tail),
+                          file=sys.stderr)
                     raise ValueError(f"CoMET failed with exit code {result.returncode}; "
                                      f"signals: {', '.join(signals) or 'unclassified (raw output withheld)'}")
                 report(directory)
