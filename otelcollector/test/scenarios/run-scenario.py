@@ -3785,7 +3785,8 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type, expect
         workflow_values = yaml.safe_dump({"global": {"testWorkflows": {"globalTemplate": {
             "enabled": True, "inline": True, "spec": {"container": {"env": environment}},
         }}}})
-    host.commands.run(["helm", "upgrade", "--install", "testkube", str(package),
+    try:
+        host.commands.run(["helm", "upgrade", "--install", "testkube", str(package),
                       "--kubeconfig", str(host.kubeconfig), "--namespace", "testkube",
                       "--create-namespace", "--values", str(REPO / "otelcollector/test/testkube/values.yaml"),
                       *(["--values", "-"] if workflow_values is not None else []),
@@ -3798,6 +3799,16 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type, expect
                       "--set", "mongodb.updateStrategy.type=Recreate",
                       "--set-string", "global.testWorkflows.builtinTemplatesInstaller.nodeSelector.kubernetes\\.io/os=linux",
                       "--wait", "--timeout", "20m"], data=workflow_values, private=True)
+    except RuntimeError:
+        # Helm output is private (proxy values); object status is not, and names the stuck workload.
+        for query in (("get", "pods,deployments,statefulsets,jobs,pvc", "-n", "testkube", "-o", "wide"),
+                      ("get", "events", "-n", "testkube", "--field-selector", "type=Warning",
+                       "--sort-by=.lastTimestamp")):
+            try:
+                print(host.kube(*query)[-6000:], flush=True)
+            except RuntimeError as failure:
+                print(f"TestKube diagnostic unavailable: {failure}", flush=True)
+        raise
     host.kube("annotate", "serviceaccount", "testkube-api-server-tests-job", "-n", "testkube",
               f"azure.workload.identity/client-id={identity['clientId']}", "--overwrite")
     host.kube("apply", "-f", str(REPO / "otelcollector/test/testkube/api-server-permissions.yaml"))

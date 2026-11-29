@@ -111,6 +111,38 @@ def test_image_audit_keeps_derived_evidence_without_logging_pod_environment():
     assert "safe command output" in "".join(logs)
 
 
+def test_testkube_install_failure_prints_only_namespace_status(tmp_path, capsys):
+    runner = load_runner()
+    calls = []
+
+    def az(*args, **_):
+        if args[:2] == ("identity", "create"):
+            return {"principalId": "p", "name": "ama-e2e-tests", "clientId": "c"}
+        if args[:3] == ("role", "assignment", "list"):
+            return [{"scope": "ws", "principalId": args[4], "roleDefinitionId": runner["RBAC_MONITORING_DATA_READER"]}]
+        if args[:2] == ("aks", "show"):
+            return {"kubernetesVersion": "1.36.5", "autoUpgradeProfile": {"upgradeChannel": "stable"},
+                    "oidcIssuerProfile": {"issuerUrl": "https://issuer"},
+                    "securityProfile": {"workloadIdentity": {"enabled": True}}}
+
+    def run(args, **kwargs):
+        assert kwargs.get("private")
+        raise RuntimeError("Command failed (1): helm upgrade: (private command; output redacted)")
+
+    def kube(*args, **kwargs):
+        calls.append((args, kwargs))
+        return "testkube-mongodb-0   0/1   Pending"
+
+    host = SimpleNamespace(receipt={"resourceGroup": "rg"}, scenario={"clusterFeatures": []},
+                           args=SimpleNamespace(evidence=tmp_path), kubeconfig=tmp_path / "kubeconfig",
+                           az=az, kube=kube, commands=SimpleNamespace(run=run))
+    with pytest.raises(RuntimeError, match="private command"):
+        runner["bootstrap_testkube"](host, {"workspaceId": "ws", "clusterName": "aks"}, "chart.tgz", "u", "User")
+    assert [args[:2] for args, _ in calls] == [("get", "pods,deployments,statefulsets,jobs,pvc"), ("get", "events")]
+    assert all(not kwargs.get("private") and "-n" in args for args, kwargs in calls)
+    assert "testkube-mongodb-0   0/1   Pending" in capsys.readouterr().out
+
+
 def test_sensitive_scenario_reads_are_private():
     tree = ast.parse(RUNNER.read_text(encoding="utf-8"))
     kinds = {"pod", "pods", "po", "deployment", "deployments", "deploy",
