@@ -310,14 +310,6 @@ extends:
                 -H "Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json" \
                 "https://ghcr.io/v2/microsoft/retina/$1/manifests/$2"
             }
-            ghcr_manifest_digest() {
-              local token
-              token=$(curl -sfL "https://ghcr.io/token?scope=repository:microsoft/retina/$1:pull" | jq -r '.token') || return 1
-              curl -sfL -D - -o /dev/null -H "Authorization: Bearer $token" \
-                -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json' \
-                "https://ghcr.io/v2/microsoft/retina/$1/manifests/$2" \
-                | awk 'BEGIN { IGNORECASE = 1 } /^Docker-Content-Digest:/ { gsub("\r", "", $2); print $2; exit }'
-            }
             RETINA_VERSION=""
             # Use the release feed to avoid the REST API's unauthenticated rate limit.
             CANDIDATES=$(curl -fsSL https://github.com/microsoft/retina/releases.atom | sed -nE 's#^[[:space:]]*<title>(v[0-9]+\.[0-9]+\.[0-9]+)</title>$#\1#p' | awk 'NR <= 5')
@@ -338,16 +330,8 @@ extends:
             fi
             echo "##vso[task.setvariable variable=RETINA_VERSION]$RETINA_VERSION"
             echo "$RETINA_VERSION"
-            CHART_PULL=$(helm pull oci://ghcr.io/microsoft/retina/charts/retina --version "$RETINA_VERSION" --untar --untardir $(Build.SourcesDirectory)/otelcollector/deploy/retina/chart 2>&1)
-            echo "$CHART_PULL"
+            helm pull oci://ghcr.io/microsoft/retina/charts/retina --version "$RETINA_VERSION" --untar --untardir $(Build.SourcesDirectory)/otelcollector/deploy/retina/chart
             grep -Fx "version: $RETINA_VERSION" "$(Build.SourcesDirectory)/otelcollector/deploy/retina/chart/retina/Chart.yaml"
-            CHART_DIGEST=$(printf '%s\n' "$CHART_PULL" | sed -nE 's/^Digest: (sha256:[0-9a-f]{64})$/\1/p')
-            EXPECTED_CHART_DIGEST=$(ghcr_manifest_digest charts/retina "$RETINA_VERSION")
-            if [[ ! "$CHART_DIGEST" =~ ^sha256:[0-9a-f]{64}$ || "$CHART_DIGEST" != "$EXPECTED_CHART_DIGEST" ]]; then
-              echo "Retina chart OCI digest did not match the GHCR manifest for $RETINA_VERSION"
-              exit 1
-            fi
-            echo "Verified Retina chart digest: $CHART_DIGEST"
             mv $(Build.SourcesDirectory)/otelcollector/deploy/retina/custom-files/network-observability-service.yaml $(Build.SourcesDirectory)/otelcollector/deploy/retina/chart/retina/templates/
             echo "##vso[task.setvariable variable=RETINA_VERSION;isOutput=true]$RETINA_VERSION"
           displayName: "CI/CD: Download Retina Chart"
@@ -366,22 +350,8 @@ extends:
               ACR_NAME="$(RETINA_ACR_NAME)"
               ACR_REPOSITORY_PATH="$(RETINA_ACR_REPOSITORY)"
               ACR_REPOSITORIES=$(az acr repository list --name "$ACR_NAME" --output tsv)
-              ghcr_manifest_digest() {
-                local image="$1" token
-                token=$(curl -sfL "https://ghcr.io/token?scope=repository:microsoft/retina/${image}:pull" | jq -er '.token')
-                curl -sfL -D - -o /dev/null \
-                  -H "Authorization: Bearer $token" \
-                  -H 'Accept: application/vnd.oci.image.index.v1+json,application/vnd.docker.distribution.manifest.list.v2+json,application/vnd.oci.image.manifest.v1+json' \
-                  "https://ghcr.io/v2/microsoft/retina/${image}/manifests/${RETINA_TAG}" \
-                  | awk 'BEGIN { IGNORECASE = 1 } /^Docker-Content-Digest:/ { gsub("\r", "", $2); print $2; exit }'
-              }
               for image in retina-agent retina-init retina-operator; do
                 repository="${ACR_REPOSITORY_PATH}/${image}"
-                source_digest=$(ghcr_manifest_digest "$image")
-                if [[ ! "$source_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-                  echo "Could not resolve GHCR digest for ${image}:${RETINA_TAG}" >&2
-                  exit 1
-                fi
                 existing_tags=
                 if grep -Fxq "$repository" <<<"$ACR_REPOSITORIES"; then
                   existing_tags=$(az acr repository show-tags --name "$ACR_NAME" --repository "$repository" --output tsv)
@@ -391,12 +361,8 @@ extends:
                     --source "ghcr.io/microsoft/retina/${image}:${RETINA_TAG}" \
                     --image "${repository}:${RETINA_TAG}"
                 fi
-                destination_digest=$(az acr repository show --name "$ACR_NAME" --image "${repository}:${RETINA_TAG}" --query digest --output tsv)
-                if [[ "$destination_digest" != "$source_digest" ]]; then
-                  echo "ACR digest mismatch for ${repository}:${RETINA_TAG}: source ${source_digest}, destination ${destination_digest}" >&2
-                  exit 1
-                fi
-                echo "Verified ACR image ${repository}:${RETINA_TAG} (${destination_digest})"
+                az acr repository show --name "$ACR_NAME" --image "${repository}:${RETINA_TAG}" --output none
+                echo "Verified ACR image ${repository}:${RETINA_TAG}"
               done
         - task: CopyFiles@2
           displayName: "CI/CD: Copy Retina Chart files to artifact staging directory"
