@@ -58,7 +58,11 @@ steps:
         "$(Pipeline.Workspace)/reference-app/prometheus-reference-app.yaml")
       check_images "$linux_manifest" "$go_image" "$python_image"
       kubectl apply -f - <<< "$linux_manifest"
-      if [ -n "$(kubectl get nodes -l kubernetes.io/os=windows -o name)" ]; then
+      windows_nodes=$(kubectl get nodes -l kubernetes.io/os=windows -o name) || {
+        echo "Failed to query Windows nodes" >&2
+        exit 1
+      }
+      if [ -n "$windows_nodes" ]; then
         windows_manifest=$(sed -E \
           -e "s|^([[:space:]]*image:) .*win-ref-app-golang.*|\\1 $win_go_image|" \
           -e "s|^([[:space:]]*image:) .*win-ref-app-python.*|\\1 $win_python_image|" \

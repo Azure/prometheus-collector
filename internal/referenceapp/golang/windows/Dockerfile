@@ -1,4 +1,5 @@
-FROM mcr.microsoft.com/oss/go/microsoft/golang:1.26.11-1-nanoserver-ltsc2022-amd64
+ARG GOLANG_VERSION=1.26.11
+FROM mcr.microsoft.com/oss/go/microsoft/golang:${GOLANG_VERSION}-1-nanoserver-ltsc2022-amd64
 
 # Set necessary environmet variables needed for our image
 ENV GO111MODULE=on \

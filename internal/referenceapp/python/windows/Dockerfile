@@ -2,7 +2,7 @@
 
 FROM mcr.microsoft.com/windows-cssc/python:3.11-servercore-ltsc2022
 
-ARG PIP_INDEX_URL=https://pypi.org/simple
+ARG PIP_INDEX_URL
 
 # Move to working directory /build
 WORKDIR /build
