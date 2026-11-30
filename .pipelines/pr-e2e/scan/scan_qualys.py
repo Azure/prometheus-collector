@@ -88,6 +88,17 @@ def compare(baseline, candidate, baseline_image, candidate_image, windows_releas
     }
 
 
+SAFE_WORD = re.compile(r"[A-Za-z][a-z]{0,15}[:.,;)]?|[A-Z]{2,8}:?|\(?[0-9]{1,3}[:.,)]?|[-=>|#*\[\]]+")
+DOCKER_RUN_FAILURES = {125: "docker-run", 126: "entrypoint-not-executable", 127: "entrypoint-not-found"}
+
+
+def redacted_tail(text, secret, lines=20):
+    # ponytail: word allowlist, not secret detection; JWTs, URLs, paths, IDs and mixed-case strings become *.
+    text = text.replace(secret, "*") if secret else text
+    kept = [line for line in text.splitlines() if line.strip()][-lines:]
+    return [" ".join(word if SAFE_WORD.fullmatch(word) else "*" for word in line.split()[:40]) for line in kept]
+
+
 def oidc_token():
     env = os.environ
     url = (f'{env["SYSTEM_COLLECTIONURI"]}{env["SYSTEM_TEAMPROJECTID"]}/_apis/distributedtask/'
@@ -159,13 +170,26 @@ def scan(image, directory, volume, windows=False):
                     ("qscanutil", r"(?i)qscanutil.{0,80}(?:fail|error|exit)"),
                     ("docker-permission", r"(?i)permission denied|cannot connect to.{0,30}docker"),
                 ) if re.search(pattern, diagnostics)]
-                (directory / "metadata.json").write_text(json.dumps({
-                    "image": image, "scanner": WINDOWS_SCANNER if windows else SCANNER,
+                scanner = WINDOWS_SCANNER if windows else SCANNER
+                digests = subprocess.run(["docker", "image", "inspect", "--format", "{{json .RepoDigests}}", scanner],
+                                         capture_output=True, text=True, check=False).stdout.strip()
+                metadata = {
+                    "image": image, "scanner": scanner, "scannerDigests": digests or "unavailable",
                     "exitCode": result.returncode, "failureSignals": signals,
-                }, indent=2) + "\n", encoding="utf-8")
+                }
                 if result.returncode not in (0, 1):
-                    raise ValueError(f"CoMET failed with exit code {result.returncode}; "
-                                     f"signals: {', '.join(signals) or 'unclassified (raw output withheld)'}")
+                    metadata.update({
+                        "failureSource": DOCKER_RUN_FAILURES.get(result.returncode, "scanner"),
+                        "outputLines": len(diagnostics.splitlines()),
+                        "resultFiles": sorted(path.name for path in directory.iterdir()),
+                        "redactedTail": redacted_tail(diagnostics, token),
+                    })
+                (directory / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+                if result.returncode not in (0, 1):
+                    print("CoMET redacted output tail:\n  " + "\n  ".join(metadata["redactedTail"]), flush=True)
+                    raise ValueError(f"CoMET failed with exit code {result.returncode} "
+                                     f"(source: {metadata['failureSource']}, {metadata['outputLines']} output lines); "
+                                     f"signals: {', '.join(signals) or 'unclassified; see redacted tail'}")
                 report(directory)
             finally:
                 subprocess.run(["docker", "image", "rm", local_tag],
