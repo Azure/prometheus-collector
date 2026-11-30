@@ -432,6 +432,7 @@ def main():
     parser.add_argument("--platform", required=True, choices=["linux/amd64", "linux/arm64", "windows/amd64"])
     parser.add_argument("--trivy-result", type=Path)
     parser.add_argument("--windows-local-id")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.platform != "windows/amd64" and args.trivy_result is None:
         parser.error("--trivy-result is required for Linux")
@@ -439,6 +440,20 @@ def main():
         parser.error("--windows-local-id is required for Windows")
     report = emit(args.image, args.platform, json.loads(args.trivy_result.read_text(encoding="utf-8-sig"))
                   if args.trivy_result else None, args.windows_local_id)
+    if args.output:
+        published = {
+            "image": args.image, "platform": args.platform, "verdict": report["verdict"],
+            "coverage": report.get("coverage", "Native advisory coverage is incomplete"),
+            "coverageGaps": [{"package": name, "gap": package["gap"]}
+                             for name, package in report["packages"].items() if package.get("gap")],
+            "confirmed": [{"package": name, "component": candidate["component"], "advisory": candidate["advisory"]}
+                          for name, package in report["packages"].items()
+                          for candidate in package.get("candidates", [])
+                          if candidate["classification"] == "CONFIRMED"],
+        }
+        with args.output.open("x", encoding="utf-8") as output:
+            json.dump(published, output, indent=2)
+            output.write("\n")
     if (report.get("gap") or report.get("feedGap") or report.get("binaryIdentityError")
             or any(package.get("queryErrors") for package in report["packages"].values())):
         return 2

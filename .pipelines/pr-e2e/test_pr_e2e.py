@@ -421,6 +421,19 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
         path.write_text(json.dumps({"scope": scope, "verdict": "FINDINGS", "candidate": {
             "image": windows2019 if index == 2 else image}}))
         scans.append(path)
+    native = evidence / "vulnerability-0" / "native-advisories"
+    native.mkdir()
+    native_report = {"image": image, "platform": "linux/amd64", "verdict": "FAIL",
+                     "coverage": "Not exhaustive", "coverageGaps": [{"package": "metricsext2", "gap": "incomplete"}],
+                     "confirmed": [
+                         {"package": "metricsext2", "component": "zlib", "advisory": "CVE-2026-27171"}]}
+    (native / "linux-amd64.json").write_text(json.dumps(native_report))
+    for name, platform, native_image in (("linux-arm64.json", "linux/arm64", image),
+                                         ("windows-2019.json", "windows/amd64", windows2019),
+                                         ("windows-2022.json", "windows/amd64", image)):
+        (native / name).write_text(json.dumps(
+            {"image": native_image, "platform": platform, "verdict": "BLOCKED",
+             "coverage": "Not exhaustive", "coverageGaps": [], "confirmed": []}))
     args = SimpleNamespace(settings_root=Path("."), matrix=Path("."), evidence=evidence,
                            build_id="123", source_sha=sha, output=tmp_path / "report.json",
                            windows_manifest_digest="sha256:" + "d" * 64)
@@ -441,6 +454,18 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
             (scenario / "result.json").write_text(json.dumps(dict(result, **change)))
             args.output = tmp_path / f"report-{index}.json"
             assert aggregate(args) == int(index != 0)
+        first = json.loads((tmp_path / "report-0.json").read_text())
+        assert native_report in first["nativeAdvisories"]
+        assert "Native advisory findings (supplementary; not exhaustive)" in first["vulnerabilityFindings"]
+        (scenario / "result.json").write_text(json.dumps(result))
+        for name, wrong_image in (("linux-amd64.json", windows2019), ("windows-2019.json", image),
+                                  ("windows-2022.json", windows2019)):
+            path = native / name
+            contents = path.read_text()
+            path.write_text(json.dumps({**json.loads(contents), "image": wrong_image}))
+            args.output = tmp_path / f"wrong-native-{name}"
+            assert aggregate(args) == 1
+            path.write_text(contents)
         for index, (setting, labels, key) in enumerate((
                 ("alias", ["config-processing-customer-settings-v1"], "aliasIngestion"),
                 ("collector-controls", [], "ksmAllowlist"),
@@ -458,6 +483,14 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
         variants.clear()
         variants["setting"] = {}
         (scenario / "result.json").write_text(json.dumps(result))
+        missing_native = native / "windows-2022.json"
+        contents = missing_native.read_text()
+        missing_native.unlink()
+        args.output = tmp_path / "missing-native.json"
+        assert aggregate(args) == 1
+        assert "Missing or duplicate native advisory report: windows-2022.json" in json.loads(
+            args.output.read_text())["scanEvidenceGaps"]
+        missing_native.write_text(contents)
         scans[0].write_text(json.dumps({"scope": scopes[0], "verdict": "FINDINGS",
                                       "candidate": {"image": "repo@sha256:" + "c" * 64}}))
         args.output = tmp_path / "wrong-image.json"
@@ -550,8 +583,8 @@ def test_windows_qualys_scanner_uses_process_isolation_without_capturing_output(
 
 def test_qualys_missing_candidate_qid_policy():
     metadata = {"VULNSIGS_VERSION": "sig", "AGENT_MANIFEST_VERSION": "manifest"}
-    baseline = (metadata, {"1", "2"}, set())
-    candidate = (metadata, set(), {"2"})
+    baseline = (metadata, {"1", "2"}, set(), {"1", "2"})
+    candidate = (metadata, set(), {"2"}, set())
     with patch("scan_qualys.report", side_effect=[baseline, candidate]):
         windows = scan_qualys.compare(Path("baseline"), Path("candidate"), "before", "after", "2019")
     assert windows["verdict"] == "COMPLETE"
@@ -570,6 +603,28 @@ def test_qualys_missing_candidate_qid_policy():
         windows = scan_qualys.compare(Path("baseline"), Path("candidate"), "before", "after", "2022")
     assert windows["verdict"] == "BLOCKED"
     assert windows["qids"][0]["status"] == "BASELINE_NOT_REPORTED"
+
+
+def test_windows_qualys_only_assumes_truly_absent_qids(tmp_path):
+    baseline, candidate = tmp_path / "baseline", tmp_path / "candidate"
+    for directory, vulns in (
+            (baseline, [("1", "v"), ("2", "v"), ("3", "v")]),
+            (candidate, [("2", "u"), ("3", "n")])):
+        directory.mkdir()
+        entries = "".join(f"<VULN><QID>{qid}</QID><FLAGS>{flag}</FLAGS></VULN>" for qid, flag in vulns)
+        (directory / "result.xml").write_text(
+            "<HOST><PARTIAL_REPORT_FLAG>false</PARTIAL_REPORT_FLAG><SCA_SCAN_ENABLED>true</SCA_SCAN_ENABLED>"
+            "<OS>Windows</OS><VULNSIGS_VERSION>sig</VULNSIGS_VERSION>"
+            "<AGENT_MANIFEST_VERSION>manifest</AGENT_MANIFEST_VERSION><REPORT_GENERATED_DATE>now</REPORT_GENERATED_DATE>"
+            f"{entries}</HOST>", encoding="utf-8")
+        (directory / "result.json").write_text("{}", encoding="utf-8")
+    result = scan_qualys.compare(baseline, candidate, "before", "after", "2019")
+    assert result["verdict"] == "BLOCKED"
+    assert result["qids"] == [
+        {"qid": "1", "status": "CLOSED", "closureEvidence": "assumed superseded; not reported"},
+        {"qid": "2", "status": "NOT_REPORTED"},
+        {"qid": "3", "status": "NOT_REPORTED"},
+    ]
 
 
 def test_windows_qualys_compares_matching_image_children(tmp_path):

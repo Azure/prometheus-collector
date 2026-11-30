@@ -113,7 +113,7 @@ stages:
     - bash: |
         set -u
         inventory="$SCAN_EVIDENCE/native-inventory"
-        mkdir -p "$inventory"
+        mkdir -p "$inventory" "$SCAN_EVIDENCE/native-advisories"
         printf '{}\n' > "$inventory/empty.yaml"
         : > "$inventory/empty.ignore"
         blocked() {
@@ -137,7 +137,8 @@ stages:
             return 1
           elif ! PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
             "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/native_advisories.py" \
-            --image "$image" --platform "$platform" --trivy-result "$result"; then
+            --image "$image" --platform "$platform" --trivy-result "$result" \
+            --output "$SCAN_EVIDENCE/native-advisories/${platform//\//-}.json"; then
             echo "##vso[task.logissue type=warning]Native advisory reporter failed for $platform"
             blocked "$platform" "$image" "native advisory report unavailable"
             return 1
@@ -185,6 +186,9 @@ stages:
         fi
         if [[ -d "$SCAN_EVIDENCE/qualys" ]]; then
           mv "$SCAN_EVIDENCE/qualys" "$SCAN_PUBLICATION/"
+        fi
+        if [[ -d "$SCAN_EVIDENCE/native-advisories" ]]; then
+          mv "$SCAN_EVIDENCE/native-advisories" "$SCAN_PUBLICATION/"
         fi
         printf 'Vulnerability scan job status: %s\n' "$AGENT_JOBSTATUS" \
           > "$SCAN_PUBLICATION/scan-status.txt"
@@ -254,8 +258,10 @@ stages:
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         $localId = & docker image inspect --format '{{.Id}}' $image
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        New-Item -ItemType Directory -Force -Path "$env:SCAN_PUBLICATION\native-advisories" | Out-Null
         & python -B "$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\scan\native_advisories.py" `
-          --image $image --platform windows/amd64 --windows-local-id $localId
+          --image $image --platform windows/amd64 --windows-local-id $localId `
+          --output "$env:SCAN_PUBLICATION\native-advisories\windows-$env:WINDOWS_RELEASE.json"
         if ($LASTEXITCODE -ne 0) {
           Write-Host "##vso[task.logissue type=error]Native Windows advisory reporter failed"
           exit $LASTEXITCODE
@@ -266,6 +272,7 @@ stages:
       env:
         WINDOWS_MANIFEST_DIGEST: $(WINDOWS_MANIFEST_DIGEST)
         WINDOWS_RELEASE: $(windowsRelease)
+        SCAN_PUBLICATION: $(windowsPublication)
 
 - ${{ each scenario in split(parameters.scenarios, ',') }}:
   - stage: Scenario_${{ replace(scenario, '-', '_') }}

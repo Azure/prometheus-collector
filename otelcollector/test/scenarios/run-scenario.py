@@ -4213,7 +4213,8 @@ def aggregate(args):
     matrix = validate_matrix(load(args.matrix), variants)
     report = {"buildId": args.build_id, "sourceSha": args.source_sha,
               "status": "BLOCKED", "approval": "not-performed", "merge": "not-performed",
-              "scenarioErrors": [], "scanEvidenceGaps": [], "vulnerabilityFindings": []}
+              "scenarioErrors": [], "scanEvidenceGaps": [], "vulnerabilityFindings": [],
+              "nativeAdvisories": []}
     if not args.build_id or not re.fullmatch(r"[0-9a-f]{40,64}", args.source_sha or ""):
         raise ValueError("Aggregate requires the current build ID and exact source SHA")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.windows_manifest_digest or ""):
@@ -4300,6 +4301,7 @@ def aggregate(args):
         "Windows Server 2019/amd64 collector Qualys QIDs; not full image clearance",
         "Windows Server 2022/amd64 collector Qualys QIDs; not full image clearance",
     )
+    comparison_images = {}
     for scope in required:
         matches = comparisons.get(scope, [])
         candidate = matches[0].get("candidate") if len(matches) == 1 else None
@@ -4312,8 +4314,32 @@ def aggregate(args):
                 and not any(
                     runtime.endswith(image.rsplit("@", 1)[-1]) for runtime in observed_images))):
             report["scanEvidenceGaps"].append(scope)
-        elif matches[0]["verdict"] == "FINDINGS":
-            report["vulnerabilityFindings"].append(scope)
+        else:
+            comparison_images[scope] = image
+            if matches[0]["verdict"] == "FINDINGS":
+                report["vulnerabilityFindings"].append(scope)
+    for filename, platform, scope in (
+            ("linux-amd64.json", "linux/amd64", required[1]),
+            ("linux-arm64.json", "linux/arm64", None),
+            ("windows-2019.json", "windows/amd64", required[2]),
+            ("windows-2022.json", "windows/amd64", required[3])):
+        paths = list(args.evidence.glob(f"vulnerability-*/**/native-advisories/{filename}"))
+        if len(paths) != 1:
+            report["scanEvidenceGaps"].append(f"Missing or duplicate native advisory report: {filename}")
+            continue
+        native = load(paths[0])
+        if (not isinstance(native, dict) or native.get("platform") != platform
+                or not DIGEST.fullmatch(native.get("image", ""))
+                or native.get("verdict") not in {"FAIL", "BLOCKED", "PASS"}
+                or not isinstance(native.get("coverage"), str) or not native["coverage"]
+                or not isinstance(native.get("coverageGaps"), list)
+                or not isinstance(native.get("confirmed"), list)
+                or (scope in comparison_images and native["image"] != comparison_images[scope])):
+            report["scanEvidenceGaps"].append(f"Invalid native advisory report: {filename}")
+            continue
+        report["nativeAdvisories"].append(native)
+    if any(item["confirmed"] for item in report["nativeAdvisories"]):
+        report["vulnerabilityFindings"].append("Native advisory findings (supplementary; not exhaustive)")
     if not report["scenarioErrors"] and not report["scanEvidenceGaps"]:
         report["status"] = "ELIGIBLE_FOR_HUMAN_REVIEW"
     with args.output.open("x", encoding="utf-8") as output:

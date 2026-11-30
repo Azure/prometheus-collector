@@ -52,12 +52,12 @@ def report(directory):
         raise ValueError("Empty or malformed Qualys evaluation")
     if flagged & not_found:
         raise ValueError("A Qualys QID is both flagged and not found")
-    return metadata, flagged, not_found
+    return metadata, flagged, not_found, {vuln.findtext("QID") for vuln in vulns}
 
 
 def compare(baseline, candidate, baseline_image, candidate_image, windows_release=None):
-    before_meta, before, before_absent = report(baseline)
-    after_meta, after, after_absent = report(candidate)
+    before_meta, before, before_absent, _ = report(baseline)
+    after_meta, after, after_absent, after_reported = report(candidate)
     for field in ("VULNSIGS_VERSION", "AGENT_MANIFEST_VERSION"):
         if before_meta[field] != after_meta[field]:
             raise ValueError(f"Incomparable Qualys knowledge bases: {field}")
@@ -71,7 +71,7 @@ def compare(baseline, candidate, baseline_image, candidate_image, windows_releas
         elif qid in before:
             if qid in after_absent:
                 status = "CLOSED"
-            elif windows_release:
+            elif windows_release and qid not in after_reported:
                 status = "CLOSED"
                 closure_evidence = "assumed superseded; not reported"
             else:

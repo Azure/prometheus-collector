@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -38,6 +39,28 @@ class NativeAdvisoryTest(unittest.TestCase):
                 with self.subTest(report=report), patch("sys.argv", args), \
                         patch.object(native, "emit", return_value=report):
                     self.assertEqual(native.main(), expected)
+
+    def test_cli_publishes_confirmed_findings_and_incomplete_coverage_without_raw_errors(self):
+        report = {"verdict": "FAIL", "coverage": "Not exhaustive", "packages": {
+            "metricsext2": {"gap": "incomplete", "candidates": [
+                {"component": "zlib", "advisory": "CVE-2026-27171", "classification": "CONFIRMED",
+                 "reason": "private diagnostic"},
+                {"component": "curl", "advisory": "CVE-2026-99999", "classification": "POTENTIAL_ASSOCIATION"},
+            ]}}}
+        with TemporaryDirectory() as temp:
+            scan = Path(temp) / "scan.json"
+            scan.write_text("{}", encoding="utf-8")
+            output = Path(temp) / "native.json"
+            args = ["native_advisories.py", "--image", IMAGE, "--platform", "linux/amd64",
+                    "--trivy-result", str(scan), "--output", str(output)]
+            with patch("sys.argv", args), patch.object(native, "emit", return_value=report):
+                self.assertEqual(native.main(), 0)
+            published = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(published["coverage"], "Not exhaustive")
+        self.assertEqual(published["coverageGaps"], [{"package": "metricsext2", "gap": "incomplete"}])
+        self.assertEqual(published["confirmed"], [
+            {"package": "metricsext2", "component": "zlib", "advisory": "CVE-2026-27171"}])
+        self.assertNotIn("private diagnostic", json.dumps(published))
 
     def test_confirmed_failure_precedes_unresolved_coverage(self):
         hashes = {name: spec["sha256"] for name, spec in native.BINARIES.items()}
