@@ -398,3 +398,57 @@ stages:
       displayName: Require all retained scenarios and complete scanner evidence
       env:
         WINDOWS_MANIFEST_DIGEST: $(windowsManifestDigest)
+
+- stage: ValidationSummary
+  displayName: Summarize validation results
+  dependsOn:
+  - Build
+  - TestRunnerImage
+  - VulnerabilityScan
+  - ${{ each scenario in split(parameters.scenarios, ',') }}:
+    - Scenario_${{ replace(scenario, '-', '_') }}
+  - ScenarioApproval
+  condition: and(not(canceled()), eq(variables.IS_SRE_BRANCH, true))
+  jobs:
+  - job: Summary
+    pool:
+      name: Azure-Pipelines-CI-Test-EO
+      image: ci-1es-managed-ubuntu-2204
+      os: linux
+    steps:
+    - checkout: self
+      clean: true
+    - task: DownloadPipelineArtifact@2
+      displayName: Download scan evidence
+      continueOnError: true
+      inputs:
+        buildType: current
+        targetPath: $(Agent.TempDirectory)/validation-evidence
+        patterns: vulnerability-*/**
+    - bash: |
+        set -euo pipefail
+        # ponytail: integration branches name their PR (sre/...-pr1824-...); add a queue parameter if push triggers stop being the entry point.
+        if [[ ! "$BUILD_SOURCEBRANCH" =~ -pr([0-9]+)(-|$) ]]; then
+          echo "##vso[task.logissue type=warning]No -pr<number> in $BUILD_SOURCEBRANCH; validation summary not linked to a PR"
+          echo "##vso[task.complete result=SucceededWithIssues;]"
+          exit 0
+        fi
+        pr_url="https://github.com/$BUILD_REPOSITORY_NAME/pull/${BASH_REMATCH[1]}"
+        pr_head=$(git ls-remote "https://github.com/$BUILD_REPOSITORY_NAME.git" "refs/pull/${BASH_REMATCH[1]}/head" | cut -f1)
+        [[ "$pr_head" =~ ^[0-9a-f]{40}$ ]] || { echo "##vso[task.logissue type=error]Could not read $pr_url head from GitHub"; exit 1; }
+        out="$AGENT_TEMPDIRECTORY/validation-summary"
+        mkdir -p "$out"
+        api="${SYSTEM_COLLECTIONURI}${SYSTEM_TEAMPROJECTID}/_apis/build/builds/$BUILD_BUILDID"
+        curl -fsS --retry 3 -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" "$api?api-version=7.1" -o "$out/build.json"
+        curl -fsS --retry 3 -H "Authorization: Bearer $SYSTEM_ACCESSTOKEN" "$api/timeline?api-version=7.1" -o "$out/timeline.json"
+        evidence=()
+        [[ -d "$AGENT_TEMPDIRECTORY/validation-evidence" ]] && evidence=(--evidence "$AGENT_TEMPDIRECTORY/validation-evidence")
+        python3 -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/present_results.py" \
+          --build "$out/build.json" --timeline "$out/timeline.json" \
+          --matrix "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/matrix.json" \
+          --pr-url "$pr_url" --pr-head "$pr_head" "${evidence[@]}" --output "$out/summary.md"
+        cat "$out/summary.md"
+        echo "##vso[task.uploadsummary]$out/summary.md"
+      displayName: Publish validation summary
+      env:
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
