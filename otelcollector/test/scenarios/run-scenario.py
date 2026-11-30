@@ -1507,10 +1507,17 @@ def private_api(host, outputs):
     group = host.receipt["resourceGroup"]
     vm, nsg = outputs["orchestratorVmName"], outputs["orchestratorNsgName"]
     public_ip = str(ipaddress.IPv4Address(outputs["orchestratorPublicIp"]))
+    prefixes = []
 
     def admit_agent():
-        with build_opener(ProxyHandler({})).open("https://api.ipify.org", timeout=30) as response:
-            prefix = agent_prefix(response.read(128).decode("ascii"))
+        # Agent NAT egress rotates across a few IPs per flow (133856 saw three); a lone /32 can miss SSH.
+        for _ in range(4):
+            with build_opener(ProxyHandler({})).open("https://api.ipify.org", timeout=30) as response:
+                prefix = agent_prefix(response.read(128).decode("ascii"))
+            if prefix not in prefixes:
+                prefixes.append(prefix)
+        if len(prefixes) > 8:
+            raise RuntimeError("Private API agent egress spans more than eight addresses")
         operation = str(uuid.uuid4())
         reserved = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""if [ "$UNTIL" -le "$(date +%s)" ] || [ -e /var/lib/scenario-tunnel/pending ]; then
   printf 'SCENARIO_RESULT={{"reserved":false}}\\n'; exit 0
@@ -1524,7 +1531,7 @@ printf 'SCENARIO_RESULT={{"reserved":true}}\\n'
         host.az("network", "nsg", "rule", "create", "--resource-group", group,
                 "--nsg-name", nsg, "--name", "ActivePipelineTunnel", "--priority", "100",
                 "--access", "Allow", "--direction", "Inbound", "--protocol", "Tcp",
-                "--source-address-prefixes", prefix, "--source-port-ranges", "*",
+                "--source-address-prefixes", *prefixes, "--source-port-ranges", "*",
                 "--destination-address-prefixes", "*", "--destination-port-ranges", "22")
         completed = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""if [ -e /var/lib/scenario-tunnel/uncertain ] ||
    [ "$(cat /var/lib/scenario-tunnel/pending)" != '{operation}' ]; then
@@ -1536,8 +1543,7 @@ printf 'SCENARIO_RESULT={{"completed":true}}\\n'
 """)
         if completed.get("completed") is not True:
             raise RuntimeError("Private API NSG operation was not safely settled; tunnel lease retained")
-        print(f"Private API ingress: {prefix} -> {public_ip}:22 (direct IPv4 discovery)", flush=True)
-        return prefix
+        print(f"Private API ingress: {' '.join(prefixes)} -> {public_ip}:22 (direct IPv4 discovery)", flush=True)
 
     process = None
     key_attempted = False
@@ -1588,7 +1594,7 @@ printf 'SCENARIO_RESULT={{"privateIp":"%s","hostKey":"%s"}}\\n' "$IP" "$KEY"
                 raise RuntimeError("Orchestrator did not resolve a private API address or supply an SSH host key")
             known_hosts = Path(directory) / "known_hosts"
             known_hosts.write_text(public_ip + " " + proof["hostKey"] + "\n")
-            prefix = admit_agent()
+            admit_agent()
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
                 port = listener.getsockname()[1]
@@ -1612,8 +1618,8 @@ printf 'SCENARIO_RESULT={{"privateIp":"%s","hostKey":"%s"}}\\n' "$IP" "$KEY"
                         error = log.read()
                         if "Connection timed out" not in error or time.monotonic() >= deadline:
                             raise RuntimeError("Private API tunnel exited: " + error)
-                        print("Private API connect timed out; refreshing the single agent /32 before retry", flush=True)
-                        prefix = admit_agent()
+                        print("Private API connect timed out; admitting any new agent egress /32 before retry", flush=True)
+                        admit_agent()
                         log.seek(0)
                         log.truncate()
                         process = subprocess.Popen(command, stdout=log, stderr=log)
@@ -1627,7 +1633,7 @@ printf 'SCENARIO_RESULT={{"privateIp":"%s","hostKey":"%s"}}\\n' "$IP" "$KEY"
                             raise
                         time.sleep(5)
                 evidence = {"status": "PASS", "privateFqdn": fqdn, "privateIp": str(private_ip),
-                            "orchestrator": vm, "agentPrefix": prefix, "authentication": "ephemeral SSH key",
+                            "orchestrator": vm, "agentPrefixes": prefixes, "authentication": "ephemeral SSH key",
                             "hostKeySource": "authenticated Azure VM run-command", "readyz": "ok"}
                 (host.args.evidence / "private-api.json").write_text(json.dumps(evidence, indent=2) + "\n")
                 print("Private API proof: " + json.dumps(evidence), flush=True)
