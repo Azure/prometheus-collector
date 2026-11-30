@@ -8,7 +8,7 @@ ARG PIP_INDEX_URL=https://pypi.org/simple
 WORKDIR /build
 
 COPY requirements.txt .
-RUN python -m pip install --no-cache-dir --index-url %PIP_INDEX_URL% -r requirements.txt
+RUN python -m pip install --no-cache-dir --index-url $env:PIP_INDEX_URL -r requirements.txt
 
 # Copy the code into the container
 COPY . .
