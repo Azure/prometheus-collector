@@ -304,15 +304,17 @@ def evaluate(image, platform, scan, hashes=None, require_verified_hashes=False):
                 if finding.get("FixedVersion"):
                     row["fixedComponentVersion"] = finding["FixedVersion"]
                 result["candidates"].append(row)
+        bound = identity["sha256"] == spec["sha256"]
         if not identity["version"]:
-            result["gap"] = ("Trivy did not enumerate this RPM in the image OS-package inventory; "
-                             "shipped package version and binary hash are unknown")
-            continue
-        if identity["version"] != spec["version"]:
+            result["gap"] = "Trivy did not enumerate this RPM; shipped package version is unknown"
+            if not bound:
+                continue
+            result["gap"] += "; advisory applicability and producer backports are not complete"
+        elif identity["version"] != spec["version"]:
             result["gap"] = "No embedded inventory for this RPM version"
             continue
-        result["gap"] = "Embedded inventory, advisory applicability and producer backports are not complete"
-        bound = identity["sha256"] == spec["sha256"]
+        else:
+            result["gap"] = "Embedded inventory, advisory applicability and producer backports are not complete"
         if not bound:
             result["gap"] += "; executable bytes are not bound to the historical component inventory"
         for component, version, commit, evidence in spec["components"]:
@@ -424,7 +426,7 @@ def emit(image, platform, scan, local_id=None):
     return report
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
     parser.add_argument("--platform", required=True, choices=["linux/amd64", "linux/arm64", "windows/amd64"])
@@ -435,5 +437,13 @@ if __name__ == "__main__":
         parser.error("--trivy-result is required for Linux")
     if args.platform == "windows/amd64" and not args.windows_local_id:
         parser.error("--windows-local-id is required for Windows")
-    emit(args.image, args.platform, json.loads(args.trivy_result.read_text(encoding="utf-8-sig"))
-         if args.trivy_result else None, args.windows_local_id)
+    report = emit(args.image, args.platform, json.loads(args.trivy_result.read_text(encoding="utf-8-sig"))
+                  if args.trivy_result else None, args.windows_local_id)
+    if (report.get("gap") or report.get("feedGap") or report.get("binaryIdentityError")
+            or any(package.get("queryErrors") for package in report["packages"].values())):
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -4,6 +4,8 @@ from urllib.error import HTTPError
 from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 from http.client import IncompleteRead
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import native_advisories as native
 import native_image
@@ -18,6 +20,24 @@ class NativeAdvisoryTest(unittest.TestCase):
                                     side_effect=ValueError("test image bytes unavailable"))
         image_lookup.start()
         self.addCleanup(image_lookup.stop)
+
+    def test_cli_fails_on_execution_errors_but_not_coverage_limits_or_findings(self):
+        reports = [
+            ({"packages": {}, "binaryIdentityError": "cannot read image"}, 2),
+            ({"packages": {}, "feedGap": "feed unavailable"}, 2),
+            ({"packages": {"example": {"queryErrors": ["lookup failed"]}}}, 2),
+            ({"packages": {"example": {"gap": "incomplete coverage"}}, "verdict": "BLOCKED"}, 0),
+            ({"packages": {}, "verdict": "FAIL"}, 0),
+        ]
+        with TemporaryDirectory() as temp:
+            scan = Path(temp) / "scan.json"
+            scan.write_text("{}", encoding="utf-8")
+            args = ["native_advisories.py", "--image", IMAGE, "--platform", "linux/amd64",
+                    "--trivy-result", str(scan)]
+            for report, expected in reports:
+                with self.subTest(report=report), patch("sys.argv", args), \
+                        patch.object(native, "emit", return_value=report):
+                    self.assertEqual(native.main(), expected)
 
     def test_confirmed_failure_precedes_unresolved_coverage(self):
         hashes = {name: spec["sha256"] for name, spec in native.BINARIES.items()}
@@ -72,6 +92,21 @@ class NativeAdvisoryTest(unittest.TestCase):
             self.assertIn("Trivy did not enumerate this RPM", package["gap"])
         advisories.assert_not_called()
         nvd.assert_not_called()
+
+    def test_known_hash_is_evaluated_when_rpm_inventory_is_missing(self):
+        scan = {"Metadata": METADATA, "Results": [{"Class": "os-pkgs", "Packages": []}]}
+        hashes = {name: spec["sha256"] for name, spec in native.BINARIES.items()}
+        with patch.object(native, "versions", return_value={}), \
+                patch.object(native, "advisories", return_value=[]), \
+                patch.object(native, "nvd_advisories", side_effect=lambda vendor, product, version: (
+                    ["CVE-2024-9143"] if product == "openssl" else [])):
+            report = native.evaluate(IMAGE, "linux/amd64", scan, hashes)
+        mdsd = report["packages"]["azure-mdsd"]
+        self.assertIsNone(mdsd["version"])
+        self.assertIn("Trivy did not enumerate this RPM", mdsd["gap"])
+        self.assertEqual(mdsd["verdict"], "FAIL")
+        self.assertEqual({row["advisory"] for row in mdsd["candidates"]
+                          if row["classification"] == "CONFIRMED"}, {"CVE-2024-9143"})
 
     def test_malformed_lookup_responses_are_explicitly_blocked(self):
         packages = [{"Name": name, "Version": spec["version"].rsplit("-", 1)[0],

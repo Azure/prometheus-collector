@@ -125,7 +125,7 @@ stages:
           local result="$inventory/${platform//\//-}.json"
           if [[ -z "$image" ]]; then
             blocked "$platform" unavailable "candidate image digest unavailable"
-            return
+            return 1
           fi
           if ! "$PYTHON" -c 'import os,subprocess,sys; env={k:v for k,v in os.environ.items() if not k.upper().startswith("TRIVY_") or k.upper() in {"TRIVY_DB_REPOSITORY","TRIVY_JAVA_DB_REPOSITORY"} }; p=subprocess.run(sys.argv[1:],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); sys.exit(p.returncode)' \
             "$SCAN_TOOLS/trivy" --config "$inventory/empty.yaml" --cache-dir "$PRODUCER_TRIVY_SCAN/cache" \
@@ -134,25 +134,28 @@ stages:
             --format json --exit-code 0 --no-progress --timeout 20m --skip-db-update \
             --output "$result" "$image"; then
             blocked "$platform" "$image" "full Trivy package inventory unavailable"
+            return 1
           elif ! PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
             "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/native_advisories.py" \
             --image "$image" --platform "$platform" --trivy-result "$result"; then
             echo "##vso[task.logissue type=warning]Native advisory reporter failed for $platform"
             blocked "$platform" "$image" "native advisory report unavailable"
+            return 1
           fi
         }
+        failed=0
         candidate_image="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["requestedRef"])' "$PRODUCER_TRIVY_SCAN/trivy/metadata.json" 2>/dev/null || true)"
-        scan_native linux/amd64 "$candidate_image"
+        scan_native linux/amd64 "$candidate_image" || failed=1
         arm64_image=""
         if [[ -n "$candidate_image" ]]; then
           arm64_image="$(PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
             "$PYTHON" -c 'from scan_trivy import resolve_tag; import sys; images=resolve_tag("collector",sys.argv[1]); amd64=[x["ref"] for x in images if x["os"]=="linux" and x["arch"]=="amd64"]; arm64=[x["ref"] for x in images if x["os"]=="linux" and x["arch"]=="arm64"]; assert len(amd64)==len(arm64)==1 and amd64[0]==sys.argv[2]; print(arm64[0])' \
             "$CANDIDATE_IMAGE_TAG" "$candidate_image" 2>/dev/null || true)"
         fi
-        scan_native linux/arm64 "$arm64_image"
+        scan_native linux/arm64 "$arm64_image" || failed=1
+        exit "$failed"
       displayName: Report native advisory coverage for Linux images
       condition: succeededOrFailed()
-      continueOnError: true
       env:
         CANDIDATE_IMAGE_TAG: $(candidateImageTag)
         PRODUCER_TRIVY_SCAN: $(producerTrivyScan)
@@ -245,18 +248,17 @@ stages:
         if ($LASTEXITCODE -ne 0 -or !$image) {
           $report = @{ image = $env:WINDOWS_MANIFEST_DIGEST; platform = 'windows/amd64'; verdict = 'BLOCKED'; gap = 'candidate Windows child digest unavailable' } | ConvertTo-Json -Compress
           Write-Host "NATIVE_ADVISORY_REPORT $report"
-          exit 0
+          exit 1
         }
         & docker pull $image
-        $localId = 'unavailable'
-        if ($LASTEXITCODE -eq 0) {
-          $localId = & docker image inspect --format '{{.Id}}' $image
-          if ($LASTEXITCODE -ne 0) { $localId = 'unavailable' }
-        }
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $localId = & docker image inspect --format '{{.Id}}' $image
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         & python -B "$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\scan\native_advisories.py" `
           --image $image --platform windows/amd64 --windows-local-id $localId
         if ($LASTEXITCODE -ne 0) {
-          Write-Host "##vso[task.logissue type=warning]Native Windows advisory reporter failed"
+          Write-Host "##vso[task.logissue type=error]Native Windows advisory reporter failed"
+          exit $LASTEXITCODE
         }
         exit 0
       displayName: Report native advisory coverage for Windows images

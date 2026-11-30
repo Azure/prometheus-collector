@@ -11,6 +11,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
+from unittest import SkipTest
 from unittest.mock import patch
 
 import yaml
@@ -28,8 +29,58 @@ def test_native_inventory_function_handles_empty_candidate_under_nounset():
     function = step["bash"].split("scan_native() {", 1)[1].split('candidate_image=', 1)[0]
     script = ('set -u\ninventory=/tmp\nblocked() { printf "%s\\n" "$3"; }\n'
               + 'scan_native() {' + function + '\nscan_native linux/amd64 ""\n')
-    result = subprocess.run(["bash", "-s"], input=script.encode(), capture_output=True, check=True)
+    result = subprocess.run(["bash", "-s"], input=script.encode(), capture_output=True)
+    assert result.returncode != 0
     assert b"candidate image digest unavailable" in result.stdout
+
+
+def test_native_inventory_command_failure_fails_the_step():
+    template = yaml.safe_load(
+        (Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml").read_text(encoding="utf-8"))
+    stage = next(stage for stage in template["stages"] if stage.get("stage") == "VulnerabilityScan")
+    step = next(step for step in stage["jobs"][0]["steps"]
+                if step.get("displayName") == "Report native advisory coverage for Linux images")
+    function = step["bash"].split("scan_native() {", 1)[1].split('candidate_image=', 1)[0]
+    script = ('set -u\ninventory=/tmp\nPYTHON=false\nSCAN_TOOLS=/tmp\nPRODUCER_TRIVY_SCAN=/tmp\n'
+              + 'blocked() { printf "%s\\n" "$3"; }\nscan_native() {' + function
+              + '\nscan_native linux/amd64 image\n')
+    result = subprocess.run(["bash", "-s"], input=script.encode(), capture_output=True)
+    assert result.returncode != 0
+    assert b"full Trivy package inventory unavailable" in result.stdout
+
+
+def test_windows_native_command_failure_fails_the_step():
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if not powershell:
+        raise SkipTest("PowerShell is required for the Windows step")
+    template = yaml.safe_load(
+        (Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml").read_text(encoding="utf-8"))
+    stage = next(stage for stage in template["stages"] if stage.get("stage") == "VulnerabilityScan")
+    job = next(job for job in stage["jobs"] if job.get("job") == "WindowsQualys")
+    step = next(step for step in job["steps"]
+                if step.get("displayName") == "Report native advisory coverage for Windows images")
+    setup = """
+function python {
+    if ($args[0] -eq '-c') {
+        $global:LASTEXITCODE = [int]($env:FAIL_STEP -eq 'resolve')
+        if ($global:LASTEXITCODE -eq 0) { 'example@sha256:abc' }
+    } else {
+        $global:LASTEXITCODE = [int]($env:FAIL_STEP -eq 'report')
+    }
+}
+function docker {
+    $global:LASTEXITCODE = [int]($env:FAIL_STEP -eq $args[0])
+    if ($args[0] -eq 'image') { 'sha256:abc' }
+}
+"""
+    for failure in ("resolve", "pull", "report", ""):
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", setup + step["powershell"]],
+            env={**os.environ, "FAIL_STEP": failure, "WINDOWS_MANIFEST_DIGEST": "digest",
+                 "WINDOWS_RELEASE": "2019", "BUILD_SOURCESDIRECTORY": "sources"},
+            capture_output=True, text=True,
+        )
+        assert (result.returncode != 0) == bool(failure), result.stdout + result.stderr
 
 
 def test_published_image_scan_retains_the_selected_child(tmp_path):
