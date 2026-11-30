@@ -344,8 +344,10 @@ def test_publication_keeps_test_results_without_raw_execution_environment(mode):
             if mode == "passed":
                 assert run_suite(host, "querymetrics", destination, "", workflow="common")["status"] == "passed"
             else:
-                with pytest.raises(RuntimeError):
+                with pytest.raises(RuntimeError) as raised:
                     run_suite(host, "querymetrics", destination, "", workflow="common")
+                if mode == "missing-reports":
+                    assert "Expected one JUnit report" in str(raised.value)
         assert not host.workflow_unsettled
         assert host.commands.private_downloads == ([True] if mode in
                                                    {"settled", "download-fails", "passed-download-fails",

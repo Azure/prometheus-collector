@@ -2203,7 +2203,9 @@ def publish_testkube_evidence(destination, workflow, host=None, env=None, *, evi
     finally:
         result_temp.unlink(missing_ok=True)
     if artifact_error is not None:
-        raise RuntimeError("TestKube reports unavailable; terminal execution metadata retained") from artifact_error
+        # Harness messages only; private command output is already redacted by run().
+        raise RuntimeError("TestKube reports unavailable; terminal execution metadata retained: "
+                           f"{type(artifact_error).__name__}: {artifact_error}") from artifact_error
     return record
 
 
