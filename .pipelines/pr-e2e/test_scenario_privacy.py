@@ -111,7 +111,8 @@ def test_image_audit_keeps_derived_evidence_without_logging_pod_environment():
     assert "safe command output" in "".join(logs)
 
 
-def test_testkube_install_failure_prints_only_namespace_status(tmp_path, capsys):
+@pytest.mark.parametrize("diagnostic_error", [False, True])
+def test_testkube_install_failure_prints_only_safe_status(tmp_path, capsys, diagnostic_error):
     runner = load_runner()
     calls = []
 
@@ -131,16 +132,29 @@ def test_testkube_install_failure_prints_only_namespace_status(tmp_path, capsys)
 
     def kube(*args, **kwargs):
         calls.append((args, kwargs))
-        return "testkube-mongodb-0   0/1   Pending"
+        if diagnostic_error:
+            raise OSError("arbitrary-secret")
+        return {"items": [
+            {"metadata": {"name": "testkube-minio-secret"}, "status": {
+                "initContainerStatuses": [{"state": {"waiting": {
+                    "reason": "ImagePullBackOff", "message": "arbitrary-secret"}}}]}},
+            {"metadata": {"name": "testkube-logs-secret"}, "status": {
+                "containerStatuses": [{"state": {"waiting": {"reason": "ErrImagePull"}}}]}},
+        ]}
 
     host = SimpleNamespace(receipt={"resourceGroup": "rg"}, scenario={"clusterFeatures": []},
                            args=SimpleNamespace(evidence=tmp_path), kubeconfig=tmp_path / "kubeconfig",
                            az=az, kube=kube, commands=SimpleNamespace(run=run))
     with pytest.raises(RuntimeError, match="private command"):
         runner["bootstrap_testkube"](host, {"workspaceId": "ws", "clusterName": "aks"}, "chart.tgz", "u", "User")
-    assert [args[:2] for args, _ in calls] == [("get", "pods,deployments,statefulsets,jobs,pvc"), ("get", "events")]
-    assert all(not kwargs.get("private") and "-n" in args for args, kwargs in calls)
-    assert "testkube-mongodb-0   0/1   Pending" in capsys.readouterr().out
+    assert len(calls) == 1 and calls[0][1] == {"json_output": True, "private": True}
+    output = capsys.readouterr().out
+    if diagnostic_error:
+        assert "TestKube status diagnostic unavailable" in output
+    else:
+        assert '"component": "minio"' in output and '"reason": "ImagePullBackOff"' in output
+        assert '"component": "logs"' in output and '"reason": "ErrImagePull"' in output
+    assert "arbitrary-secret" not in output and "testkube-minio-secret" not in output
 
 
 def test_sensitive_scenario_reads_are_private():

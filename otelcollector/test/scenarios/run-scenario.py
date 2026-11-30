@@ -3800,14 +3800,22 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type, expect
                       "--set-string", "global.testWorkflows.builtinTemplatesInstaller.nodeSelector.kubernetes\\.io/os=linux",
                       "--wait", "--timeout", "20m"], data=workflow_values, private=True)
     except RuntimeError:
-        # Helm output is private (proxy values); object status is not, and names the stuck workload.
-        for query in (("get", "pods,deployments,statefulsets,jobs,pvc", "-n", "testkube", "-o", "wide"),
-                      ("get", "events", "-n", "testkube", "--field-selector", "type=Warning",
-                       "--sort-by=.lastTimestamp")):
-            try:
-                print(host.kube(*query)[-6000:], flush=True)
-            except RuntimeError as failure:
-                print(f"TestKube diagnostic unavailable: {failure}", flush=True)
+        try:
+            pods = host.kube("get", "pods", "-n", "testkube", "-o", "json",
+                             json_output=True, private=True)["items"]
+            waiting = []
+            for pod in pods:
+                match = re.match(r"^testkube-(minio|mongodb|api-server|nats|logs)(?:-|$)",
+                                 pod.get("metadata", {}).get("name", ""))
+                status = pod.get("status", {})
+                for container in status.get("initContainerStatuses", []) + status.get("containerStatuses", []):
+                    reason = (container.get("state", {}).get("waiting") or {}).get("reason")
+                    if match and reason in {"ErrImagePull", "ImagePullBackOff", "CrashLoopBackOff",
+                                            "ContainerCreating", "PodInitializing"}:
+                        waiting.append({"component": match.group(1), "reason": reason})
+            print("TestKube waiting containers: " + json.dumps(waiting), flush=True)
+        except (RuntimeError, ValueError, KeyError, OSError, TypeError, AttributeError):
+            print("TestKube status diagnostic unavailable", flush=True)
         raise
     host.kube("annotate", "serviceaccount", "testkube-api-server-tests-job", "-n", "testkube",
               f"azure.workload.identity/client-id={identity['clientId']}", "--overwrite")

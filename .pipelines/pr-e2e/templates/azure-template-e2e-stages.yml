@@ -121,7 +121,8 @@ stages:
             "$2" "$1" "$3"
         }
         scan_native() {
-          local platform="$1" image="$2" result="$inventory/${platform//\//-}.json"
+          local platform="$1" image="$2"
+          local result="$inventory/${platform//\//-}.json"
           if [[ -z "$image" ]]; then
             blocked "$platform" unavailable "candidate image digest unavailable"
             return

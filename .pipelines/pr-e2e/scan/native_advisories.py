@@ -312,7 +312,8 @@ def evaluate(image, platform, scan, hashes=None, require_verified_hashes=False):
             result["gap"] = "No embedded inventory for this RPM version"
             continue
         result["gap"] = "Embedded inventory, advisory applicability and producer backports are not complete"
-        if not identity["sha256"]:
+        bound = identity["sha256"] == spec["sha256"]
+        if not bound:
             result["gap"] += "; executable bytes are not bound to the historical component inventory"
         for component, version, commit, evidence in spec["components"]:
             try:
@@ -326,7 +327,7 @@ def evaluate(image, platform, scan, hashes=None, require_verified_hashes=False):
             for entry in entries:
                 ids = {match.group() for value in [entry["id"], *entry.get("aliases", [])]
                        for match in [re.search(r"CVE-\d{4}-\d+", value)] if match}
-                if name == "azure-mdsd" and component == "openssl":
+                if bound and name == "azure-mdsd" and component == "openssl":
                     ids -= NOT_MDSD_OPENSSL
                 for advisory in sorted(ids - seen):
                     seen.add(advisory)
@@ -337,7 +338,7 @@ def evaluate(image, platform, scan, hashes=None, require_verified_hashes=False):
                         "classification": "CONFIRMED" if verification else "POTENTIAL_ASSOCIATION",
                         "reason": verification[0] if verification else (
                             evidence + "; OSV commit matches can be inaccurate"
-                            + ("; historical inventory is not bound to this binary" if not identity["sha256"] else "")),
+                            + ("; historical inventory is not bound to this binary" if not bound else "")),
                     })
                     if verification:
                         result["verdict"] = report["verdict"] = "FAIL"
@@ -366,9 +367,9 @@ def evaluate(image, platform, scan, hashes=None, require_verified_hashes=False):
                     "reason": ("NVD CPE results may include other products or incorrect ranges; "
                                "code and backports unverified"
                                + ("; release 8.0.0 queried for unverified 8.0.0-DEV source" if component == "curl" else "")
-                               + ("; historical inventory is not bound to this binary" if not identity["sha256"] else "")),
+                               + ("; historical inventory is not bound to this binary" if not bound else "")),
                 } for advisory in entries if advisory not in existing and not (
-                    name == "azure-mdsd" and component == "openssl" and advisory in NOT_MDSD_OPENSSL))
+                    bound and name == "azure-mdsd" and component == "openssl" and advisory in NOT_MDSD_OPENSSL))
                 for row in result["candidates"]:
                     verification = VERIFIED_FINDINGS.get((identity["sha256"], row["component"], row["advisory"]))
                     if row["source"] == "NVD CPE" and verification:

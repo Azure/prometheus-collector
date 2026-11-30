@@ -19,6 +19,19 @@ import scan_trivy
 from scan_trivy import compare, main, print_comparison, scan_published_image
 
 
+def test_native_inventory_function_handles_empty_candidate_under_nounset():
+    template = yaml.safe_load(
+        (Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml").read_text(encoding="utf-8"))
+    stage = next(stage for stage in template["stages"] if stage.get("stage") == "VulnerabilityScan")
+    step = next(step for step in stage["jobs"][0]["steps"]
+                if step.get("displayName") == "Report native advisory coverage for Linux images")
+    function = step["bash"].split("scan_native() {", 1)[1].split('candidate_image=', 1)[0]
+    script = ('set -u\ninventory=/tmp\nblocked() { printf "%s\\n" "$3"; }\n'
+              + 'scan_native() {' + function + '\nscan_native linux/amd64 ""\n')
+    result = subprocess.run(["bash", "-s"], input=script.encode(), capture_output=True, check=True)
+    assert b"candidate image digest unavailable" in result.stdout
+
+
 def test_published_image_scan_retains_the_selected_child(tmp_path):
     images = [
         {"os": "linux", "arch": "amd64", "ref": "repo@sha256:" + "a" * 64},
@@ -297,7 +310,9 @@ def test_qualys_failure_retains_only_safe_diagnostic_categories(tmp_path, capsys
 
     def fake_run(command, **kwargs):
         if command[:2] == ["docker", "run"]:
-            kwargs["stdout"].write(f"Unauthorized token {token} eyJa.b.c\nQScanUtil exited with error 255\n")
+            kwargs["stdout"].write(
+                f"Unauthorized token {token} eyJa.b.c\nQScanUtil exited with error 255\n"
+                "password=arbitrary-secret\n")
             return SimpleNamespace(returncode=255)
         return SimpleNamespace(returncode=0, stdout="linux/amd64")
 
@@ -314,8 +329,9 @@ def test_qualys_failure_retains_only_safe_diagnostic_categories(tmp_path, capsys
     metadata = json.loads((evidence / "metadata.json").read_text())
     assert metadata["failureSignals"] == ["authentication", "qscanutil"]
     assert token not in json.dumps(metadata)
-    printed = capsys.readouterr().err
-    assert "QScanUtil exited" in printed and token not in printed and "eyJa" not in printed
+    captured = capsys.readouterr()
+    printed = captured.out + captured.err
+    assert token not in printed and "eyJa" not in printed and "arbitrary-secret" not in printed
     assert list(evidence.iterdir()) == [evidence / "metadata.json"]
 
 

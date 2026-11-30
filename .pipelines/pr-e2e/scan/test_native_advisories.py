@@ -135,7 +135,7 @@ class NativeAdvisoryTest(unittest.TestCase):
         self.assertIn("platform", native.evaluate(IMAGE, "linux/arm64", scan)["gap"])
 
     def test_current_cve_associations_are_reported_without_claiming_applicability(self):
-        identities = {name: {"sha256": None, "version": spec["version"]}
+        identities = {name: {"sha256": spec["sha256"], "version": spec["version"]}
                       for name, spec in native.BINARIES.items()}
         scan = {"Metadata": METADATA, "Results": []}
         with patch.object(native, "package_identities", return_value=identities), \
@@ -150,11 +150,26 @@ class NativeAdvisoryTest(unittest.TestCase):
         self.assertIn("CVE-2026-5678", [row["advisory"] for row in rows])
         self.assertNotIn("CVE-2018-0734", [row["advisory"] for row in rows])
         self.assertTrue(all(row["classification"] == "POTENTIAL_ASSOCIATION" for row in rows))
-        self.assertIn("not bound to this binary", rows[0]["reason"])
         curl = [row for row in rows if row["component"] == "curl"]
         self.assertEqual(len([row for row in curl if row["advisory"] == "CVE-2026-1234"]), 1)
         self.assertEqual(curl[0]["alsoFoundBy"], ["NVD CPE"])
         self.assertIn("8.0.0-DEV", next(row["reason"] for row in curl if row["advisory"] == "CVE-2026-7654"))
+
+    def test_unbound_bytes_do_not_exclude_historical_openssl_findings(self):
+        scan = {"Metadata": METADATA, "Results": []}
+        for binary_hash in (None, "f" * 64):
+            identities = {name: {"sha256": binary_hash, "version": spec["version"]}
+                          for name, spec in native.BINARIES.items()}
+            with self.subTest(binary_hash=binary_hash), \
+                    patch.object(native, "package_identities", return_value=identities), \
+                    patch.object(native, "versions", return_value={}), \
+                    patch.object(native, "advisories", return_value=[{"id": "CVE-2018-0734"}]), \
+                    patch.object(native, "nvd_advisories", return_value=["CVE-2018-0735"]):
+                result = native.evaluate(IMAGE, "linux/amd64", scan)["packages"]["azure-mdsd"]
+            rows = [row for row in result["candidates"] if row["component"] == "openssl"]
+            self.assertEqual({row["advisory"] for row in rows}, {"CVE-2018-0734", "CVE-2018-0735"})
+            self.assertTrue(all("not bound to this binary" in row["reason"] for row in rows))
+            self.assertIn("not bound to the historical component inventory", result["gap"])
 
     def test_known_image_and_rpm_identity_are_distinct(self):
         packages = [{"Name": name, "Version": spec["version"].rsplit("-", 1)[0],
