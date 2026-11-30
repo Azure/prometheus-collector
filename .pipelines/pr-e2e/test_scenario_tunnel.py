@@ -283,3 +283,83 @@ def test_failed_account_creation_releases_only_after_proving_absence(getent_stat
         assert (root / "private-api-cleanup.json").exists() is released
     finally:
         shutil.rmtree(root)
+
+
+def test_connect_retry_keeps_every_observed_agent_egress_address():
+    root = Path(".scenario-tunnel-" + uuid.uuid4().hex)
+    root.mkdir()
+    try:
+        kubeconfig = root / "kubeconfig"
+        kubeconfig.write_text("clusters:\n- cluster:\n    server: https://fixture.azmk8s.io\n")
+        cluster = {"apiServerAccessProfile": {
+            "enablePrivateCluster": True, "enablePrivateClusterPublicFqdn": False,
+        }, "privateFqdn": "fixture.azmk8s.io"}
+        rules = []
+
+        def az(*args, **_):
+            if args[:2] == ("aks", "show"):
+                return cluster
+            if args[:4] == ("network", "nsg", "rule", "create"):
+                start = args.index("--source-address-prefixes") + 1
+                rules.append(list(args[start:args.index("--source-port-ranges")]))
+            return {}
+
+        def generate_key(command, **_):
+            Path(command[-1] + ".pub").write_text("ssh-ed25519 fake\n")
+
+        # NAT egress reports one address during the first admission, then two more.
+        egress = iter(["4.150.36.49"] * 4 + ["4.150.36.51", "4.150.36.49", "4.150.36.48", "4.150.36.49"])
+        opener = SimpleNamespace(open=lambda *_, **__: nullcontext(
+            SimpleNamespace(read=lambda _size: next(egress).encode("ascii"))))
+
+        class Ssh:
+            started = 0
+
+            def __init__(self, _command, stdout, stderr):
+                Ssh.started += 1
+                self.code = 255 if Ssh.started == 1 else None
+                if self.code:
+                    stdout.write("ssh: connect to host 192.0.2.1 port 22: Connection timed out\n")
+                    stdout.flush()
+
+            def poll(self):
+                return self.code
+
+            def terminate(self):
+                pass
+
+            def wait(self, timeout):
+                return 0
+
+        def vm_script(_host, _vm, script):
+            if '"reserved"' in script:
+                return {"reserved": True}
+            if '"completed"' in script:
+                return {"completed": True}
+            return {"privateIp": "10.0.0.4", "hostKey": "ssh-ed25519 AAAA"}
+
+        host = SimpleNamespace(
+            args=SimpleNamespace(run_id=str(uuid.uuid4()), max_run_seconds=300, evidence=root),
+            scenario={"clusterFeatures": ["private-api"]}, kubeconfig=kubeconfig,
+            receipt={"resourceGroup": "group"}, az=az, kube=lambda *_: "ok",
+            commands=SimpleNamespace(run=generate_key, deadline=None),
+        )
+        private_api = load_runner()["private_api"]
+        overrides = {
+            "tempfile": SimpleNamespace(TemporaryDirectory=lambda **_: nullcontext(str(root))),
+            "vm_script": vm_script, "build_opener": lambda *_: opener,
+            "subprocess": SimpleNamespace(Popen=Ssh, TimeoutExpired=subprocess.TimeoutExpired),
+            "close_private_api": lambda *_: None,
+        }
+        with patch("shutil.which", return_value="ssh"), patch.dict(private_api.__wrapped__.__globals__, overrides):
+            with private_api(host, {
+                "clusterName": "cluster", "orchestratorVmName": "vm",
+                "orchestratorNsgName": "nsg", "orchestratorPublicIp": "192.0.2.1",
+            }):
+                pass
+        assert Ssh.started == 2
+        assert rules == [["4.150.36.49/32"], ["4.150.36.49/32", "4.150.36.51/32", "4.150.36.48/32"]]
+        proof = json.loads((root / "private-api.json").read_text())
+        assert proof["agentPrefixes"] == rules[-1]
+    finally:
+        shutil.rmtree(root)
