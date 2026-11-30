@@ -49,7 +49,7 @@ def test_native_inventory_command_failure_fails_the_step():
     assert b"full Trivy package inventory unavailable" in result.stdout
 
 
-def test_windows_native_command_failure_fails_the_step():
+def test_windows_native_command_failure_fails_the_step(tmp_path):
     powershell = shutil.which("pwsh") or shutil.which("powershell")
     if not powershell:
         raise SkipTest("PowerShell is required for the Windows step")
@@ -66,6 +66,11 @@ function python {
         if ($global:LASTEXITCODE -eq 0) { 'example@sha256:abc' }
     } else {
         $global:LASTEXITCODE = [int]($env:FAIL_STEP -eq 'report')
+        if ($global:LASTEXITCODE -eq 0) {
+            $index = [array]::IndexOf($args, '--output')
+            if ($index -lt 0) { $global:LASTEXITCODE = 1; return }
+            Set-Content -LiteralPath $args[$index + 1] -Value '{}'
+        }
     }
 }
 function docker {
@@ -74,13 +79,17 @@ function docker {
 }
 """
     for failure in ("resolve", "pull", "report", ""):
+        publication = tmp_path / (failure or "success")
         result = subprocess.run(
             [powershell, "-NoProfile", "-NonInteractive", "-Command", setup + step["powershell"]],
             env={**os.environ, "FAIL_STEP": failure, "WINDOWS_MANIFEST_DIGEST": "digest",
-                 "WINDOWS_RELEASE": "2019", "BUILD_SOURCESDIRECTORY": "sources"},
+                 "WINDOWS_RELEASE": "2019", "BUILD_SOURCESDIRECTORY": "sources",
+                 "SCAN_PUBLICATION": str(publication)},
             capture_output=True, text=True,
         )
         assert (result.returncode != 0) == bool(failure), result.stdout + result.stderr
+        if not failure:
+            assert (publication / "native-advisories" / "windows-2019.json").is_file()
 
 
 def test_published_image_scan_retains_the_selected_child(tmp_path):
