@@ -292,7 +292,7 @@ stages:
     jobs:
     - deployment: LockScenarioEnvironment
       displayName: Acquire scenario environment lock
-      environment: Prometheus-Collector
+      environment: Prometheus-Collector-${{ scenario }}
       templateContext:
         type: releaseJob
         isProduction: false
@@ -306,7 +306,7 @@ stages:
             steps:
             - bash: |
                 set -euo pipefail
-                [[ "$ENVIRONMENT_NAME" == Prometheus-Collector ]]
+                [[ "$ENVIRONMENT_NAME" == "Prometheus-Collector-${{ scenario }}" ]]
                 echo "##vso[task.setvariable variable=environmentName;isOutput=true]$ENVIRONMENT_NAME"
               name: lockedEnvironment
     - job: ScenarioTestkube

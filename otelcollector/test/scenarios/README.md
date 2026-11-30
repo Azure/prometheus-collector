@@ -43,8 +43,9 @@ python otelcollector\test\scenarios\run-scenario.py preflight --scenario default
 `validate` and `plan` are offline; `preflight` reads Azure but creates nothing.
 Preflight and run use the scenario's matrix location unless `--location` overrides it.
 The [pipeline stages](../../../.pipelines/pr-e2e/README.md) require Build success
-and serialize access to shared hosts. Cluster runs require the
-`Prometheus-Collector` deployment environment. The runner resolves the Build
+and serialize access per fixture while different fixtures run in parallel. Cluster
+runs require the `Prometheus-Collector-<scenario>` deployment environment with
+an exclusive lock check. The runner resolves the Build
 image tags, reuses or creates the scenario's resource group, and runs the selected tests.
 TestKube clones the pipeline commit to run those tests.
 The pipeline supplies the pinned TestKube runner as `TEST_RUNNER_IMAGE`; the
@@ -61,4 +62,5 @@ TestKube execution has finished and settings were restored before clearing the h
 1. Copy the closest `clusters/*.bicepparam` and change only the dimension you need.
 2. Add a row to `matrix.json` with its location, features, settings variants and Ginkgo labels.
 3. Add its ID to the `scenarios` parameter in the [stages template](../../../.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml).
-4. Run `validate`, `plan` and `preflight`, then a real `run` before relying on it.
+4. Create and authorize its `Prometheus-Collector-<scenario>` environment for pipeline 440 and add an exclusive lock check.
+5. Run `validate`, `plan` and `preflight`, then a real `run` before relying on it.
