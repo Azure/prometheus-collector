@@ -50,9 +50,10 @@ def report(directory):
     if (not vulns and not not_found) or any(
             not qid or not re.fullmatch(r"[1-9][0-9]*", qid) for qid in not_found):
         raise ValueError("Empty or malformed Qualys evaluation")
-    if flagged & not_found:
-        raise ValueError("A Qualys QID is both flagged and not found")
-    return metadata, flagged, not_found, {vuln.findtext("QID") for vuln in vulns}
+    reported = {vuln.findtext("QID") for vuln in vulns}
+    if reported & not_found:
+        raise ValueError("A Qualys QID is both reported and not found")
+    return metadata, flagged, not_found, reported
 
 
 def compare(baseline, candidate, baseline_image, candidate_image, windows_release=None):

@@ -128,6 +128,12 @@ def test_testkube_install_failure_prints_only_safe_status(tmp_path, capsys, diag
 
     def run(args, **kwargs):
         assert kwargs.get("private")
+        for value in (
+            "testkube-api.minio.image.registry=ciosstestimageacrmirror.azurecr.io",
+            "testkube-api.minio.image.repository=thirdparty/testkube/minio",
+            "testkube-api.minio.image.digest=sha256:a0a65125d2fca907e213ec2381f43d7ad792f166a2d44050571850f87f0f24fd",
+        ):
+            assert args[args.index(value) - 1] == "--set-string"
         raise RuntimeError("Command failed (1): helm upgrade: (private command; output redacted)")
 
     def kube(*args, **kwargs):

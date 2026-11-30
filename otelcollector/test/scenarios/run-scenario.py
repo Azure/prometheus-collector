@@ -3792,6 +3792,9 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type, expect
                       *(["--values", "-"] if workflow_values is not None else []),
                       # Match the cluster's .svc/.cluster.local bypasses without replacing proxy environment.
                       "--set-string", "testkube-api.storage.endpoint=testkube-minio-service-testkube.testkube.svc.cluster.local:9000",
+                      "--set-string", "testkube-api.minio.image.registry=ciosstestimageacrmirror.azurecr.io",
+                      "--set-string", "testkube-api.minio.image.repository=thirdparty/testkube/minio",
+                      "--set-string", "testkube-api.minio.image.digest=sha256:a0a65125d2fca907e213ec2381f43d7ad792f166a2d44050571850f87f0f24fd",
                       "--set", "testkube-api.minio.podSecurityContext.fsGroup=1001",
                       "--set", "mongodb.nodeAffinityPreset.type=hard",
                       "--set-string", "mongodb.nodeAffinityPreset.key=kubernetes.azure.com/agentpool",
@@ -4221,7 +4224,7 @@ def aggregate(args):
         raise ValueError("Aggregate requires the immutable Windows build manifest")
     windows_images = {image["ref"] for image in resolve_tag("collector", args.windows_manifest_digest)
                       if image["os"] == "windows" and image["arch"] == "amd64"}
-    observed_images = set()
+    observed_images = {("linux", "amd64"): set(), ("linux", "arm64"): set(), ("windows", "amd64"): set()}
     for row in matrix["scenarios"]:
         if row.get("blockedReason"):
             continue
@@ -4278,14 +4281,31 @@ def aggregate(args):
                     not isinstance(result["coverageGaps"], list) or result["coverageGaps"])) or any(
                     key in result for key in ("fixtureCleanupError", "retentionError", "error")):
                 raise ValueError("Scenario reports coverage or cleanup failure")
+            resolved_images = load(evidence / "images.json")
+            if not isinstance(resolved_images, list) or any(not isinstance(image, dict) for image in resolved_images):
+                raise ValueError("Resolved image evidence is incomplete")
             for phase in ("before", "after"):
                 images = load(evidence / f"images-{phase}.json")
                 if (not isinstance(images, list) or not images
                         or any(not isinstance(image, dict) or not DIGEST.fullmatch(
                             image.get("image", "")) or not image.get("imageID") for image in images)):
                     raise ValueError("Runtime image evidence is incomplete")
-                observed_images.update(image["imageID"]
-                                       for image in images if image.get("component") == "collector")
+                for image in resolved_images:
+                    ref, index = image.get("ref", ""), image.get("indexRef", "")
+                    platform = (image.get("os"), image.get("arch"))
+                    if (image.get("name") == "collector" and platform in observed_images
+                            and isinstance(ref, str) and DIGEST.fullmatch(ref)
+                            and any(row.get("component") == "collector"
+                                    and (row.get("os"), row.get("arch")) == platform
+                                    and (platform[0] != "windows" or (
+                                        isinstance(row.get("kernel"), str)
+                                        and isinstance(image.get("osVersion"), str)
+                                        and windows_image_compatible(row["kernel"], image["osVersion"])))
+                                    and any(
+                                        isinstance(candidate, str) and DIGEST.fullmatch(candidate)
+                                        and row["imageID"].endswith(candidate.rsplit("@", 1)[-1])
+                                        for candidate in (ref, index)) for row in images)):
+                        observed_images[platform].add(ref)
         except (ValueError, OSError, KeyError) as failure:
             report["scenarioErrors"].append({"scenario": name, "error": str(failure)})
     comparisons = {}
@@ -4310,9 +4330,8 @@ def aggregate(args):
         if (len(matches) != 1 or matches[0].get("verdict") not in {"PASS", "COMPLETE", "FINDINGS"}
                 or not DIGEST.fullmatch(image)
                 or (scope.startswith("Windows Server ") and image not in windows_images)
-                or (not scope.startswith("Windows Server 2019/")
-                and not any(
-                    runtime.endswith(image.rsplit("@", 1)[-1]) for runtime in observed_images))):
+                or (scope.startswith("Linux/") and image not in observed_images[("linux", "amd64")])
+                or (scope.startswith("Windows Server 2022/") and image not in observed_images[("windows", "amd64")])):
             report["scanEvidenceGaps"].append(scope)
         else:
             comparison_images[scope] = image
@@ -4334,6 +4353,7 @@ def aggregate(args):
                 or not isinstance(native.get("coverage"), str) or not native["coverage"]
                 or not isinstance(native.get("coverageGaps"), list)
                 or not isinstance(native.get("confirmed"), list)
+                or (platform == "linux/arm64" and native["image"] not in observed_images[("linux", "arm64")])
                 or (scope in comparison_images and native["image"] != comparison_images[scope])):
             report["scanEvidenceGaps"].append(f"Invalid native advisory report: {filename}")
             continue

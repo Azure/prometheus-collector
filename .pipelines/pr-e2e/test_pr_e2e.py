@@ -14,6 +14,7 @@ from tempfile import TemporaryDirectory
 from unittest import SkipTest
 from unittest.mock import patch
 
+import pytest
 import yaml
 import scan_qualys
 import scan_trivy
@@ -404,6 +405,16 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
     (evidence / "scenario-e2e-123-acns-cilium-1-1").mkdir()
     sha = "a" * 40
     image = "repo@sha256:" + "b" * 64
+    arm_image = "repo@sha256:" + "f" * 64
+    index_image = "repo@sha256:" + "c" * 64
+    windows2022 = "repo@sha256:" + "9" * 64
+    windows_index = "repo@sha256:" + "8" * 64
+    (scenario / "images.json").write_text(json.dumps([
+        {"name": "collector", "os": "linux", "arch": "amd64", "ref": image, "indexRef": index_image},
+        {"name": "collector", "os": "linux", "arch": "arm64", "ref": arm_image, "indexRef": index_image},
+        {"name": "collector", "os": "windows", "arch": "amd64", "ref": windows2022,
+         "indexRef": windows_index, "osVersion": "10.0.20348.123"}
+    ]))
     result = {
         "scenario": "acns", "buildId": "123", "sourceSha": sha, "runId": "run",
         "status": "PASS", "settings": {"setting": {"status": "passed"}},
@@ -413,7 +424,12 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
     }
     for phase in ("before", "after"):
         (scenario / f"images-{phase}.json").write_text(json.dumps([
-            {"component": "collector", "image": image, "imageID": "containerd://" + image}
+            {"component": "collector", "os": "linux", "arch": "amd64",
+             "image": image, "imageID": "containerd://" + image},
+            {"component": "collector", "os": "linux", "arch": "arm64",
+             "image": arm_image, "imageID": "containerd://" + arm_image},
+            {"component": "collector", "os": "windows", "arch": "amd64",
+             "kernel": "10.0.20348.456", "image": windows2022, "imageID": "containerd://" + windows2022},
         ]))
     scopes = [
         "Linux/amd64 collector HIGH/CRITICAL/MEDIUM findings with fixes; not full image clearance",
@@ -428,7 +444,7 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
         scan.mkdir()
         path = scan / "comparison.json"
         path.write_text(json.dumps({"scope": scope, "verdict": "FINDINGS", "candidate": {
-            "image": windows2019 if index == 2 else image}}))
+            "image": windows2019 if index == 2 else windows2022 if index == 3 else image}}))
         scans.append(path)
     native = evidence / "vulnerability-0" / "native-advisories"
     native.mkdir()
@@ -437,9 +453,9 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
                      "confirmed": [
                          {"package": "metricsext2", "component": "zlib", "advisory": "CVE-2026-27171"}]}
     (native / "linux-amd64.json").write_text(json.dumps(native_report))
-    for name, platform, native_image in (("linux-arm64.json", "linux/arm64", image),
+    for name, platform, native_image in (("linux-arm64.json", "linux/arm64", arm_image),
                                          ("windows-2019.json", "windows/amd64", windows2019),
-                                         ("windows-2022.json", "windows/amd64", image)):
+                                         ("windows-2022.json", "windows/amd64", windows2022)):
         (native / name).write_text(json.dumps(
             {"image": native_image, "platform": platform, "verdict": "BLOCKED",
              "coverage": "Not exhaustive", "coverageGaps": [], "confirmed": []}))
@@ -453,7 +469,7 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
                                                         "clusterFeatures": []}]},
         "health_suites": lambda: ["health"],
         "resolve_tag": lambda *_: [{"ref": ref, "os": "windows", "arch": "amd64"}
-                                  for ref in (image, windows2019)],
+                                  for ref in (windows2022, windows2019)],
         "load": lambda path: {} if path == Path(".") else json.loads(path.read_text()),
     }), redirect_stdout(StringIO()):
         cases = ({}, {"settings": {}}, {"sourceSha": "c" * 40},
@@ -467,7 +483,37 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
         assert native_report in first["nativeAdvisories"]
         assert "Native advisory findings (supplementary; not exhaustive)" in first["vulnerabilityFindings"]
         (scenario / "result.json").write_text(json.dumps(result))
-        for name, wrong_image in (("linux-amd64.json", windows2019), ("windows-2019.json", image),
+        for phase in ("before", "after"):
+            path = scenario / f"images-{phase}.json"
+            runtime = json.loads(path.read_text())
+            for row in runtime:
+                if row["os"] == "linux":
+                    row["imageID"] = "containerd://" + index_image
+                else:
+                    row["imageID"] = "containerd://" + windows_index
+            path.write_text(json.dumps(runtime))
+        args.output = tmp_path / "index-runtime.json"
+        assert aggregate(args) == 0
+        path = scenario / "images-after.json"
+        runtime = json.loads(path.read_text())
+        runtime[-1]["kernel"] = "10.0.17763.456"
+        path.write_text(json.dumps(runtime))
+        path = scenario / "images-before.json"
+        before_runtime = json.loads(path.read_text())
+        before_runtime[-1]["kernel"] = "10.0.17763.456"
+        path.write_text(json.dumps(before_runtime))
+        args.output = tmp_path / "wrong-windows-runtime.json"
+        assert aggregate(args) == 1
+        for phase in ("before", "after"):
+            path = scenario / f"images-{phase}.json"
+            runtime = json.loads(path.read_text())
+            for row in runtime:
+                row["imageID"] = "containerd://" + row["image"]
+                if row["os"] == "windows":
+                    row["kernel"] = "10.0.20348.456"
+            path.write_text(json.dumps(runtime))
+        for name, wrong_image in (("linux-amd64.json", windows2019), ("linux-arm64.json", image),
+                                  ("windows-2019.json", image),
                                   ("windows-2022.json", windows2019)):
             path = native / name
             contents = path.read_text()
@@ -634,6 +680,10 @@ def test_windows_qualys_only_assumes_truly_absent_qids(tmp_path):
         {"qid": "2", "status": "NOT_REPORTED"},
         {"qid": "3", "status": "NOT_REPORTED"},
     ]
+    report = candidate / "result.xml"
+    report.write_text(report.read_text().replace("</HOST>", "<VULNS_NOT_FOUND><Q>2</Q></VULNS_NOT_FOUND></HOST>"))
+    with pytest.raises(ValueError, match="both.*reported.*not found"):
+        scan_qualys.compare(baseline, candidate, "before", "after", "2019")
 
 
 def test_windows_qualys_compares_matching_image_children(tmp_path):
