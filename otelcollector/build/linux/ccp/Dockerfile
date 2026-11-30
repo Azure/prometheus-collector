@@ -93,7 +93,12 @@ RUN chmod 775 $tmpdir/*.sh;
 RUN sync;
 RUN $tmpdir/ccpsetup.sh ${TARGETARCH}
 
-FROM mcr.microsoft.com/azurelinux/distroless/base:3.0
+FROM mcr.microsoft.com/azurelinux/distroless/base:3.0 AS runtime-base
+FROM builder AS native-capture
+COPY --from=runtime-base /var/lib/rpmmanifest/container-manifest-2 /tmp/native-base-manifest
+RUN bash /opt/capture-native-packages.sh
+
+FROM runtime-base
 LABEL description="Azure Monitor Prometheus metrics collector"
 LABEL maintainer="ciprometheus@microsoft.com"
 # Needed for ME, see https://github.com/microsoft/cpprestsdk/issues/1481
@@ -109,25 +114,16 @@ ENV MDSD_USE_LOCAL_PERSISTENCY="false"
 ENV SSL_CERT_FILE="/etc/pki/tls/certs/ca-bundle.crt"
 
 # files
-COPY --from=builder /opt /opt
+COPY --from=native-capture /opt /opt
 COPY --from=builder /etc /etc
 COPY --from=builder /usr/sbin/me.config /usr/sbin/me_internal.config /usr/sbin/me_ds.config /usr/sbin/me_ds_setdim.config /usr/sbin/me_ds_internal.config /usr/sbin/me_ds_internal_setdim.config /usr/sbin/
 COPY --from=builder /var/opt/microsoft /var/opt/microsoft
 
-# executables
-COPY --from=builder /usr/sbin/MetricsExtension /usr/sbin/MetricsExtension
 # inotifywait dependencies
 COPY --from=builder /usr/bin/inotifywait /usr/bin/inotifywait
 COPY --from=builder /usr/lib/libinotifytools.so.0 /usr/lib/libstdc++.so.6 /usr/lib/libgcc_s.so.1 /usr/lib/libc.so.6 /usr/lib/libm.so.6 /usr/lib/
-# metricsextension dependencies
-# boost and cpprest have no stable SONAME symlink: the full version is the SONAME, and the
-# file name changes whenever those packages are refreshed. Glob the version so base image
-# rebuilds don't break this COPY.
-COPY --from=builder /usr/lib/libboost_filesystem.so.* /usr/lib/libcpprest.so.* /usr/lib/libuuid.so.1 /usr/lib/libstdc++.so.6 /usr/lib/libm.so.6 /usr/lib/libgcc_s.so.1 /usr/lib/libc.so.6 /usr/lib/libboost_atomic.so.* /usr/lib/libbrotlidec.so.1 /usr/lib/libbrotlienc.so.1 /usr/lib/libz.so.1 /usr/lib/libbrotlicommon.so.1 /usr/lib/
-# mdsd dependencies
-COPY --from=builder /usr/sbin/mdsd /usr/sbin/mdsd
-COPY --from=builder /opt/microsoft/azure-mdsd/lib/libtcmalloc_minimal.so.4 /opt/microsoft/azure-mdsd/lib/
-COPY --from=builder /usr/sbin/../lib/libpthread.so.0 /usr/sbin/../lib/libdl.so.2 /usr/sbin/../lib/libsymcrypt.so.103 /usr/sbin/../lib/librt.so.1 /usr/sbin/../lib/libm.so.6 /usr/sbin/../lib/libc.so.6 /usr/sbin/../lib/libstdc++.so.6 /usr/sbin/../lib/libgcc_s.so.1 /usr/sbin/../lib/
+# ME/mdsd runtimes and their copied dependencies
+COPY --from=native-capture /native-rootfs/ /
 
 # debug image
 # COPY --from=builder /busybin /busybin
