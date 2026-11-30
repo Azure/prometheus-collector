@@ -1771,7 +1771,6 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
             options.extend(["--fail-on-empty", "--json-report=/data/reports/ginkgo.json",
                             "--junit-report=/data/reports/junit.xml", "."])
             lines[index] = (
-                "GOTOOLCHAIN=\"$(go env GOVERSION)\" "
                 "go run github.com/onsi/ginkgo/v2/ginkgo@"
                 "\"$(go list -m github.com/onsi/ginkgo/v2 | cut -d ' ' -f 2)\" run "
                 + shlex.join(options)
@@ -1782,7 +1781,7 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
             container["image"] = image
             container["workingDir"] = "/data/repo/otelcollector/test/ginkgo-e2e/" + suite[2:]
             env = container.setdefault("env", [])
-            values = {"GOTOOLCHAIN": "auto", "GOFLAGS": "-mod=readonly"}
+            values = {"GOTOOLCHAIN": "local", "GOFLAGS": "-mod=readonly"}
             if suite == "./operator":
                 values["EXPECT_OPERATOR_HTTPS"] = "true"
             if suite == "./querymetrics":
@@ -4202,6 +4201,7 @@ def aggregate(args):
     windows_images = {image["ref"] for image in resolve_tag("collector", args.windows_manifest_digest)
                       if image["os"] == "windows" and image["arch"] == "amd64"}
     observed_images = set()
+    observed_linux = []
     for row in matrix["scenarios"]:
         if row.get("blockedReason"):
             continue
@@ -4258,6 +4258,9 @@ def aggregate(args):
                     not isinstance(result["coverageGaps"], list) or result["coverageGaps"])) or any(
                     key in result for key in ("fixtureCleanupError", "retentionError", "error")):
                 raise ValueError("Scenario reports coverage or cleanup failure")
+            resolved_images = load(evidence / "images.json")
+            if not isinstance(resolved_images, list) or any(not isinstance(image, dict) for image in resolved_images):
+                raise ValueError("Resolved image evidence is incomplete")
             for phase in ("before", "after"):
                 images = load(evidence / f"images-{phase}.json")
                 if (not isinstance(images, list) or not images
@@ -4266,6 +4269,18 @@ def aggregate(args):
                     raise ValueError("Runtime image evidence is incomplete")
                 observed_images.update(image["imageID"]
                                        for image in images if image.get("component") == "collector")
+                linux = [image for image in images if image.get("component") == "collector"
+                         and image.get("os") == "linux" and image.get("arch") == "amd64"]
+                observed_linux.append({
+                    resolved["ref"] for resolved in resolved_images
+                    if resolved.get("name") == "collector" and resolved.get("os") == "linux"
+                    and resolved.get("arch") == "amd64" and DIGEST.fullmatch(resolved.get("ref", ""))
+                    and linux and all(
+                        any(isinstance(ref, str) and DIGEST.fullmatch(ref)
+                            and image["imageID"].endswith(ref.rsplit("@", 1)[-1])
+                            for ref in (resolved.get("ref"), resolved.get("indexRef")))
+                        for image in linux)
+                })
         except (ValueError, OSError, KeyError) as failure:
             report["scenarioErrors"].append({"scenario": name, "error": str(failure)})
     comparisons = {}
@@ -4289,7 +4304,9 @@ def aggregate(args):
         if (len(matches) != 1 or matches[0].get("verdict") not in {"PASS", "COMPLETE", "FINDINGS"}
                 or not DIGEST.fullmatch(image)
                 or (scope.startswith("Windows Server ") and image not in windows_images)
-                or (not scope.startswith("Windows Server 2019/")
+                or (scope.startswith("Linux/") and
+                    (not observed_linux or any(image not in refs for refs in observed_linux)))
+                or (scope.startswith("Windows Server 2022/")
                 and not any(
                     runtime.endswith(image.rsplit("@", 1)[-1]) for runtime in observed_images))):
             report["scanEvidenceGaps"].append(scope)
@@ -4329,8 +4346,8 @@ def main(argv=None):
             parser.error("Aggregate requires --output")
         return aggregate(args)
     if args.action == "run":
-        if os.environ.get("ENVIRONMENT_NAME") != "Prometheus-Collector":
-            raise ValueError("Cluster scenarios require the Prometheus-Collector deployment environment")
+        if os.environ.get("ENVIRONMENT_NAME") != f"Prometheus-Collector-{args.scenario}":
+            raise ValueError(f"Cluster scenarios require the Prometheus-Collector-{args.scenario} deployment environment")
         if args.matrix.resolve() != ROOT / "matrix.json" or args.settings_root.resolve() != ROOT / "settings":
             raise ValueError("Scenario matrix and settings must come from this checkout")
     args.evidence = args.evidence.resolve()

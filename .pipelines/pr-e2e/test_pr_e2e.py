@@ -335,8 +335,12 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
     }
     for phase in ("before", "after"):
         (scenario / f"images-{phase}.json").write_text(json.dumps([
-            {"component": "collector", "image": image, "imageID": "containerd://" + image}
+            {"component": "collector", "os": "linux", "arch": "amd64",
+             "image": image, "imageID": "containerd://" + image}
         ]))
+    (scenario / "images.json").write_text(json.dumps([
+        {"name": "collector", "os": "linux", "arch": "amd64", "ref": image, "indexRef": image}
+    ]))
     scopes = [
         "Linux/amd64 collector HIGH/CRITICAL/MEDIUM findings with fixes; not full image clearance",
         "Linux/amd64 collector Qualys QIDs; not full image clearance",
@@ -356,10 +360,11 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
                            build_id="123", source_sha=sha, output=tmp_path / "report.json",
                            windows_manifest_digest="sha256:" + "d" * 64)
     variants = {"setting": {}}
+    rows = lambda names: [{"id": name, "settingsVariants": list(variants), "clusterFeatures": []}
+                          for name in names]
     with patch.dict(aggregate.__globals__, {
         "catalog": lambda _: (variants, {}),
-        "validate_matrix": lambda *args: {"scenarios": [{"id": "acns", "settingsVariants": list(variants),
-                                                        "clusterFeatures": []}]},
+        "validate_matrix": lambda *args: {"scenarios": rows(["acns"])},
         "health_suites": lambda: ["health"],
         "resolve_tag": lambda *_: [{"ref": ref, "os": "windows", "arch": "amd64"}
                                   for ref in (image, windows2019)],
@@ -389,6 +394,31 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
         variants.clear()
         variants["setting"] = {}
         (scenario / "result.json").write_text(json.dumps(result))
+        second = evidence / "scenario-e2e-123-acns-cilium-1-1"
+        (second / "result.json").write_text(json.dumps(dict(result, scenario="acns-cilium")))
+        index_ref = "repo@sha256:" + "f" * 64
+        other = "repo@sha256:" + "c" * 64
+        with patch.dict(aggregate.__globals__, {"validate_matrix": lambda *args: {
+                "scenarios": rows(["acns", "acns-cilium"])}}):
+            for candidate, runtime in ((other, other), (image, index_ref)):
+                (second / "images.json").write_text(json.dumps([
+                    {"name": "collector", "os": "linux", "arch": "amd64",
+                     "ref": candidate, "indexRef": runtime}
+                ]))
+                for phase in ("before", "after"):
+                    (second / f"images-{phase}.json").write_text(json.dumps([
+                        {"component": "collector", "os": "linux", "arch": "amd64",
+                         "image": runtime, "imageID": "containerd://" + runtime}
+                    ]))
+                args.output = tmp_path / f"scenario-{candidate[-1]}.json"
+                assert aggregate(args) == int(candidate != image)
+            (second / "images-after.json").write_text(json.dumps([
+                {"component": "collector", "os": "linux", "arch": "amd64",
+                 "image": runtime, "imageID": "containerd://" + runtime}
+                for runtime in (index_ref, other)
+            ]))
+            args.output = tmp_path / "mixed-after.json"
+            assert aggregate(args) == 1
         scans[0].write_text(json.dumps({"scope": scopes[0], "verdict": "FINDINGS",
                                       "candidate": {"image": "repo@sha256:" + "c" * 64}}))
         args.output = tmp_path / "wrong-image.json"
@@ -397,7 +427,6 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
         args.output = tmp_path / "missing-scan.json"
         assert aggregate(args) == 1
         assert json.loads(args.output.read_text())["scanEvidenceGaps"]
-
 
 def test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_path):
     baseline = "mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:" + "a" * 64
@@ -624,6 +653,8 @@ def test_candidate_workflow_rendering():
     assert spec["content"]["git"]["revision"] == sha
     assert step["container"]["image"] == image
     assert {"name": "EXPECTED_CLUSTER", "value": "cluster"} in step["container"]["env"]
+    assert {"name": "GOTOOLCHAIN", "value": "local"} in step["container"]["env"]
+    assert 'GOTOOLCHAIN="$(go env GOVERSION)"' not in step["shell"]
     assert "selected" in step["shell"] and "--junit-report=/data/reports/junit.xml" in step["shell"]
     assert spec["steps"][-1]["condition"] == "always" and "artifacts" in spec["steps"][-1]
     query_source = (testkube / "testkube-test-crs.yaml").read_text(encoding="utf-8")
@@ -785,11 +816,11 @@ def test_pipeline_evidence_jobs_use_build_jobs():
         assert job["templateContext"].get("type", "buildJob") in ("buildJob", "agentJob")
     assert scenarios["lockBehavior"] == "sequential"
     assert lock["templateContext"] == {"type": "releaseJob", "isProduction": False}
-    assert lock["environment"] == "Prometheus-Collector"
+    assert lock["environment"] == "Prometheus-Collector-${{ scenario }}"
     assert scenario["dependsOn"] == lock["deployment"]
     handoff = lock["strategy"]["runOnce"]["deploy"]["steps"][0]
     assert handoff["name"] == "lockedEnvironment"
-    assert '[[ "$ENVIRONMENT_NAME" == Prometheus-Collector ]]' in handoff["bash"]
+    assert '[[ "$ENVIRONMENT_NAME" == "Prometheus-Collector-${{ scenario }}" ]]' in handoff["bash"]
     assert "variable=environmentName;isOutput=true]$ENVIRONMENT_NAME" in handoff["bash"]
     assert scenario["variables"]["scenarioEnvironment"] == (
         "$[ dependencies.LockScenarioEnvironment.outputs"
@@ -805,6 +836,23 @@ def test_pipeline_evidence_jobs_use_build_jobs():
     assert "VulnerabilityScan" in approval["dependsOn"]
     assert any(isinstance(dependency, dict) and next(iter(dependency)).startswith("${{ each scenario")
                for dependency in approval["dependsOn"])
+
+
+def test_scenario_run_requires_its_own_environment(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    for environment, expected in (
+        ("Prometheus-Collector-default", "badly formed hexadecimal UUID string"),
+        ("Prometheus-Collector-acns", "deployment environment"),
+        ("Prometheus-Collector", "deployment environment"),
+    ):
+        result = subprocess.run(
+            [sys.executable, str(script), "run", "--scenario", "default",
+             "--run-id", "invalid", "--evidence", str(tmp_path)],
+            env={**os.environ, "ENVIRONMENT_NAME": environment},
+            text=True, capture_output=True,
+        )
+        assert result.returncode != 0
+        assert expected in result.stderr
 
 
 def test_scenario_publication_uses_private_evidence_boundary():
