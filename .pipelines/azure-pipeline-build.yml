@@ -2616,7 +2616,7 @@ extends:
                   releaseName: 'ama-metrics'
                   waitForExecution: false
                   arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml $(HELM_DRY_RUN_FLAG)
-              - template: /.pipelines/azure-template-deploy-reference-apps.yml@self
+              - template: /.pipelines/templates/azure-template-deploy-reference-apps.yml@self
                 parameters:
                   resourceGroup: ci-dev-aks-mac-eus-rg
                   clusterName: ci-dev-aks-mac-eus
@@ -2719,7 +2719,7 @@ extends:
                   releaseName: 'ama-metrics'
                   waitForExecution: false
                   arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml $(HELM_DRY_RUN_FLAG)
-              - template: /.pipelines/azure-template-deploy-reference-apps.yml@self
+              - template: /.pipelines/templates/azure-template-deploy-reference-apps.yml@self
                 parameters:
                   resourceGroup: ci-dev-aks-tests
                   clusterName: ci-dev-aks-tests
@@ -2808,7 +2808,7 @@ extends:
                   releaseName: 'ama-metrics'
                   waitForExecution: false
                   arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml $(HELM_DRY_RUN_FLAG)
-              - template: /.pipelines/azure-template-deploy-reference-apps.yml@self
+              - template: /.pipelines/templates/azure-template-deploy-reference-apps.yml@self
                 parameters:
                   resourceGroup: ciprom-dev-aks-otlp
                   clusterName: ciprom-dev-aks-otlp
@@ -2901,7 +2901,7 @@ extends:
                   releaseName: 'ama-metrics'
                   waitForExecution: false
                   arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml
-              - template: /.pipelines/azure-template-deploy-reference-apps.yml@self
+              - template: /.pipelines/templates/azure-template-deploy-reference-apps.yml@self
                 parameters:
                   resourceGroup: ciprom-upgrade-bot
                   clusterName: ciprom-upgrade-bot
