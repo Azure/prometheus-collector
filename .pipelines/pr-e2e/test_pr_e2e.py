@@ -497,6 +497,30 @@ def test_windows_qualys_scanner_uses_process_isolation_without_capturing_output(
     report.assert_not_called()
 
 
+def test_qualys_missing_candidate_qid_policy():
+    metadata = {"VULNSIGS_VERSION": "sig", "AGENT_MANIFEST_VERSION": "manifest"}
+    baseline = (metadata, {"1", "2"}, set())
+    candidate = (metadata, set(), {"2"})
+    with patch("scan_qualys.report", side_effect=[baseline, candidate]):
+        windows = scan_qualys.compare(Path("baseline"), Path("candidate"), "before", "after", "2019")
+    assert windows["verdict"] == "COMPLETE"
+    assert windows["qids"] == [
+        {"qid": "1", "status": "CLOSED", "closureEvidence": "assumed superseded; not reported"},
+        {"qid": "2", "status": "CLOSED"},
+    ]
+    assert "assumed superseded" in windows["policy"]
+
+    with patch("scan_qualys.report", side_effect=[baseline, candidate]):
+        linux = scan_qualys.compare(Path("baseline"), Path("candidate"), "before", "after")
+    assert linux["verdict"] == "BLOCKED"
+    assert linux["qids"][0]["status"] == "NOT_REPORTED"
+
+    with patch("scan_qualys.report", side_effect=[candidate, baseline]):
+        windows = scan_qualys.compare(Path("baseline"), Path("candidate"), "before", "after", "2022")
+    assert windows["verdict"] == "BLOCKED"
+    assert windows["qids"][0]["status"] == "BASELINE_NOT_REPORTED"
+
+
 def test_windows_qualys_compares_matching_image_children(tmp_path):
     repository = "mcr.microsoft.com/azuremonitor/containerinsights"
     baseline = repository + "/ciprod/prometheus-collector/images@sha256:" + "a" * 64

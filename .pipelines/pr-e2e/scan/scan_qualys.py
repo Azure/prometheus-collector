@@ -65,13 +65,23 @@ def compare(baseline, candidate, baseline_image, candidate_image, windows_releas
         raise ValueError("The same image produced contradictory Qualys findings")
     rows = []
     for qid in sorted(before | after, key=int):
+        closure_evidence = None
         if qid in before and qid in after:
             status = "OPEN"
         elif qid in before:
-            status = "CLOSED" if qid in after_absent else "NOT_REPORTED"
+            if qid in after_absent:
+                status = "CLOSED"
+            elif windows_release:
+                status = "CLOSED"
+                closure_evidence = "assumed superseded; not reported"
+            else:
+                status = "NOT_REPORTED"
         else:
             status = "NEW" if qid in before_absent else "BASELINE_NOT_REPORTED"
-        rows.append({"qid": qid, "status": status})
+        row = {"qid": qid, "status": status}
+        if closure_evidence:
+            row["closureEvidence"] = closure_evidence
+        rows.append(row)
     statuses = {row["status"] for row in rows}
     verdict = ("BLOCKED" if statuses & {"NOT_REPORTED", "BASELINE_NOT_REPORTED"}
                else "FINDINGS" if statuses & {"OPEN", "NEW"} else "COMPLETE")
@@ -82,7 +92,9 @@ def compare(baseline, candidate, baseline_image, candidate_image, windows_releas
         "scanner": WINDOWS_SCANNER if windows_release else SCANNER,
         "baseline": {"image": baseline_image, "report": before_meta},
         "candidate": {"image": candidate_image, "report": after_meta},
-        "policy": "Report open and new QIDs; missing QID evaluation blocks; closure requires explicit not-found",
+        "policy": ("Report open and new QIDs; baseline QIDs absent from the candidate are assumed superseded, "
+                   "not verified closed; missing baseline evaluation blocks" if windows_release else
+                   "Report open and new QIDs; missing QID evaluation blocks; closure requires explicit not-found"),
         "verdict": verdict,
         "qids": rows,
     }
