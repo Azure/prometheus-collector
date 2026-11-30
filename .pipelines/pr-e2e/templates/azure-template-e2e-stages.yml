@@ -117,8 +117,12 @@ stages:
         printf '{}\n' > "$inventory/empty.yaml"
         : > "$inventory/empty.ignore"
         blocked() {
-          "$PYTHON" -c 'import json,sys; print("NATIVE_ADVISORY_REPORT "+json.dumps({"image":sys.argv[1],"platform":sys.argv[2],"verdict":"BLOCKED","gap":sys.argv[3]},separators=(",",":")))' \
-            "$2" "$1" "$3"
+          local report
+          if ! report="$(jq -cn --arg image "$2" --arg platform "$1" --arg gap "$3" \
+            '{image:$image,platform:$platform,verdict:"BLOCKED",gap:$gap}')"; then
+            report='{"verdict":"BLOCKED","gap":"native advisory diagnostic unavailable"}'
+          fi
+          printf 'NATIVE_ADVISORY_REPORT %s\n' "$report"
         }
         scan_native() {
           local platform="$1" image="$2"
@@ -248,7 +252,7 @@ stages:
         $ErrorActionPreference = 'Continue'
         $env:PYTHONPATH = "$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\scan"
         $resolve = 'from scan_trivy import resolve_tag; import sys; build={"2019":"17763","2022":"20348"}[sys.argv[2]]; images=[x["ref"] for x in resolve_tag("collector",sys.argv[1]) if x["os"]=="windows" and x["arch"]=="amd64" and x["osVersion"].startswith("10.0."+build+".")]; assert len(images)==1; print(images[0])'
-        $image = & python -c $resolve $env:WINDOWS_MANIFEST_DIGEST $env:WINDOWS_RELEASE
+        $image = $resolve | & python - $env:WINDOWS_MANIFEST_DIGEST $env:WINDOWS_RELEASE
         if ($LASTEXITCODE -ne 0 -or !$image) {
           $report = @{ image = $env:WINDOWS_MANIFEST_DIGEST; platform = 'windows/amd64'; verdict = 'BLOCKED'; gap = 'candidate Windows child digest unavailable' } | ConvertTo-Json -Compress
           Write-Host "NATIVE_ADVISORY_REPORT $report"
@@ -263,8 +267,11 @@ stages:
           --image $image --platform windows/amd64 --windows-local-id $localId `
           --output "$env:SCAN_PUBLICATION\native-advisories\windows-$env:WINDOWS_RELEASE.json"
         if ($LASTEXITCODE -ne 0) {
+          $code = $LASTEXITCODE
+          $report = @{ image = $image; platform = 'windows/amd64'; verdict = 'BLOCKED'; gap = 'native advisory reporter invocation failed' } | ConvertTo-Json -Compress
+          Write-Host "NATIVE_ADVISORY_REPORT $report"
           Write-Host "##vso[task.logissue type=error]Native Windows advisory reporter failed"
-          exit $LASTEXITCODE
+          exit $code
         }
         exit 0
       displayName: Report native advisory coverage for Windows images

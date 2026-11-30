@@ -42,12 +42,24 @@ def test_native_inventory_command_failure_fails_the_step():
     step = next(step for step in stage["jobs"][0]["steps"]
                 if step.get("displayName") == "Report native advisory coverage for Linux images")
     function = step["bash"].split("scan_native() {", 1)[1].split('candidate_image=', 1)[0]
-    script = ('set -u\ninventory=/tmp\nPYTHON=false\nSCAN_TOOLS=/tmp\nPRODUCER_TRIVY_SCAN=/tmp\n'
-              + 'blocked() { printf "%s\\n" "$3"; }\nscan_native() {' + function
-              + '\nscan_native linux/amd64 image\n')
-    result = subprocess.run(["bash", "-s"], input=script.encode(), capture_output=True)
-    assert result.returncode != 0
-    assert b"full Trivy package inventory unavailable" in result.stdout
+    blocked = step["bash"].split("blocked() {", 1)[1].split("scan_native() {", 1)[0]
+    for missing_jq in (False, True):
+        if not missing_jq and not shutil.which("jq"):
+            continue
+        script = ('set -u\ninventory=/tmp\nPYTHON=false\nSCAN_TOOLS=/tmp\nPRODUCER_TRIVY_SCAN=/tmp\n'
+                  + ('jq() { return 1; }\n' if missing_jq else '')
+                  + 'blocked() {' + blocked + '\nscan_native() {' + function
+                  + '\nscan_native linux/amd64 image\n')
+        result = subprocess.run(["bash", "-s"], input=script.encode(), capture_output=True)
+        assert result.returncode != 0
+        line = next(line for line in result.stdout.decode().splitlines()
+                    if line.startswith("NATIVE_ADVISORY_REPORT "))
+        report = json.loads(line.removeprefix("NATIVE_ADVISORY_REPORT "))
+        assert report["verdict"] == "BLOCKED"
+        if not missing_jq:
+            assert report["image"] == "image"
+            assert report["platform"] == "linux/amd64"
+            assert report["gap"] == "full Trivy package inventory unavailable"
 
 
 def test_windows_native_command_failure_fails_the_step(tmp_path):
@@ -62,7 +74,7 @@ def test_windows_native_command_failure_fails_the_step(tmp_path):
                 if step.get("displayName") == "Report native advisory coverage for Windows images")
     setup = """
 function python {
-    if ($args[0] -eq '-c') {
+    if ($args[0] -eq '-c' -or $args[0] -eq '-') {
         $global:LASTEXITCODE = [int]($env:FAIL_STEP -eq 'resolve')
         if ($global:LASTEXITCODE -eq 0) { 'example@sha256:abc' }
     } else {
@@ -89,8 +101,57 @@ function docker {
             capture_output=True, text=True,
         )
         assert (result.returncode != 0) == bool(failure), result.stdout + result.stderr
+        if failure == "report":
+            line = next(line for line in result.stdout.splitlines()
+                        if line.startswith("NATIVE_ADVISORY_REPORT "))
+            report = json.loads(line.removeprefix("NATIVE_ADVISORY_REPORT "))
+            assert report["verdict"] == "BLOCKED"
+            assert report["image"] == "example@sha256:abc"
+            assert report["platform"] == "windows/amd64"
+            assert report["gap"] == "native advisory reporter invocation failed"
         if not failure:
             assert (publication / "native-advisories" / "windows-2019.json").is_file()
+
+
+def test_windows_native_resolver_runs_in_windows_powershell(tmp_path):
+    powershell = shutil.which("powershell.exe")
+    if not powershell:
+        raise SkipTest("Windows PowerShell is required")
+    template = yaml.safe_load(
+        (Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml").read_text(encoding="utf-8"))
+    stage = next(stage for stage in template["stages"] if stage.get("stage") == "VulnerabilityScan")
+    job = next(job for job in stage["jobs"] if job.get("job") == "WindowsQualys")
+    step = next(step for step in job["steps"]
+                if step.get("displayName") == "Report native advisory coverage for Windows images")
+    scan = tmp_path / "sources" / ".pipelines" / "pr-e2e" / "scan"
+    scan.mkdir(parents=True)
+    (scan / "scan_trivy.py").write_text(
+        "def resolve_tag(kind, digest):\n"
+        "    assert kind == 'collector' and digest == 'manifest'\n"
+        "    return [{'os': 'windows', 'arch': 'amd64', 'osVersion': '10.0.' + build + '.1', "
+        "'ref': 'child-' + release} for release, build in [('2019', '17763'), ('2022', '20348')]]\n")
+    (scan / "native_advisories.py").write_text(
+        "import json, pathlib, sys\n"
+        "pathlib.Path(sys.argv[sys.argv.index('--output') + 1]).write_text("
+        "json.dumps({'image': sys.argv[sys.argv.index('--image') + 1]}))\n")
+    docker = """
+function docker {
+    $global:LASTEXITCODE = 0
+    if ($args[0] -eq 'image') { 'sha256:abc' }
+}
+"""
+    for release in ("2019", "2022"):
+        publication = tmp_path / release
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", docker + step["powershell"]],
+            env={**os.environ, "WINDOWS_MANIFEST_DIGEST": "manifest",
+                 "WINDOWS_RELEASE": release, "BUILD_SOURCESDIRECTORY": str(tmp_path / "sources"),
+                 "SCAN_PUBLICATION": str(publication)},
+            capture_output=True, text=True,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        report = json.loads((publication / "native-advisories" / f"windows-{release}.json").read_text())
+        assert report["image"] == f"child-{release}"
 
 
 def test_published_image_scan_retains_the_selected_child(tmp_path):
