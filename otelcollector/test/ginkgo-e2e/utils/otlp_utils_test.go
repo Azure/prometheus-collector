@@ -1,9 +1,10 @@
 package utils_test
 
 import (
-	"encoding/json"
+	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/prometheus/client_golang/api"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
+	"google.golang.org/protobuf/encoding/protowire"
 
 	"prometheus-collector/otelcollector/test/utils"
 )
@@ -34,53 +36,29 @@ func TestOTLPContext(t *testing.T) {
 }
 
 func TestSendOTLP(t *testing.T) {
-	status, response := http.StatusOK, []byte(`{}`)
+	status, response := http.StatusOK, []byte{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
-		var request struct {
-			ResourceMetrics []struct {
-				ScopeMetrics []struct {
-					Metrics []struct {
-						Name  string
-						Gauge struct {
-							DataPoints []struct {
-								TimeUnixNano string
-								AsDouble     float64
-								Attributes   []struct {
-									Key   string
-									Value struct{ StringValue string }
-								}
-							}
-						}
-					}
-				}
-			}
-		}
 		if err != nil || r.Method != http.MethodPost || r.URL.Path != "/v1/metrics" ||
-			r.Header.Get("Content-Type") != "application/json" || json.Unmarshal(body, &request) != nil {
-			t.Error("invalid OTLP JSON request")
+			r.Header.Get("Content-Type") != "application/x-protobuf" {
+			t.Error("invalid OTLP protobuf request")
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		if len(request.ResourceMetrics) != 1 || len(request.ResourceMetrics[0].ScopeMetrics) != 1 ||
-			len(request.ResourceMetrics[0].ScopeMetrics[0].Metrics) != 1 {
-			t.Error("expected exactly one OTLP metric")
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		// ExportMetricsServiceRequest.resource_metrics.scope_metrics.metrics
+		for _, field := range []protowire.Number{1, 2, 2} {
+			body = protoBytes(t, body, field)
 		}
-		metric := request.ResourceMetrics[0].ScopeMetrics[0].Metrics[0]
-		if metric.Name != "otlpapp.intgauge" || len(metric.Gauge.DataPoints) != 1 {
-			t.Error("expected one otlpapp.intgauge gauge point")
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		gauge := protoBytes(t, body, 5)
+		point := protoBytes(t, gauge, 1)
+		attribute := protoBytes(t, point, 7)
+		if string(protoBytes(t, body, 1)) != "otlpapp.intgauge" ||
+			string(protoBytes(t, attribute, 1)) != "scenario_run" ||
+			string(protoBytes(t, protoBytes(t, attribute, 2), 1)) != "run123" ||
+			!bytes.Contains(point, protowire.AppendFixed64(protowire.AppendTag(nil, 3, protowire.Fixed64Type), 1e9)) ||
+			!bytes.Contains(point, protowire.AppendFixed64(protowire.AppendTag(nil, 4, protowire.Fixed64Type), math.Float64bits(1))) {
+			t.Errorf("invalid OTLP point: %x", point)
 		}
-		point := metric.Gauge.DataPoints[0]
-		if point.TimeUnixNano != "1000000000" || point.AsDouble != 1 || len(point.Attributes) != 1 ||
-			point.Attributes[0].Key != "scenario_run" || point.Attributes[0].Value.StringValue != "run123" {
-			t.Errorf("invalid OTLP point: %+v", point)
-		}
-
-		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		w.Write(response)
 	}))
@@ -96,21 +74,44 @@ func TestSendOTLP(t *testing.T) {
 		t.Fatal("HTTP failure passed")
 	}
 	status = http.StatusOK
-	response = []byte(`{"partialSuccess":{"rejectedDataPoints":"1"}}`)
+	partial := protowire.AppendVarint(protowire.AppendTag(nil, 1, protowire.VarintType), 1)
+	response = protowire.AppendBytes(protowire.AppendTag(nil, 1, protowire.BytesType), partial)
 	if err := send(); err == nil {
 		t.Fatal("partial rejection passed")
 	}
-	response = []byte(`{`)
+	response = []byte{0x0a, 0x05}
 	if err := send(); err == nil {
-		t.Fatal("malformed JSON response passed")
+		t.Fatal("malformed protobuf response passed")
 	}
+}
+
+func protoBytes(t *testing.T, b []byte, field protowire.Number) []byte {
+	t.Helper()
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		m := -1
+		if n >= 0 {
+			m = protowire.ConsumeFieldValue(num, typ, b[n:])
+		}
+		if m < 0 {
+			t.Errorf("malformed protobuf: %x", b)
+			return nil
+		}
+		if num == field && typ == protowire.BytesType {
+			value, _ := protowire.ConsumeBytes(b[n:])
+			return value
+		}
+		b = b[n+m:]
+	}
+	// Errorf, not Fatalf: this runs in the httptest handler goroutine.
+	t.Errorf("protobuf field %d missing", field)
+	return nil
 }
 
 func TestProbeOTLP(t *testing.T) {
 	samples := `[]`
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/metrics" {
-			fmt.Fprint(w, `{}`)
 			return
 		}
 		query := r.FormValue("query")
