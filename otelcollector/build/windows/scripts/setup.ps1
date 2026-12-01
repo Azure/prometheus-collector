@@ -88,8 +88,14 @@ Write-Host ('Finished Installing Visual C++ Redistributable Package')
 ############################################################################################
 Write-Host ('Installing Telegraf');
 try {
-    $telegrafUri = 'https://dl.influxdata.com/telegraf/releases/telegraf-1.40.0_windows_amd64.zip'
+    $telegrafUri = 'https://dl.influxdata.com/telegraf/releases/telegraf-1.40.4_windows_amd64.zip'
+    # SHA256 published in the telegraf v1.40.4 release notes
+    $telegrafSha256 = '6d0432c641f68caae2b8af416accbcbc62497c85e534dffbca82652dd336e8be'
     Invoke-WebRequest -Uri $telegrafUri -OutFile /installation/telegraf.zip
+    $telegrafHash = (Get-FileHash -Path /installation/telegraf.zip -Algorithm SHA256).Hash
+    if ($telegrafHash -ne $telegrafSha256) {
+        throw "telegraf.zip SHA256 mismatch: expected $telegrafSha256, got $telegrafHash"
+    }
     Expand-Archive -Path /installation/telegraf.zip -Destination /installation/telegraf
     Move-Item -Path /installation/telegraf/*/* -Destination /opt/telegraf/ -ErrorAction SilentlyContinue
 }
