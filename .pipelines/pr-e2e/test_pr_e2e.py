@@ -419,6 +419,7 @@ def test_qualys_passes_token_over_stdin(tmp_path):
     assert len(scanner_calls) == 1
     command, kwargs = scanner_calls[0]
     assert "mcr.microsoft.com/tvm-containers/shavsa/comet:v1-linux-amd64" in command
+    assert "--min-severity-results 11 " in command[command.index("-c") + 1]
     assert token not in command and kwargs["input"] == token + "\n"
     assert hasattr(kwargs["stdout"], "write") and kwargs["stderr"] is subprocess.STDOUT
     assert any(command[:3] == ["docker", "image", "rm"] for command, _ in calls)
@@ -730,6 +731,7 @@ def test_windows_qualys_scanner_uses_process_isolation_without_capturing_output(
     assert "qualys_binaries_volume:C:\\qualys_binaries" in command
     assert "scan-volume:C:\\internal" in command
     assert "mcr.microsoft.com/tvm-containers/shavsa/comet:v1-windows-amd64" in command
+    assert "--min-severity-results 11 " in command[command.index("-Command") + 1]
     assert token not in command and kwargs["input"] == token + "\n"
     assert hasattr(kwargs["stdout"], "write") and kwargs["stderr"] is subprocess.STDOUT
     assert not (directory / "scan.log").exists()

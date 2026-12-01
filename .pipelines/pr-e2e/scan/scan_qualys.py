@@ -160,11 +160,12 @@ def scan(image, directory, volume, windows=False):
             subprocess.run(["docker", "tag", image, local_tag], stdout=log, stderr=subprocess.STDOUT, check=True)
             try:
                 token = oidc_token()
+                # Above max CVSS: CoMET's Spectre table crashes on unescaped ']' before saving results; the gate reads result.xml.
                 if windows:
                     script = (
                         "$ErrorActionPreference='Stop'; $token=[Console]::In.ReadLine(); "
                         "& C:\\comet\\entrypoint.ps1 scan --verbose --force-manifest-download "
-                        "--oidc-token $token --min-severity-results 0 "
+                        "--oidc-token $token --min-severity-results 11 "
                         "--docker-shared-volume $env:COMET_VOLUME --scan-result-path C:\\results "
                         "$env:COMET_IMAGE; exit $LASTEXITCODE"
                     )
@@ -180,7 +181,7 @@ def scan(image, directory, volume, windows=False):
                         stderr=subprocess.STDOUT, check=False)
                 else:
                     script = ('IFS= read -r token; exec /comet/entrypoint.sh scan --verbose '
-                              '--force-manifest-download --oidc-token "$token" --min-severity-results 0 '
+                              '--force-manifest-download --oidc-token "$token" --min-severity-results 11 '
                               '--docker-shared-volume "$1" --scan-result-path /results "$2"')
                     result = subprocess.run([
                         "docker", "run", "--rm", "--interactive",
