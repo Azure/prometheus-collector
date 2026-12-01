@@ -1147,8 +1147,7 @@ def test_pipeline_evidence_jobs_use_build_jobs():
     runner = next(step for step in steps if step.get("displayName") ==
                   "Run authenticated scenario through existing TestKube harness")
     assert runner["env"]["ENVIRONMENT_NAME"] == "$(scenarioEnvironment)"
-    # Scenarios outlive the 10-minute pipeline OIDC assertion (AADSTS700024 in 133930 acns-cilium).
-    assert runner["inputs"]["keepAzSessionActive"] is True
+    assert not runner["inputs"].get("keepAzSessionActive")
     approval = next(stage for stage in stages if stage.get("stage") == "ScenarioApproval")
     assert approval["condition"] == "and(succeeded(), eq(variables.IS_SRE_BRANCH, true))"
     assert "VulnerabilityScan" in approval["dependsOn"]

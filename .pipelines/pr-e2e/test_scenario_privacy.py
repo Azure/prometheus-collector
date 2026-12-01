@@ -22,6 +22,18 @@ def load_runner():
         return runpy.run_path(str(RUNNER))
 
 
+@pytest.mark.parametrize("diagnostic", ["AADSTS700024", "other error"])
+def test_private_az_failure_reports_only_safe_expiry_code(tmp_path, diagnostic):
+    runner = load_runner()
+    failure = SimpleNamespace(returncode=1, stdout="fake-secret", stderr=f"{diagnostic} fake-secret")
+    with patch("shutil.which", return_value="az"), patch("subprocess.run", return_value=failure):
+        commands = runner["Commands"](tmp_path)
+        with pytest.raises(RuntimeError) as error:
+            commands.run(["az", "account", "get-access-token"], private=True)
+    assert "fake-secret" not in str(error.value)
+    assert ("AADSTS700024" in str(error.value)) == (diagnostic == "AADSTS700024")
+
+
 def write_report_pair(path, status, secret, *, complete=True, missing=None):
     path.mkdir(parents=True, exist_ok=True)
     failure = (f'<failure message="{secret}">{secret}</failure>' if status == "failed"

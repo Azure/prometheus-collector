@@ -98,7 +98,6 @@ steps:
   timeoutInMinutes: 1560
   inputs:
     azureSubscription: ${{ parameters.azureSubscription }}
-    keepAzSessionActive: true
     scriptType: bash
     scriptLocation: inlineScript
     inlineScript: |

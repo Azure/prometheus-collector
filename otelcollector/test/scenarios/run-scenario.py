@@ -372,6 +372,8 @@ class Commands:
                     completed.stderr)
                 if codes:
                     detail = "(private command; error codes: " + ", ".join(sorted(set(codes))) + ")"
+            elif private and list(args[:2]) == ["az", "account"] and "AADSTS700024" in completed.stderr:
+                detail = "(private command; error code: AADSTS700024)"
             raise RuntimeError(f"Command failed ({completed.returncode}): {args[0]} {args[1]}: {detail}")
         return json.loads(completed.stdout) if json_output else completed.stdout
 
