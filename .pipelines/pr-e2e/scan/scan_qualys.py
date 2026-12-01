@@ -110,6 +110,8 @@ no not of oidc ok on oom or out panic permission pull pulling qualys rate read r
 resolve response result results retry retrying returned scan scanner scanning sensor server service signal space
 start started starting status such timed timeout tls to token too unable unauthorized unavailable unreachable
 upload volume warn warning was with write x509
+architecture char column daemon decode does during exist exists expecting get getting json line local none null
+output parse parsing path platform registry report the unexpected unknown unsupported value while xml
 """.split())
 DOCKER_RUN_FAILURES = {125: "docker-run", 126: "entrypoint-not-executable", 127: "entrypoint-not-found"}
 
