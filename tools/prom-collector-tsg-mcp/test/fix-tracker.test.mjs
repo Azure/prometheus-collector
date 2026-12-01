@@ -215,3 +215,37 @@ test("a running rollout with no completed history gets an ETA from its own ring 
   const later = releaseState([{ ...ro, stages: [{ name: "Broad1", status: "Succeeded" }, { name: "Broad2", status: "Running" }] }], ["aks"], { aks: ["Canary", "Pilot", "Heavy", "Broad1", "Broad2"] });
   assert.match(later.notes[0], new RegExp(`estimated completion ${iso(now + 4 * day).slice(0, 10)}$`));
 });
+
+test("linked fixes report observed registration once per succeeded rollout without claiming release", () => {
+  const p = pr({ state: "merged" }), entries = [`[ft:Azure/prometheus-collector#1:rolling]`];
+  const rollout = { definitionId: 1196, endpoint: "Prod", rolloutId: "aaaa-1111", url: "https://ev2/aaaa-1111",
+    startTime: "2026-11-16", includesFix: true, status: "Succeeded", stages: [
+      { name: "Canary", status: "Succeeded" }, { name: "Canary.westus", status: "Succeeded" },
+      { name: "Broad1.eastus", status: "Succeeded" }, { name: "Broad2.westus", status: "Succeeded" },
+      { name: "Canary.__STAGE_PRECHECK__", status: "Succeeded" },
+      { name: "Broad1.eastus.__STAGE_PRECHECK__", status: "Succeeded" }
+    ] };
+  const plan = (rollouts = [rollout], over = {}, map = {}, state = "in-image") => planEntries([p],
+    [icm(1, "", { entries, tags: [`Fix PR: ${p.url}`], ...over })], new Map([[p.url.toLowerCase(), { state, rollouts }]]), map);
+  const first = plan();
+  assert.deepEqual(first.map((e) => e.state), ["registered-aks-aaaa-1111"]);
+  assert.equal(first[0].text, `Partial registration update: fix (${p.url}). AKS: registered in observed regions: eastus, westus (https://ev2/aaaa-1111). This does not confirm release to all regions. [ft:Azure/prometheus-collector#1:registered-aks-aaaa-1111]`);
+  assert.equal(releaseState([rollout], ["aks"]).state, "rolling", "registration never bypasses the stage-map gate");
+  assert.deepEqual(plan([rollout], { entries: [...entries, first[0].text] }), [], "same rollout is not reposted");
+  const next = { ...rollout, rolloutId: "bbbb-2222", url: "https://ev2/bbbb-2222", startTime: "2026-11-18" };
+  assert.deepEqual(plan([rollout, next], { entries: [...entries, first[0].text] }).map((e) => e.state), ["registered-aks-bbbb-2222"]);
+  assert.deepEqual(plan([{ ...rollout, definitionId: 1205 }], { channel: "aks" }), [], "respect the incident channel");
+  assert.deepEqual(plan([{ ...rollout, definitionId: 1205 }]).map((e) => e.state), ["registered-arc-aaaa-1111"]);
+  for (const over of [{ status: "Running" }, { status: "Failed" }, { includesFix: false }, { endpoint: "Fairfax" },
+    { definitionId: 978 }, { stages: [{ name: "Canary", status: "Succeeded" }] },
+    { stages: [{ name: "Canary.westus", status: "Failed" }] }]) {
+    assert.deepEqual(plan([{ ...rollout, ...over }]), [], JSON.stringify(over));
+  }
+  assert.deepEqual(plan([rollout], { entries: [], tags: [] }), [], "unconfirmed links get no registration update");
+  assert.deepEqual(plan([rollout], {}, {}, "merged"), [], "push evidence is still required");
+  assert.deepEqual(plan([rollout], { entries: [...entries, "[ft:Azure/prometheus-collector#1:released]"] }), [], "do not regress a released fix");
+  assert.deepEqual(plan([rollout], { channel: "aks" }, { aks: ["Canary.westus", "Broad1.eastus"] }).map((e) => e.state), ["released"]);
+  assert.deepEqual(plan([next, { ...rollout, startTime: "2026-11-20", includesFix: false }]).map((e) => e.state), ["rolled-back"], "no registration claim after rollback");
+  const tagged = plan([rollout], { entries: [], tags: [`Fix PR: ${p.url}`] });
+  assert.deepEqual(tagged.map((e) => e.state), ["registered-aks-aaaa-1111"], "a newly observed completed rollout must not also be called rolling");
+});

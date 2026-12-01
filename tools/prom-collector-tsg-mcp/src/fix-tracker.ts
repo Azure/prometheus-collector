@@ -40,7 +40,7 @@ export const marker = (prUrl: string, state: string) => `[ft:${short(prUrl)}:${s
 
 export function markers(entries: string[] = []) {
   const found = new Map<string, Set<string>>();
-  for (const m of entries.join("\n").matchAll(/\[(?:fix-tracker:(https:\/\/github\.com\/[^\]\s]+\/pull\/\d+)|ft:([\w.-]+\/[\w.-]+)#(\d+)):([a-z-]+)\]/gi)) {
+  for (const m of entries.join("\n").matchAll(/\[(?:fix-tracker:(https:\/\/github\.com\/[^\]\s]+\/pull\/\d+)|ft:([\w.-]+\/[\w.-]+)#(\d+)):([a-z0-9-]+)\]/gi)) {
     const url = (m[1] ?? `https://github.com/${m[2]}/pull/${m[3]}`).toLowerCase();
     if (!found.has(url)) found.set(url, new Set());
     const state = m[4].toLowerCase();
@@ -225,6 +225,21 @@ export function planEntries(prs: PullRequest[], incidents: Incident[], lifecycle
       const rel = lc.state === "in-image" ? releaseState(lc.rollouts, incident.channel ? [incident.channel] : undefined, prodStages) : { state: null, notes: [] };
       const state = rel.state ?? lc.state;
       if (state === "rolled-back") { if (!posted.has(state)) add(state, rel.notes); continue; }
+      let registered = [...posted].some((s) => s.startsWith("registered-"));
+      if (lc.state === "in-image" && state !== "released" && !posted.has("released")) {
+        for (const channel of incident.channel ? [incident.channel] : ["aks", "arc"] as Channel[]) {
+          for (const r of lc.rollouts.filter((r) => r.definitionId === DEFS[channel] && isProd(r) && r.includesFix && ok(r.status))) {
+            const regions = [...new Set((r.stages ?? []).filter((s) => ok(s.status))
+              .flatMap((s) => /^[a-z][a-z0-9]*\.([a-z][a-z0-9]*)$/i.exec(s.name)?.[1]?.toLowerCase() ?? []))].sort();
+            const registration = `registered-${channel}-${r.rolloutId.toLowerCase()}`;
+            if (!regions.length || posted.has(registration)) continue;
+            registered = true;
+            render.push(() => ({ incidentId: id, prUrl: pr.url, state: registration,
+              text: `Partial registration update: ${fix}. ${channel.toUpperCase()}: registered in observed regions: ${regions.join(", ")} (${ref(r)}). This does not confirm release to all regions. ${marker(pr.url, registration)}` }));
+          }
+        }
+      }
+      if (state === "rolling" && registered) continue;
       const top = Math.max(...[...posted].map((s) => PROGRESS.indexOf(s)), 0);
       if (PROGRESS.indexOf(state) > top) add(state, rel.notes);
     }

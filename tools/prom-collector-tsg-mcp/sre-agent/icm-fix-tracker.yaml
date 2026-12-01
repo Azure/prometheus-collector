@@ -2,6 +2,8 @@
 # .../AgentResources/scheduledtasks/daily-health-summary.yaml). Mirrors the live task on
 # managed-prometheus-agent-tsg; needs the prom-collector-tsg MCP connector with
 # toolsVisibleToMetaAgent: [prom-collector-tsg_tsg_fix_tracker_plan], or the agent can't see the tool.
+# The planner reports succeeded rollouts as partial registration in observed regions, once per rollout.
+# Only the Prod stage map can establish a full release; registration does not establish fleet adoption.
 api_version: azuresre.ai/v2
 kind: ScheduledTask
 metadata:
