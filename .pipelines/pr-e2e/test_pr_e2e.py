@@ -1036,6 +1036,8 @@ def test_network_probe_monitor_isolated_from_preexisting_resources():
     owned = FakeHost()
     module["network_probe_monitor"](owned, run_id)
     assert owned.monitor["metadata"]["name"] == owned.network_probe_name
+    assert {"action": "replace", "targetLabel": "job", "replacement": owned.network_probe_name} in \
+        owned.monitor["spec"]["endpoints"][0]["relabelings"]
     assert owned.created_network_probe_monitor
     module["cleanup_reference_apps"](owned)
     monitor_deletes = [args for args, _ in owned.calls

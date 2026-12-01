@@ -2843,6 +2843,9 @@ def network_probe_monitor(host, marker):
         "spec": {"selector": {"matchLabels": {"app": "prometheus-reference-app"}},
                  "endpoints": [{"port": "weather-app", "interval": "15s",
                                 "proxyFromEnvironment": True,
+                                # Own job: metricRelabelings skip `up`, which would join the reference-service job.
+                                "relabelings": [{"action": "replace", "targetLabel": "job",
+                                                 "replacement": host.network_probe_name}],
                                 "metricRelabelings": [
                                     {"action": "keep", "sourceLabels": ["__name__"], "regex": "myapp_temperature"},
                                     {"action": "replace", "targetLabel": "scenario_run", "replacement": marker},
