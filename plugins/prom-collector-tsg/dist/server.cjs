@@ -67518,7 +67518,7 @@ var short = (prUrl) => prUrl.replace(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/pu
 var marker = (prUrl, state3) => `[ft:${short(prUrl)}:${state3}]`;
 function markers(entries = []) {
   const found = /* @__PURE__ */ new Map();
-  for (const m of entries.join("\n").matchAll(/\[(?:fix-tracker:(https:\/\/github\.com\/[^\]\s]+\/pull\/\d+)|ft:([\w.-]+\/[\w.-]+)#(\d+)):([a-z-]+)\]/gi)) {
+  for (const m of entries.join("\n").matchAll(/\[(?:fix-tracker:(https:\/\/github\.com\/[^\]\s]+\/pull\/\d+)|ft:([\w.-]+\/[\w.-]+)#(\d+)):([a-z0-9-]+)\]/gi)) {
     const url2 = (m[1] ?? `https://github.com/${m[2]}/pull/${m[3]}`).toLowerCase();
     if (!found.has(url2)) found.set(url2, /* @__PURE__ */ new Set());
     const state3 = m[4].toLowerCase();
@@ -67683,6 +67683,24 @@ function planEntries(prs, incidents, lifecycles2, prodStages = {}) {
         if (!posted.has(state3)) add(state3, rel.notes);
         continue;
       }
+      let registered = [...posted].some((s) => s.startsWith("registered-"));
+      if (lc.state === "in-image" && state3 !== "released" && !posted.has("released")) {
+        for (const channel of incident.channel ? [incident.channel] : ["aks", "arc"]) {
+          for (const r of lc.rollouts.filter((r2) => r2.definitionId === DEFS[channel] && isProd(r2) && r2.includesFix && ok(r2.status))) {
+            const regions = [...new Set((r.stages ?? []).filter((s) => ok(s.status)).flatMap((s) => /^[a-z][a-z0-9]*\.(?!regionset\d*$)([a-z][a-z0-9]*)$/i.exec(s.name)?.[1]?.toLowerCase() ?? []))].sort();
+            const registration = `registered-${channel}-${r.rolloutId.toLowerCase()}`;
+            if (!regions.length || posted.has(registration)) continue;
+            registered = true;
+            render.push(() => ({
+              incidentId: id,
+              prUrl: pr.url,
+              state: registration,
+              text: `Partial registration update: ${fix}. ${channel.toUpperCase()}: registered in observed regions: ${regions.join(", ")} (${ref(r)}). This does not confirm release to all regions. ${marker(pr.url, registration)}`
+            }));
+          }
+        }
+      }
+      if (state3 === "rolling" && registered) continue;
       const top3 = Math.max(...[...posted].map((s) => PROGRESS.indexOf(s)), 0);
       if (PROGRESS.indexOf(state3) > top3) add(state3, rel.notes);
     }
