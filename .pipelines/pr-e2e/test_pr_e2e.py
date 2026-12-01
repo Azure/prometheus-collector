@@ -904,6 +904,15 @@ def test_windows_qualys_cli_reports_findings_and_blocks_errors(tmp_path):
         assert '"qid": "1"' in text.getvalue()
         assert output.is_dir()
 
+    linux_args = ["scan_qualys.py", "--baseline-image", "baseline", "--producer-scan", str(tmp_path),
+                  "--output", str(tmp_path / "linux")]
+    result = {"verdict": "BLOCKED", "scope": "Linux/amd64", "notCovered": [],
+              "qids": [{"qid": "2", "status": "NOT_REPORTED"}]}
+    with patch("sys.argv", linux_args), patch("scan_qualys.run", return_value=result), \
+            redirect_stdout(StringIO()) as text:
+        assert scan_qualys.main() == 2
+    assert '"status": "NOT_REPORTED"' in text.getvalue()
+
     args[-1] = str(tmp_path / "error")
     with patch("sys.argv", args), patch("scan_qualys.run_windows", side_effect=ValueError("scanner failed")):
         try:

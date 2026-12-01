@@ -330,10 +330,9 @@ def main():
     print(json.dumps({"verdict": result["verdict"], "scope": result["scope"],
                       "notCovered": result["notCovered"],
                       "comparison": str(output / "comparison.json")}, indent=2))
-    if args.windows_release:
-        for row in result["qids"]:
-            print(json.dumps(row))
-    else:
+    for row in result["qids"]:
+        print(json.dumps(row))
+    if not args.windows_release:
         print(f"##vso[task.logissue type=warning]Qualys: {NOT_COVERED_WINDOWS}")
     return {"COMPLETE": 0, "FINDINGS": 0, "BLOCKED": 2}[result["verdict"]]
 
