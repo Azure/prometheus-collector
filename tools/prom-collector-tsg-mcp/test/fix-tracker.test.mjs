@@ -220,7 +220,7 @@ test("linked fixes report observed registration once per succeeded rollout witho
   const p = pr({ state: "merged" }), entries = [`[ft:Azure/prometheus-collector#1:rolling]`];
   const rollout = { definitionId: 1196, endpoint: "Prod", rolloutId: "aaaa-1111", url: "https://ev2/aaaa-1111",
     startTime: "2026-11-16", includesFix: true, status: "Succeeded", stages: [
-      { name: "Canary", status: "Succeeded" }, { name: "Canary.westus", status: "Succeeded" },
+      { name: "Canary", status: "Succeeded" }, { name: "Canary.westus", status: "Succeeded" }, { name: "Canary.regionSet1", status: "Succeeded" },
       { name: "Broad1.eastus", status: "Succeeded" }, { name: "Broad2.westus", status: "Succeeded" },
       { name: "Canary.__STAGE_PRECHECK__", status: "Succeeded" },
       { name: "Broad1.eastus.__STAGE_PRECHECK__", status: "Succeeded" }

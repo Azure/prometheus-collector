@@ -230,7 +230,7 @@ export function planEntries(prs: PullRequest[], incidents: Incident[], lifecycle
         for (const channel of incident.channel ? [incident.channel] : ["aks", "arc"] as Channel[]) {
           for (const r of lc.rollouts.filter((r) => r.definitionId === DEFS[channel] && isProd(r) && r.includesFix && ok(r.status))) {
             const regions = [...new Set((r.stages ?? []).filter((s) => ok(s.status))
-              .flatMap((s) => /^[a-z][a-z0-9]*\.([a-z][a-z0-9]*)$/i.exec(s.name)?.[1]?.toLowerCase() ?? []))].sort();
+              .flatMap((s) => /^[a-z][a-z0-9]*\.(?!regionset\d*$)([a-z][a-z0-9]*)$/i.exec(s.name)?.[1]?.toLowerCase() ?? []))].sort();
             const registration = `registered-${channel}-${r.rolloutId.toLowerCase()}`;
             if (!regions.length || posted.has(registration)) continue;
             registered = true;
