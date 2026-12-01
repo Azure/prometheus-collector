@@ -8,7 +8,7 @@
       "config-reader": "cfg"
     },
     "tagSources": [
-      {"component": "collector", "environment": "IMAGE_TAG", "truncateTo": 128},
+      {"component": "collector", "environment": "IMAGE_TAG"},
       {"component": "collector", "environment": "IMAGE_TAG_WINDOWS"},
       {"component": "targetallocator", "environment": "IMAGE_TAG_TARGET_ALLOCATOR"},
       {"component": "cfg", "environment": "IMAGE_TAG_CONFIG_READER"}

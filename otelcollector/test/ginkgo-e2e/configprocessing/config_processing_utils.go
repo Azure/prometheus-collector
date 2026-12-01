@@ -180,7 +180,8 @@ func expectAnnotationNamespaces(api promv1.API, cluster string, expected annotat
 		if err := checkTargets(); err != nil {
 			return err
 		}
-		for _, namespace := range []string{"ama-settings-included", "ama-settings-excluded", "ama-settings-included-similar"} {
+		for _, namespace := range []string{utils.ScenarioNamespace("ama-settings-included"),
+			utils.ScenarioNamespace("ama-settings-excluded"), utils.ScenarioNamespace("ama-settings-included-similar")} {
 			selector := fmt.Sprintf("weather_temperature{job=%q,cluster=%q,kubernetes_namespace=%q,kubernetes_pod_name=%q}",
 				"kubernetes-pods", cluster, namespace, "annotation-target")
 			samples, err := utils.FreshTransitionSamples(api, selector, after)

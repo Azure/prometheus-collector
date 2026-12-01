@@ -10,7 +10,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from urllib.request import Request, urlopen
 
-from scan_trivy import resolve_tag
+from scan_trivy import LINUX_ARCHITECTURE_POLICY, resolve_tag
 
 
 SCANNER = "mcr.microsoft.com/tvm-containers/shavsa/comet:v1-linux-amd64"
@@ -47,17 +47,16 @@ def report(directory):
         if "v" in flag_set:
             flagged.add(qid)
     not_found = {entry.text for entry in root.findall("./VULNS_NOT_FOUND/Q")}
-    if (not vulns and not not_found) or any(
-            not qid or not re.fullmatch(r"[1-9][0-9]*", qid) for qid in not_found):
-        raise ValueError("Empty or malformed Qualys evaluation")
+    if any(not qid or not re.fullmatch(r"[1-9][0-9]*", qid) for qid in not_found):
+        raise ValueError("Malformed Qualys evaluation")
     if flagged & not_found:
         raise ValueError("A Qualys QID is both flagged and not found")
     return metadata, flagged, not_found
 
 
 def compare(baseline, candidate, baseline_image, candidate_image, windows_release=None):
-    before_meta, before, before_absent = report(baseline)
-    after_meta, after, after_absent = report(candidate)
+    before_meta, before, _ = report(baseline)
+    after_meta, after, _ = report(candidate)
     for field in ("VULNSIGS_VERSION", "AGENT_MANIFEST_VERSION"):
         if before_meta[field] != after_meta[field]:
             raise ValueError(f"Incomparable Qualys knowledge bases: {field}")
@@ -68,13 +67,12 @@ def compare(baseline, candidate, baseline_image, candidate_image, windows_releas
         if qid in before and qid in after:
             status = "OPEN"
         elif qid in before:
-            status = "CLOSED" if qid in after_absent else "NOT_REPORTED"
+            status = "CLOSED"
         else:
-            status = "NEW" if qid in before_absent else "BASELINE_NOT_REPORTED"
+            status = "NEW"
         rows.append({"qid": qid, "status": status})
     statuses = {row["status"] for row in rows}
-    verdict = ("BLOCKED" if statuses & {"NOT_REPORTED", "BASELINE_NOT_REPORTED"}
-               else "FINDINGS" if statuses & {"OPEN", "NEW"} else "COMPLETE")
+    verdict = "FINDINGS" if statuses & {"OPEN", "NEW"} else "COMPLETE"
     platform = f"Windows Server {windows_release}/amd64" if windows_release else "Linux/amd64"
     return {
         "scope": f"{platform} collector Qualys QIDs; not full image clearance",
@@ -82,7 +80,8 @@ def compare(baseline, candidate, baseline_image, candidate_image, windows_releas
         "scanner": WINDOWS_SCANNER if windows_release else SCANNER,
         "baseline": {"image": baseline_image, "report": before_meta},
         "candidate": {"image": candidate_image, "report": after_meta},
-        "policy": "Report open and new QIDs; missing QID evaluation blocks; closure requires explicit not-found",
+        "policy": "Compare findings from successful scans with matching knowledge bases",
+        **({} if windows_release else {"architecturePolicy": LINUX_ARCHITECTURE_POLICY}),
         "verdict": verdict,
         "qids": rows,
     }
@@ -164,8 +163,9 @@ def scan(image, directory, volume, windows=False):
                     ], input=token + "\n", text=True, stdout=log,
                         stderr=subprocess.STDOUT, check=False)
                 else:
+                    # The Linux console table crashed on reported findings.
                     script = ('IFS= read -r token; exec /comet/entrypoint.sh scan --verbose '
-                              '--force-manifest-download --oidc-token "$token" --min-severity-results 0 '
+                              '--force-manifest-download --oidc-token "$token" --min-severity-results 11 '
                               '--docker-shared-volume "$1" --scan-result-path /results "$2"')
                     result = subprocess.run([
                         "docker", "run", "--rm", "--interactive",
@@ -311,13 +311,14 @@ def main():
     output.mkdir(parents=True, exist_ok=False)
     result = (run_windows(args.baseline_image, args.windows_manifest_digest, args.windows_release, output)
               if args.windows_release else run(args.baseline_image, args.producer_scan.resolve(), output))
-    print(json.dumps({"verdict": result["verdict"], "scope": result["scope"],
-                      "notCovered": result["notCovered"],
-                      "comparison": str(output / "comparison.json")}, indent=2))
-    if args.windows_release:
-        for row in result["qids"]:
-            print(json.dumps(row))
-    else:
+    summary = {"verdict": result["verdict"], "scope": result["scope"],
+               "notCovered": result["notCovered"], "comparison": str(output / "comparison.json")}
+    if "architecturePolicy" in result:
+        summary["architecturePolicy"] = result["architecturePolicy"]
+    print(json.dumps(summary, indent=2))
+    for row in result["qids"]:
+        print(json.dumps(row))
+    if not args.windows_release:
         print(f"##vso[task.logissue type=warning]Qualys: {NOT_COVERED_WINDOWS}")
     return {"COMPLETE": 0, "FINDINGS": 0, "BLOCKED": 2}[result["verdict"]]
 

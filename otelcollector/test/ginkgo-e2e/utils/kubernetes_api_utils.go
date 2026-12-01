@@ -585,10 +585,35 @@ var K8sClient *kubernetes.Clientset
 
 var Cfg *rest.Config
 
+func ScenarioNamespace(name string) string {
+	runID := os.Getenv("SCENARIO_RUN_ID")
+	if runID == "" {
+		return name
+	}
+	return name + "-" + strings.ReplaceAll(uuid.MustParse(runID).String(), "-", "")
+}
+
 func TransitionFixture(parts ...string) []byte {
 	path := filepath.Join(append([]string{"..", "..", "scenarios", "settings"}, parts...)...)
 	data, err := os.ReadFile(path)
 	Expect(err).NotTo(HaveOccurred(), "fixture must come from this verified test-source checkout: %s", path)
+	if os.Getenv("SCENARIO_RUN_ID") != "" {
+		text := string(data)
+		for _, name := range []string{
+			"ama-settings-included-similar", "ama-settings-included", "ama-settings-excluded",
+			"ama-settings-auth", "ama-secret-watch-test", "candidate-ksm-allowlist", "ama-settings-runner",
+		} {
+			pattern := regexp.MustCompile(`(^|[^a-z0-9-])` + regexp.QuoteMeta(name) + `([^a-z0-9-]|$)`)
+			for {
+				replaced := pattern.ReplaceAllString(text, "${1}"+ScenarioNamespace(name)+"${2}")
+				if replaced == text {
+					break
+				}
+				text = replaced
+			}
+		}
+		data = []byte(text)
+	}
 	return data
 }
 
@@ -731,11 +756,12 @@ func ValidateAnnotationReload(pod corev1.Pod, logs string, version string, after
 }
 
 func ReplaceAuthSecret(data map[string][]byte) {
-	secret, err := K8sClient.CoreV1().Secrets("ama-settings-auth").Get(context.Background(),
+	namespace := ScenarioNamespace("ama-settings-auth")
+	secret, err := K8sClient.CoreV1().Secrets(namespace).Get(context.Background(),
 		"settings-auth-creds", metav1.GetOptions{})
 	Expect(err).NotTo(HaveOccurred())
 	secret.Data = data
-	_, err = K8sClient.CoreV1().Secrets("ama-settings-auth").Update(context.Background(), secret, metav1.UpdateOptions{})
+	_, err = K8sClient.CoreV1().Secrets(namespace).Update(context.Background(), secret, metav1.UpdateOptions{})
 	Expect(err).NotTo(HaveOccurred())
 }
 
@@ -743,7 +769,7 @@ func RecoverAuthSecret() time.Time {
 	var secret corev1.Secret
 	Expect(yaml.Unmarshal(TransitionFixture("shared", "auth-recovered.yaml"), &secret)).To(Succeed())
 	Expect(secret.Name).To(Equal("settings-auth-creds"))
-	Expect(secret.Namespace).To(Equal("ama-settings-auth"))
+	Expect(secret.Namespace).To(Equal(ScenarioNamespace("ama-settings-auth")))
 	data := map[string][]byte{}
 	for key, value := range secret.StringData {
 		data[key] = []byte(value)
@@ -757,7 +783,7 @@ func CollectorRestarts() map[string]int32 {
 	result := map[string]int32{}
 	for _, selector := range []struct{ namespace, key, value string }{
 		{"kube-system", "rsName", "ama-metrics"}, {"kube-system", "rsName", "ama-metrics-operator-targets"},
-		{"ama-settings-auth", "app", "ama-settings-auth-target"},
+		{ScenarioNamespace("ama-settings-auth"), "app", "ama-settings-auth-target"},
 	} {
 		pods, err := GetPodsWithLabel(K8sClient, selector.namespace, selector.key, selector.value)
 		Expect(err).NotTo(HaveOccurred())

@@ -40,6 +40,12 @@ sys.path.insert(0, str(REPO / ".pipelines/pr-e2e/scan"))
 from scan_trivy import resolve_tag
 
 DIGEST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$")
+FIXTURE_NAMESPACES = (
+    "ama-settings-included-similar", "ama-settings-included", "ama-settings-excluded",
+    "ama-settings-auth", "ama-secret-watch-test", "candidate-ksm-allowlist",
+)
+FIXTURE_NAMESPACE_PATTERN = re.compile(
+    r"(?<![a-z0-9-])(?:" + "|".join((*FIXTURE_NAMESPACES, "ama-settings-runner")) + r")(?![a-z0-9-])")
 
 
 def load(path):
@@ -204,11 +210,6 @@ def version_key(version):
     if not re.fullmatch(r"\d+\.\d+\.\d+", version or ""):
         raise ValueError(f"Invalid Kubernetes version: {version}")
     return tuple(map(int, version.split(".")))
-
-
-def log_resolved_version(scenario, location, version):
-    if "secrets-watch-enforcement" in scenario["clusterFeatures"]:
-        print(f"Resolved latest regional AKS version for {location}: Kubernetes {version}", flush=True)
 
 
 def windows_image_compatible(host, image):
@@ -1690,7 +1691,7 @@ def settings_workflow(variant):
                          template, REPO)
     names = [doc["metadata"]["name"] for doc in yaml.safe_load_all(path.read_text())
              if doc and doc.get("kind") == "TestWorkflow"]
-    common = set(names) & {"configprocessingcommon", "configprocessingcommonv2"}
+    common = set(names) & {"configprocessingcommon", "configprocessingcommonv2", "configprocessingmipfalse"}
     if len(common) == 1:
         return template, common.pop()
     if len(names) == 1:
@@ -1958,7 +1959,7 @@ def test_report_sources(source):
     return texts, labels, files
 
 
-def public_testkube_reports(private_artifacts, staged_artifacts):
+def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=None):
     reports = {"junit.xml": [], "ginkgo.json": []}
     for path in private_artifacts.rglob("*"):
         verify_evidence_path(private_artifacts, path)
@@ -2001,6 +2002,7 @@ def public_testkube_reports(private_artifacts, staged_artifacts):
     cases = iter(junit.iter("testcase"))
     output = ET.Element("testsuites")
     sanitized = []
+    scenario_diagnostics = []
     total = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
     reports_passed = True
     ran_test = False
@@ -2047,8 +2049,61 @@ def public_testkube_reports(private_artifacts, staged_artifacts):
                 safe_spec["LeafNodeLocation"] = leaf_location
             failure = spec.get("Failure")
             failure_location = location(failure.get("Location")) if isinstance(failure, dict) else None
+            public_diagnostic = None
             if state in failures and failure_location:
                 safe_spec["Failure"] = {"Location": failure_location}
+            if (workflow == "containerstatus" and actual == "failed"
+                    and "The container logs should not contain errors" in groups
+                    and failure_location
+                    and failure_location["FileName"].endswith("/containerstatus/container_status_test.go")):
+                message = failure.get("Message", "")
+                match = re.search(
+                    r"Logs for container ([a-z0-9.-]+) in pod ([a-z0-9.-]+) contain errors:\s*\n\s*"
+                    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)) ([^\r\n]+)",
+                    message if isinstance(message, str) else "")
+                if match:
+                    container, pod, timestamp, line = match.groups()
+                    line = re.sub(r"[\x00-\x1f\x7f]", "", line)
+                    line = re.sub(r"(?i)##(?=vso\[|\[)", "# #", line)
+                    for key, value in os.environ.items():
+                        if len(value) >= 4 and re.search(r"(?i)token|password|secret|credential|api.?key", key):
+                            line = line.replace(value, "[REDACTED]")
+                    line = re.sub(r"(?i)\b(bearer|basic)\s+[^\s,;]+", r"\1 [REDACTED]", line)
+                    line = re.sub(
+                        r"""(?i)(\b(?:authorization|password|passwd|(?:access|refresh)[_-]?token|token|"""
+                        r"""(?:client[_-]?)?secret|(?:api|account|access)[_-]?key|sig)"""
+                        r"""["']?\s*[:=]\s*["']?)[^\s,;}"']+""",
+                        r"\1[REDACTED]", line)
+                    line = re.sub(r"(https?://)[^/@\s]+@", r"\1[REDACTED]@", line)
+                    line = re.sub(r"(?i)(https?://[^\s?]+)\?[^\s]+", r"\1?[REDACTED]", line)
+                    scenario_diagnostics.append(
+                        f"Rejected container log: pod={pod} container={container} timestamp={timestamp} {line}")
+                else:
+                    scenario_diagnostics.append("Rejected container log details unavailable in TestKube report")
+            if (actual == "failed" and failure_location
+                    and failure_location["FileName"].endswith("/configprocessing/config_processing_test.go")):
+                message = failure.get("Message", "")
+                match = re.search(
+                    r"SCENARIO_REPLICA_JOBS expected=(\[[a-zA-Z0-9_./: -]*\]) "
+                    r"actual=(\[[a-zA-Z0-9_./: -]*\])", message if isinstance(message, str) else "")
+                if match:
+                    public_diagnostic = f"Replica scrape jobs: expected={match[1]} actual={match[2]}"
+            if (workflow == "querymetrics" and actual == "failed"
+                    and "ingests managed ACNS node and pod metrics after controlled DNS and forward traffic" in groups
+                    and failure_location
+                    and failure_location["FileName"].endswith("/querymetrics/query_metrics_test.go")):
+                message = failure.get("Message", "")
+                match = re.search(
+                    r"SCENARIO_ACNS expected=([a-z0-9_]+) actual=([a-z0-9_]+)"
+                    r"(?: metric=([a-zA-Z0-9_:]+) job=([a-zA-Z0-9_-]+) samples=([0-9]+) baseline=([0-9]+))?",
+                    message if isinstance(message, str) else "")
+                if match:
+                    public_diagnostic = f"Managed ACNS: expected={match[1]} actual={match[2]}"
+                    if match[3] is not None:
+                        public_diagnostic += f" metric={match[3]} job={match[4]} samples={match[5]} baseline={match[6]}"
+            if public_diagnostic:
+                safe_spec["Failure"]["Message"] = public_diagnostic
+                scenario_diagnostics.append(public_diagnostic)
             duration = spec.get("RunTime")
             if type(duration) is int and 0 <= duration <= 604800 * 10**9:
                 safe_spec["RunTime"] = duration
@@ -2063,6 +2118,8 @@ def public_testkube_reports(private_artifacts, staged_artifacts):
                 message = "Test failed; diagnostic output omitted"
                 if failure_location:
                     message = f"Test failed at {failure_location['FileName']}:{failure_location['LineNumber']}"
+                if public_diagnostic:
+                    message += f"; {public_diagnostic}"
                 ET.SubElement(xml_case, tag, {"message": message, "type": state})
                 counts["errors" if tag == "error" else "failures"] += 1
                 reports_passed = False
@@ -2086,10 +2143,21 @@ def public_testkube_reports(private_artifacts, staged_artifacts):
         sanitized.append(safe_suite)
     if next(cases, None) is not None or not any(suite["SpecReports"] for suite in sanitized):
         raise RuntimeError("JUnit and Ginkgo reports disagree")
+    if workflow == "operator":
+        required = {
+            "serves the target allocator port 8080 only on localhost",
+            "keeps the liveness probe endpoint reachable on the pod IP in HTTPS mode",
+        }
+        passed = {spec["LeafNodeText"] for suite in sanitized for spec in suite["SpecReports"]
+                  if spec["LeafNodeType"] == "It" and spec["State"] == "passed"}
+        if not required <= passed:
+            raise RuntimeError("Operator hardening specs did not both pass")
     output.attrib.update({key: str(value) for key, value in total.items()})
     staged_artifacts.mkdir()
     save(staged_artifacts / "ginkgo.json", sanitized)
     (staged_artifacts / "junit.xml").write_text(ET.tostring(output, encoding="unicode"), encoding="utf-8")
+    for diagnostic in scenario_diagnostics:
+        print(diagnostic, flush=True)
     return reports_passed and ran_test
 
 
@@ -2162,7 +2230,7 @@ def publish_testkube_evidence(destination, workflow, host=None, env=None, *, evi
             verify_evidence_path(private_base, private_artifacts)
             if not private_artifacts.is_dir():
                 raise RuntimeError("TestKube artifact directory is missing")
-            reports_passed = public_testkube_reports(private_artifacts, staged_artifacts)
+            reports_passed = public_testkube_reports(private_artifacts, staged_artifacts, workflow=workflow)
         except (OSError, RuntimeError) as failure:
             artifact_error = failure
         if public_artifacts.exists():
@@ -2209,7 +2277,15 @@ def publish_testkube_evidence(destination, workflow, host=None, env=None, *, evi
     finally:
         result_temp.unlink(missing_ok=True)
     if artifact_error is not None:
-        raise RuntimeError("TestKube reports unavailable; terminal execution metadata retained") from artifact_error
+        message = "TestKube reports unavailable; terminal execution metadata retained"
+        safe_diagnostics = {
+            "Expected one JUnit report and one Ginkgo report", "Invalid JUnit or Ginkgo report",
+            "Invalid Ginkgo suite", "JUnit and Ginkgo reports disagree",
+            "Operator hardening specs did not both pass",
+        }
+        if isinstance(artifact_error, RuntimeError) and str(artifact_error) in safe_diagnostics:
+            message += ": " + str(artifact_error)
+        raise RuntimeError(message) from artifact_error
     return record
 
 
@@ -2462,6 +2538,9 @@ def settings_slot(host, variant, lifecycle):
     })
     sources = {path: path.read_text(encoding="utf-8-sig")
                for path in variant["configmaps"] + variant["customResources"]}
+    suffix = "-" + uuid.UUID(host.args.run_id).hex
+    sources = {path: FIXTURE_NAMESPACE_PATTERN.sub(lambda match: match[0] + suffix, text)
+               for path, text in sources.items()}
     preserve_settings = {"ampls", "http-proxy"} <= set(host.scenario["clusterFeatures"])
     settings_identity = ("ConfigMap", lifecycle["settingsConfigMap"], lifecycle["namespace"])
     if preserve_settings:
@@ -2484,6 +2563,9 @@ def settings_slot(host, variant, lifecycle):
         if identity not in identities:
             identities.append(identity)
     originals = snapshot(host, identities)
+    namespaces = {doc["metadata"]["name"] for doc in documents if doc["kind"] == "Namespace"}
+    if not namespaces <= {name + suffix for name in FIXTURE_NAMESPACES}:
+        raise ValueError("Fixture namespace is not run-scoped")
     for (kind, name, _), original in originals.items():
         if kind == "Namespace" and original is not None:
             raise RuntimeError(f"Fixture namespace {name} already exists; refusing to reuse it")
@@ -2539,7 +2621,7 @@ def settings_slot(host, variant, lifecycle):
         try:
             if getattr(host, "workflow_unsettled", False):
                 raise RuntimeError("TestKube execution not confirmed stopped; fixture restoration is unsafe")
-            cleanup_failure = None
+            cleanup_failures = []
             if "config-processing-scenario-deny-fs-access" in variant["ginkgoLabels"]:
                 try:
                     host.kube("delete", "servicemonitors.azmonitoring.coreos.com,podmonitors.azmonitoring.coreos.com",
@@ -2547,16 +2629,14 @@ def settings_slot(host, variant, lifecycle):
                               f"ama-metrics.azure.com/scenario-run={uuid.UUID(host.args.run_id)}",
                               "--ignore-not-found", "--wait=true", "--timeout=5m")
                 except (RuntimeError, ValueError, OSError, KeyError) as failure:
-                    cleanup_failure = failure
+                    cleanup_failures.append(f"Monitor cleanup failed: {failure}")
             try:
                 restore(host, originals, preserve_settings,
                         ("ConfigMap", lifecycle["settingsConfigMap"], lifecycle["namespace"]))
             except (RuntimeError, ValueError, OSError, KeyError) as failure:
-                if cleanup_failure:
-                    raise RuntimeError(f"Monitor cleanup failed: {cleanup_failure}; restoration failed: {failure}") from failure
-                raise
-            if cleanup_failure:
-                raise RuntimeError(f"Monitor cleanup failed: {cleanup_failure}") from cleanup_failure
+                cleanup_failures.append(f"Restoration failed: {failure}")
+            if cleanup_failures:
+                raise RuntimeError("; ".join(cleanup_failures))
             host.cleanup_failed = False
         except (RuntimeError, ValueError, OSError, KeyError) as restore_failure:
             raise RuntimeError(f"Original: {error}; {restore_failure}") from restore_failure
@@ -2841,6 +2921,9 @@ def network_probe_monitor(host, marker):
         "spec": {"selector": {"matchLabels": {"app": "prometheus-reference-app"}},
                  "endpoints": [{"port": "weather-app", "interval": "15s",
                                 "proxyFromEnvironment": True,
+                                # Own job: metricRelabelings skip `up`, which would join the reference-service job.
+                                "relabelings": [{"action": "replace", "targetLabel": "job",
+                                                 "replacement": host.network_probe_name}],
                                 "metricRelabelings": [
                                     {"action": "keep", "sourceLabels": ["__name__"], "regex": "myapp_temperature"},
                                     {"action": "replace", "targetLabel": "scenario_run", "replacement": marker},
@@ -2867,6 +2950,8 @@ def verify_proxy(host, outputs, started, phase="default", ampls_proof=None):
         raise ValueError("Unknown proxy proof phase")
     if ampls_proof is not None and phase != "default":
         raise ValueError("AMPLS public-dependency proof cannot replace a custom-CA phase")
+    if "ampls" in host.scenario["clusterFeatures"] and ampls_proof is None:
+        raise ValueError("AMPLS proxy proof requires verified private-link evidence")
     pods = host.kube("get", "pods", "-n", "kube-system", "-o", "json",
                      json_output=True, private=True)["items"]
     sources = set()
@@ -2890,15 +2975,8 @@ def verify_proxy(host, outputs, started, phase="default", ampls_proof=None):
         raise RuntimeError("No reference scrape endpoint for NO_PROXY proof")
     endpoint = outputs["dceMetricsIngestionEndpoint"]
     if "ampls" in host.scenario["clusterFeatures"]:
-        if ampls_proof is not None:
-            bypass.update(ip for addresses in ampls_proof["endpointAddresses"].values() for ip in addresses)
-            hosts = ampls_proof["hosts"]
-        else:
-            hosts = {
-                "configuration": urlsplit(outputs["dceConfigurationEndpoint"]).hostname,
-                "ingestion": urlsplit(outputs["dceMetricsIngestionEndpoint"]).hostname,
-                "query": urlsplit(outputs["queryEndpoint"]).hostname,
-            }
+        bypass.update(ip for addresses in ampls_proof["endpointAddresses"].values() for ip in addresses)
+        hosts = ampls_proof["hosts"]
         bypass.update(host for host in hosts.values() if host)
         endpoint = "https://management.azure.com/metadata/endpoints?api-version=2020-06-01"
         host.kube("exec", "deployment/ama-metrics", "-n", "kube-system", "-c", "prometheus-collector",
@@ -2966,6 +3044,10 @@ def audit_images(host, images, image_config):
                 component = image_config["containerRoles"].get(container["name"])
                 if component is None:
                     continue
+                identity = f"{pod['metadata']['name']}/{container['name']}"
+                if pod["metadata"].get("deletionTimestamp"):
+                    pending = pending or identity
+                    continue
                 candidates = [i for i in images if i["name"] == component
                               and i["os"] == info["operatingSystem"] and i["arch"] == info["architecture"]]
                 if info["operatingSystem"] == "windows":
@@ -2977,7 +3059,6 @@ def audit_images(host, images, image_config):
                 runtime_matches = any(
                     any(runtime.endswith(ref.split("@")[1]) for ref in (i["ref"], i.get("manifestRef")) if ref)
                     for i in matching)
-                identity = f"{pod['metadata']['name']}/{container['name']}"
                 if not candidates or not matching or (runtime and not runtime_matches):
                     raise RuntimeError(f"Missing, unready or wrong build imageID: {identity}")
                 if not status.get("ready"):
@@ -3046,6 +3127,7 @@ def verify_pool_inventory(expected, actual, nodes):
 
 
 def mark_health_monitors(monitors, marker):
+    target_marker = str(uuid.UUID(marker))
     marked = 0
     for monitor in monitors:
         if not monitor or monitor.get("kind") not in {"PodMonitor", "ServiceMonitor"}:
@@ -3059,6 +3141,11 @@ def mark_health_monitors(monitors, marker):
                     raise ValueError("Reference monitor must keep up before adding the fresh ingestion metric")
                 keep[0]["regex"] = "up|myapp_temperature"
                 rules.append({"action": "replace", "targetLabel": "scenario_run", "replacement": marker})
+                if monitor["kind"] == "ServiceMonitor":
+                    # Target relabeling also marks synthetic `up`; metric relabeling does not.
+                    endpoint.setdefault("relabelings", []).append({
+                        "action": "replace", "targetLabel": "scenario_run", "replacement": target_marker,
+                    })
                 marked += 1
     if not marked:
         raise ValueError("No reference-monitor endpoint was marked for fresh ingestion proof")
@@ -3583,7 +3670,8 @@ def preflight(args, scenario, commands):
                              "--location", args.location, "--only-show-errors", "-o", "json"],
                             json_output=True)
     version = select_version(versions, scenario)
-    log_resolved_version(scenario, args.location, version)
+    if "secrets-watch-enforcement" in scenario["clusterFeatures"]:
+        print(f"Resolved latest regional AKS version for {args.location}: Kubernetes {version}", flush=True)
     parameters = compiled_parameters(args, scenario, commands, version)
     verify_pool_parameters(parameters, scenario, version)
     retained = Host(args, scenario, commands)
@@ -3860,10 +3948,13 @@ def resolve_build_images(args, image_config):
     for source in image_config["tagSources"]:
         component = source["component"]
         variable = source["environment"]
-        tag = os.environ[variable]
-        if "truncateTo" in source:
-            tag = tag[:source["truncateTo"]]
-        images.extend(resolve_tag(component, tag))
+        digest = os.environ.get(variable, "")
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            raise ValueError(f"{variable} must be the immutable producer manifest digest")
+        resolved = resolve_tag(component, digest)
+        if any(image.get("indexRef", "").rsplit("@", 1)[-1] != digest for image in resolved):
+            raise ValueError(f"{variable} resolved a different producer manifest")
+        images.extend(resolved)
     for image in images:
         image["manifestRef"] = image["indexRef"]
     save(args.evidence / "images.json", images)
@@ -3872,6 +3963,9 @@ def resolve_build_images(args, image_config):
 
 def cleanup_reference_apps(host):
     host.assert_owned()
+    resource = "servicemonitors.azmonitoring.coreos.com"
+    host.kube("delete", resource, "scenario-network-probe", "-n", "default",
+              "--ignore-not-found", "--wait=true", "--timeout=5m")
     fixtures = [
         "otelcollector/test/test-cluster-yamls/customresources/prometheus-reference-app.yaml",
         "internal/referenceapp/prometheus-reference-app.yaml",
@@ -3891,7 +3985,6 @@ def cleanup_reference_apps(host):
                   "--ignore-not-found", "--wait=true", "--timeout=5m")
     if (set(host.scenario["clusterFeatures"]) & {"private-api", "ampls"}
             and host.created_network_probe_monitor):
-        resource = "servicemonitors.azmonitoring.coreos.com"
         host.kube("delete", resource, host.network_probe_name, "-n", "default",
                   "--ignore-not-found", "--wait=true", "--timeout=5m")
         remaining = host.kube("get", resource, host.network_probe_name, "-n", "default",
@@ -3899,6 +3992,25 @@ def cleanup_reference_apps(host):
         if remaining:
             raise RuntimeError("Run-specific network probe monitor was not removed")
         host.created_network_probe_monitor = False
+
+
+def apply_reference_app(host):
+    source = REPO / "internal/referenceapp/prometheus-reference-app.yaml"
+    documents = list(yaml.safe_load_all(source.read_text()))
+    pod = documents[0]["spec"]["template"]["spec"]
+    python = next(container for container in pod["containers"]
+                  if container["name"] == "prometheus-reference-app-python")
+    pod["containers"].remove(python)
+    # The Go app also binds this port; start the Python sidecar first.
+    python["restartPolicy"] = "Always"
+    python["startupProbe"] = {
+        "tcpSocket": {"port": python["ports"][0]["containerPort"]},
+        "periodSeconds": 1,
+        "failureThreshold": 60,
+    }
+    pod.setdefault("initContainers", []).append(python)
+    host.kube("apply", "-f", "-", data=yaml.safe_dump_all(documents))
+    host.kube("rollout", "status", "deployment/prometheus-reference-app", "--timeout=10m")
 
 
 def install_windows_exporter(host):
@@ -4077,21 +4189,19 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
         if "windows" in scenario["platforms"] and ampls:
             install_windows_exporter(host)
         save(args.evidence / "images-before.json", audit_images(host, images, image_config))
-        if ampls and not host.reused:
+        if ampls:
             outcome["ampls"] = verify_ampls(host, outputs)
         if ampls_proxy:
             proxy_started = time.time()
-            if not host.reused:
-                warm = verify_me_configuration(host, outcome["ampls"], 0)
-                for resource in ("deployment/ama-metrics", "daemonset/ama-metrics-node"):
-                    host.kube("rollout", "restart", resource, "-n", "kube-system")
-                    host.kube("rollout", "status", resource, "-n", "kube-system", "--timeout=15m")
-                for pod in warm["collectors"]:
-                    host.kube("wait", "--for=delete", f"pod/{pod['pod']}", "-n", "kube-system", "--timeout=5m")
-                outcome["meConfiguration"] = verify_me_configuration(host, outcome["ampls"], proxy_started)
+            warm = verify_me_configuration(host, outcome["ampls"], 0)
+            for resource in ("deployment/ama-metrics", "daemonset/ama-metrics-node"):
+                host.kube("rollout", "restart", resource, "-n", "kube-system")
+                host.kube("rollout", "status", resource, "-n", "kube-system", "--timeout=15m")
+            for pod in warm["collectors"]:
+                host.kube("wait", "--for=delete", f"pod/{pod['pod']}", "-n", "kube-system", "--timeout=5m")
+            outcome["meConfiguration"] = verify_me_configuration(host, outcome["ampls"], proxy_started)
         if managed_acns_cilium:
-            host.kube("apply", "-f", str(REPO / "internal/referenceapp/prometheus-reference-app.yaml"))
-            host.kube("rollout", "status", "deployment/prometheus-reference-app", "--timeout=10m")
+            apply_reference_app(host)
         for name in selected_settings:
             outcome["settings"][name] = settings_slot(host, variants[name], lifecycle)
         if "windows" in scenario["platforms"] and not ampls:
@@ -4104,11 +4214,9 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
             if enable_otlp and name == "ama-metrics-settings-configmap.yaml":
                 continue
             host.kube("apply", "-f", str(REPO / "otelcollector/test/test-cluster-yamls/configmaps" / name))
-        references = ["prometheus-reference-app.yaml"]
+        apply_reference_app(host)
         if "windows" in scenario["platforms"]:
-            references.append("win-prometheus-reference-app.yaml")
-        for name in references:
-            host.kube("apply", "-f", str(REPO / "internal/referenceapp" / name))
+            host.kube("apply", "-f", str(REPO / "internal/referenceapp/win-prometheus-reference-app.yaml"))
         monitors = list(yaml.safe_load_all(
             (REPO / "otelcollector/test/test-cluster-yamls/customresources/prometheus-reference-app.yaml").read_text()))
         probe_started = time.time()
@@ -4195,12 +4303,16 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
 
 
 def aggregate(args):
+    from scan_trivy import LINUX_ARCHITECTURE_POLICY
+
     variants, _ = catalog(args.settings_root)
     matrix = validate_matrix(load(args.matrix), variants)
     report = {"buildId": args.build_id, "sourceSha": args.source_sha,
               "status": "BLOCKED", "approval": "not-performed", "merge": "not-performed",
+              "linuxArchitecturePolicy": LINUX_ARCHITECTURE_POLICY,
               "scenarioErrors": [], "scanEvidenceGaps": [], "vulnerabilityFindings": []}
-    if not args.build_id or not re.fullmatch(r"[0-9a-f]{40,64}", args.source_sha or ""):
+    if not re.fullmatch(r"[1-9][0-9]*", args.build_id or "") or not re.fullmatch(
+            r"[0-9a-f]{40,64}", args.source_sha or ""):
         raise ValueError("Aggregate requires the current build ID and exact source SHA")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.windows_manifest_digest or ""):
         raise ValueError("Aggregate requires the immutable Windows build manifest")
@@ -4212,13 +4324,15 @@ def aggregate(args):
         if row.get("blockedReason"):
             continue
         name = row["id"]
-        artifact_name = re.compile(
-            rf"scenario-e2e-{re.escape(args.build_id)}-{re.escape(name)}-[1-9][0-9]*-[1-9][0-9]*")
-        artifacts = [path for path in args.evidence.iterdir() if artifact_name.fullmatch(path.name)]
         try:
-            if len(artifacts) != 1:
-                raise ValueError("Expected one current-run scenario artifact")
-            evidence = artifacts[0]
+            variable = "EXPECTED_ATTEMPT_" + name.replace("-", "_").upper()
+            attempt = os.environ.get(variable, "")
+            if not re.fullmatch(
+                    rf"{re.escape(args.build_id)}-{re.escape(name)}-[1-9][0-9]*-[1-9][0-9]*", attempt):
+                raise ValueError("Missing or invalid authoritative scenario attempt")
+            evidence = args.evidence / ("scenario-e2e-" + attempt)
+            if not evidence.is_dir():
+                raise ValueError("Authoritative scenario artifact is missing")
             result = load(evidence / "result.json")
             if (not isinstance(result, dict) or result.get("scenario") != name
                     or result.get("status") != "PASS" or result.get("sourceSha") != args.source_sha
@@ -4260,6 +4374,14 @@ def aggregate(args):
                     or ingestion.get("marker") != result.get("runId")
                     or not isinstance(resources, dict) or resources.get("retained") is not True):
                 raise ValueError("Fresh ingestion or retained resource evidence is missing")
+            features = set(row["clusterFeatures"])
+            if "ampls" in features and (
+                    not isinstance(result.get("ampls"), dict) or result["ampls"].get("status") != "verified"):
+                raise ValueError("AMPLS private-link evidence is missing")
+            if {"ampls", "http-proxy"} <= features and (
+                    not isinstance(result.get("meConfiguration"), dict)
+                    or result["meConfiguration"].get("status") != "PASS"):
+                raise ValueError("AMPLS proxy ME configuration evidence is missing")
             if ("coverageGaps" in result and (
                     not isinstance(result["coverageGaps"], list) or result["coverageGaps"])) or any(
                     key in result for key in ("fixtureCleanupError", "retentionError", "error")):
@@ -4289,25 +4411,33 @@ def aggregate(args):
                 })
         except (ValueError, OSError, KeyError) as failure:
             report["scenarioErrors"].append({"scenario": name, "error": str(failure)})
-    comparisons = {}
-    for path in args.evidence.glob("vulnerability-*/**/comparison.json"):
-        comparison = load(path)
-        if not isinstance(comparison, dict) or not isinstance(comparison.get("scope"), str):
-            raise ValueError("Malformed scan comparison")
-        scope = comparison["scope"]
-        comparisons.setdefault(scope, []).append(comparison)
     required = (
-        "Linux/amd64 collector HIGH/CRITICAL/MEDIUM findings with fixes; not full image clearance",
-        "Linux/amd64 collector Qualys QIDs; not full image clearance",
-        "Windows Server 2019/amd64 collector Qualys QIDs; not full image clearance",
-        "Windows Server 2022/amd64 collector Qualys QIDs; not full image clearance",
+        ("Linux/amd64 collector HIGH/CRITICAL/MEDIUM findings with fixes; not full image clearance",
+         "SCAN_ARTIFACT_LINUX", "vulnerability-scan", "scans/comparison.json"),
+        ("Linux/amd64 collector Qualys QIDs; not full image clearance",
+         "SCAN_ARTIFACT_LINUX", "vulnerability-scan", "qualys/comparison.json"),
+        ("Windows Server 2019/amd64 collector Qualys QIDs; not full image clearance",
+         "SCAN_ARTIFACT_WS2019", "vulnerability-windows", "comparison.json"),
+        ("Windows Server 2022/amd64 collector Qualys QIDs; not full image clearance",
+         "SCAN_ARTIFACT_WS2022", "vulnerability-windows", "comparison.json"),
     )
-    for scope in required:
-        matches = comparisons.get(scope, [])
-        candidate = matches[0].get("candidate") if len(matches) == 1 else None
+    for scope, variable, prefix, relative in required:
+        artifact = os.environ.get(variable, "")
+        pattern = (rf"{prefix}-{re.escape(args.build_id)}-[1-9][0-9]*-[1-9][0-9]*-"
+                   r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+        try:
+            if not re.fullmatch(pattern, artifact):
+                raise ValueError("Missing or invalid authoritative scan artifact")
+            comparison = load(args.evidence / artifact / relative)
+            if not isinstance(comparison, dict) or comparison.get("scope") != scope:
+                raise ValueError("Scan comparison has the wrong scope")
+        except (ValueError, OSError, KeyError):
+            report["scanEvidenceGaps"].append(scope)
+            continue
+        candidate = comparison.get("candidate")
         image = (candidate.get("image", candidate.get("requestedRef", ""))
                  if isinstance(candidate, dict) else "")
-        if (len(matches) != 1 or matches[0].get("verdict") not in {"PASS", "COMPLETE", "FINDINGS"}
+        if (comparison.get("verdict") not in {"PASS", "COMPLETE", "FINDINGS"}
                 or not DIGEST.fullmatch(image)
                 or (scope.startswith("Windows Server ") and image not in windows_images)
                 or (scope.startswith("Linux/") and
@@ -4316,7 +4446,7 @@ def aggregate(args):
                 and not any(
                     runtime.endswith(image.rsplit("@", 1)[-1]) for runtime in observed_images))):
             report["scanEvidenceGaps"].append(scope)
-        elif matches[0]["verdict"] == "FINDINGS":
+        elif comparison["verdict"] == "FINDINGS":
             report["vulnerabilityFindings"].append(scope)
     if not report["scenarioErrors"] and not report["scanEvidenceGaps"]:
         report["status"] = "ELIGIBLE_FOR_HUMAN_REVIEW"

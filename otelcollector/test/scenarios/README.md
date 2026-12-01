@@ -1,6 +1,6 @@
 # Cluster scenarios
 
-`run-scenario.py` resolves Build-stage ama-metrics image tags to digests, deploys
+`run-scenario.py` resolves Build-stage ama-metrics image digests, deploys
 them to dedicated AKS clusters, and runs existing Ginkgo suites through TestKube. Pipeline 440
 calls it once per scenario after its Build stage succeeds on `sre/*` branches.
 
@@ -8,7 +8,7 @@ calls it once per scenario after its Build stage succeeds on `sre/*` branches.
 
 | Path | Purpose |
 |---|---|
-| `matrix.json` | Scenario rows plus build image tags, container roles and runtime requirements. |
+| `matrix.json` | Scenario rows plus build image inputs, container roles and runtime requirements. |
 | `clusters/` | Bicep for the AKS host (`aks.bicep`, `pools.bicep`, `proxy.bicep`, `orchestrator.bicep`) and one `.bicepparam` per profile. |
 | `settings/` | Customer settings fixtures; see [settings/README.md](settings/README.md). |
 
@@ -46,14 +46,22 @@ The [pipeline stages](../../../.pipelines/pr-e2e/README.md) require Build succes
 and serialize access per fixture while different fixtures run in parallel. Cluster
 runs require the `Prometheus-Collector-<scenario>` deployment environment with
 an exclusive lock check. The runner resolves the Build
-image tags, reuses or creates the scenario's resource group, and runs the selected tests.
+image digests, reuses or creates the scenario's resource group, and runs the selected tests.
 TestKube clones the pipeline commit to run those tests.
 The pipeline supplies the pinned TestKube runner as `TEST_RUNNER_IMAGE`; the
 runner passes `SCENARIO_RUN_ID` to the tests for run-scoped monitor cleanup.
+The Linux reference fixture starts its Python container first as a restartable
+init sidecar, preventing it from racing the Go container for port 2114. This
+requires Kubernetes 1.29+ with the SidecarContainers feature enabled. The runner
+waits for the reference deployment to become ready before starting tests.
 The evidence directory gets logs, JUnit/Ginkgo results and `result.json`.
 
 Clusters are kept between runs and reused only after ownership checks; the runner
-never deletes them. Only one run may use a cluster at a time
+never deletes them. Each AMPLS run verifies its private-link configuration;
+AMPLS-proxy also checks fresh ME configuration after restarting collectors.
+Settings fixture namespaces and runner RBAC are unique to each
+run. Each settings slot snapshots and restores its resources and refuses to reuse
+an existing run-scoped namespace. Only one run may use a cluster at a time
 (`kube-system/ama-e2e-workflow-hold`). If a run is interrupted, check that its
 TestKube execution has finished and settings were restored before clearing the hold.
 

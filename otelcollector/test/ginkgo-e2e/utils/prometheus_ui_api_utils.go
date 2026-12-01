@@ -211,7 +211,7 @@ func ValidateAnnotationTargets(targets []TransitionTarget, allowed []string, aft
 		if discovered := target.DiscoveredLabels["__meta_kubernetes_namespace"]; discovered != "" {
 			namespace = discovered
 		}
-		if !slices.Contains([]string{"ama-settings-included", "ama-settings-excluded", "ama-settings-included-similar"}, namespace) {
+		if !slices.Contains([]string{ScenarioNamespace("ama-settings-included"), ScenarioNamespace("ama-settings-excluded"), ScenarioNamespace("ama-settings-included-similar")}, namespace) {
 			continue
 		}
 		if target.Labels["kubernetes_namespace"] != namespace || target.Labels["kubernetes_pod_name"] != pod {

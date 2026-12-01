@@ -3,6 +3,7 @@ import json
 import os
 import runpy
 import shutil
+import subprocess
 import sys
 import uuid
 import xml.etree.ElementTree as ET
@@ -12,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import yaml
 
 
 RUNNER = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
@@ -45,6 +47,140 @@ def write_report_pair(path, status, secret, *, complete=True, missing=None):
     if missing != "all" and missing != "ginkgo":
         (path / "ginkgo.json").write_text(json.dumps(ginkgo))
     (path / "environment.json").write_text(json.dumps({"env": [{"name": "ARBITRARY", "value": secret}]}))
+
+
+@pytest.mark.parametrize(("workflow", "second_state", "passes"), [
+    ("operator", "passed", True), ("operator", "skipped", False),
+    ("operator", None, False), ("other", "skipped", True),
+])
+def test_operator_hardening_specs_must_run(tmp_path, workflow, second_state, passes):
+    names = (
+        "serves the target allocator port 8080 only on localhost",
+        "keeps the liveness probe endpoint reachable on the pod IP in HTTPS mode",
+    )
+    specs = [{"LeafNodeType": "It", "LeafNodeText": names[0], "State": "passed"}]
+    if second_state:
+        specs.append({"LeafNodeType": "It", "LeafNodeText": names[1], "State": second_state})
+    reports = tmp_path / "private"
+    reports.mkdir()
+    (reports / "ginkgo.json").write_text(json.dumps([{
+        "SuiteDescription": "Operator", "SuiteSucceeded": True, "SpecReports": specs,
+    }]))
+    junit = ET.Element("testsuite")
+    for spec in specs:
+        case = ET.SubElement(junit, "testcase", {"name": spec["LeafNodeText"]})
+        if spec["State"] == "skipped":
+            ET.SubElement(case, "skipped")
+    ET.ElementTree(junit).write(reports / "junit.xml")
+    public = load_runner()["public_testkube_reports"]
+    with patch.dict(public.__globals__, {"test_report_sources": lambda _: (set(names), set(), {})}):
+        if passes:
+            assert public(reports, tmp_path / "published", workflow=workflow)
+        else:
+            with pytest.raises(RuntimeError, match="hardening"):
+                public(reports, tmp_path / "published", workflow=workflow)
+
+
+def test_container_log_failure_is_reported_with_timestamp_and_redacted_secrets(tmp_path, capsys, monkeypatch):
+    reports = tmp_path / "private"
+    reports.mkdir()
+    monkeypatch.setenv("SCENARIO_TEST_TOKEN", "environment-secret")
+    message = (
+        "Expected an error not to occur:\n"
+        "Logs for container prometheus-collector in pod ama-metrics-123 contain errors:\n "
+        "2026-12-01T20:05:44.123456789Z Error sending metrics: Authorization=Bearer secret-token "
+        'api_key="key-value" environment-secret https://user:pass@example.com/path?sig=signed-value '
+        '##vso[task.setvariable variable=test]injected\n'
+    )
+    (reports / "ginkgo.json").write_text(json.dumps([{
+        "SuiteDescription": "Container Status Test Suite", "SuiteSucceeded": False,
+        "SpecReports": [{
+            "ContainerHierarchyTexts": ["The container logs should not contain errors"],
+            "LeafNodeType": "It", "LeafNodeText": "when checking the ama-metrics replica pods",
+            "State": "failed", "Failure": {
+                "Location": {"FileName": "otelcollector/test/ginkgo-e2e/containerstatus/container_status_test.go",
+                             "LineNumber": 180},
+                "Message": message,
+            },
+        }],
+    }]))
+    (reports / "junit.xml").write_text("<testsuite><testcase><failure/></testcase></testsuite>")
+    public = load_runner()["public_testkube_reports"]
+    assert not public(reports, tmp_path / "published", workflow="containerstatus")
+    output = capsys.readouterr().out
+    assert "pod=ama-metrics-123" in output and "container=prometheus-collector" in output
+    assert "2026-12-01T20:05:44.123456789Z" in output and "Error sending metrics" in output
+    for secret in ("secret-token", "key-value", "environment-secret", "user:pass", "signed-value"):
+        assert secret not in output
+    assert "##vso[" not in output
+
+
+@pytest.mark.parametrize("workflow", ["configprocessingcommon", "configprocessingcommonv2", "configprocessingmipfalse"])
+def test_replica_scrape_job_mismatch_is_reported_without_raw_failure(tmp_path, capsys, workflow):
+    reports = tmp_path / "private"
+    reports.mkdir()
+    (reports / "ginkgo.json").write_text(json.dumps([{
+        "SuiteDescription": "Config Processing Test Suite", "SuiteSucceeded": False,
+        "SpecReports": [{
+            "ContainerHierarchyTexts": ["The Prometheus UI API should return some jobs in config"],
+            "LeafNodeType": "It", "LeafNodeText": "when called inside ama-metrics replica pod",
+            "State": "failed", "Failure": {
+                "Location": {"FileName": "otelcollector/test/ginkgo-e2e/configprocessing/config_processing_test.go",
+                             "LineNumber": 204},
+                "Message": "SCENARIO_REPLICA_JOBS expected=[kube-state-metrics local-csi-driver] "
+                           "actual=[kube-state-metrics]\nunrelated private failure text",
+            },
+        }],
+    }]))
+    (reports / "junit.xml").write_text("<testsuite><testcase><failure/></testcase></testsuite>")
+    public = load_runner()["public_testkube_reports"]
+    assert not public(reports, tmp_path / "published", workflow=workflow)
+    output = capsys.readouterr().out
+    assert "expected=[kube-state-metrics local-csi-driver]" in output
+    assert "actual=[kube-state-metrics]" in output
+    assert "unrelated private failure text" not in output
+    for path in (tmp_path / "published" / "ginkgo.json", tmp_path / "published" / "junit.xml"):
+        published = path.read_text()
+        assert "expected=[kube-state-metrics local-csi-driver]" in published
+        assert "actual=[kube-state-metrics]" in published
+        assert "unrelated private failure text" not in published
+    template = yaml.safe_load((RUNNER.parents[3] / ".pipelines" / "pr-e2e" / "templates" /
+                               "azure-template-scenario.yml").read_text(encoding="utf-8"))
+    stage = next(step for step in template["steps"] if step.get("displayName") == "Stage safe scenario evidence")
+    script = stage["bash"].split("<<'PY'\n", 1)[1].split("\nPY", 1)[0]
+    subprocess.run([sys.executable, "-c", script, str(tmp_path / "published"), str(tmp_path / "staged")],
+                   check=True)
+    for path in (tmp_path / "staged" / "ginkgo.json", tmp_path / "staged" / "junit.xml"):
+        assert "expected=[kube-state-metrics local-csi-driver]" in path.read_text()
+        assert "actual=[kube-state-metrics]" in path.read_text()
+
+
+def test_acns_failure_reports_only_controlled_expected_actual_diagnostic(tmp_path, capsys):
+    reports = tmp_path / "private"
+    reports.mkdir()
+    (reports / "ginkgo.json").write_text(json.dumps([{
+        "SuiteDescription": "Query Metrics Test Suite", "SuiteSucceeded": False,
+        "SpecReports": [{
+            "ContainerHierarchyTexts": ["ingests managed ACNS node and pod metrics after controlled DNS and forward traffic"],
+            "LeafNodeType": "It", "LeafNodeText": "managed Cilium",
+            "State": "failed", "Failure": {
+                "Location": {"FileName": "otelcollector/test/ginkgo-e2e/querymetrics/query_metrics_test.go",
+                             "LineNumber": 350},
+                "Message": "SCENARIO_ACNS expected=reference_service_ready actual=connection_refused\n"
+                           "unrelated private failure text",
+            },
+        }],
+    }]))
+    (reports / "junit.xml").write_text("<testsuite><testcase><failure/></testcase></testsuite>")
+    public = load_runner()["public_testkube_reports"]
+    assert not public(reports, tmp_path / "published", workflow="querymetrics")
+    output = capsys.readouterr().out
+    assert "expected=reference_service_ready actual=connection_refused" in output
+    assert "unrelated private failure text" not in output
+    for path in (tmp_path / "published" / "ginkgo.json", tmp_path / "published" / "junit.xml"):
+        published = path.read_text()
+        assert "expected=reference_service_ready actual=connection_refused" in published
+        assert "unrelated private failure text" not in published
 
 
 def test_image_audit_keeps_derived_evidence_without_logging_pod_environment():
@@ -109,6 +245,45 @@ def test_image_audit_keeps_derived_evidence_without_logging_pod_environment():
     assert secret not in json.dumps(evidence)
     assert secret not in "".join(logs)
     assert "safe command output" in "".join(logs)
+
+
+def test_image_audit_waits_for_terminating_collector():
+    audit = load_runner()["audit_images"]
+    new_image = "registry/collector@sha256:" + "a" * 64
+    old_image = "registry/collector@sha256:" + "b" * 64
+    nodes = [{"metadata": {"name": "node"}, "status": {"nodeInfo": {
+        "operatingSystem": "linux", "architecture": "amd64", "kernelVersion": "6.8"}}}]
+
+    def pod(name, image, terminating=False):
+        metadata = {"name": name}
+        if terminating:
+            metadata["deletionTimestamp"] = "2026-12-01T00:00:00Z"
+        return {"metadata": metadata, "spec": {"nodeName": "node", "containers": [
+            {"name": "prometheus-collector", "image": image}]},
+            "status": {"containerStatuses": [{"name": "prometheus-collector", "ready": not terminating,
+                                               "imageID": "containerd://" + image.split("@")[1]}]}}
+
+    class Host:
+        def __init__(self, retained=False):
+            self.reads, self.retained = 0, retained
+
+        def kube(self, *args, **_kwargs):
+            if args[1] == "nodes":
+                return {"items": nodes}
+            self.reads += 1
+            old = [pod("old", old_image, terminating=True)] if self.retained or self.reads == 1 else []
+            return {"items": [pod("new", new_image)] + old}
+
+    config = {"containerRoles": {"prometheus-collector": "collector"},
+              "requiredOnEveryNode": {"linux": ["collector"]}, "requiredInCluster": ["collector"]}
+    images = [{"name": "collector", "os": "linux", "arch": "amd64", "ref": new_image}]
+    host = Host()
+    with patch.object(audit.__globals__["time"], "sleep"):
+        assert audit(host, images, config)[0]["pod"] == "new"
+    assert host.reads == 2
+    with patch.object(audit.__globals__["time"], "monotonic", side_effect=[0, 61]):
+        with pytest.raises(RuntimeError, match="old"):
+            audit(Host(retained=True), images, config)
 
 
 def test_sensitive_scenario_reads_are_private():
@@ -282,7 +457,7 @@ def test_publication_keeps_test_results_without_raw_execution_environment(mode):
                     return real_write(path, text, *args, **kwargs)
                 write_attempts.append(True)
                 real_write(path, "incomplete")
-                raise OSError("artifact write failed")
+                raise OSError("artifact write failed: " + secret)
             return real_write(path, text, *args, **kwargs)
 
         write_failure = (patch.object(Path, "write_text", new=partial_write)
@@ -292,8 +467,11 @@ def test_publication_keeps_test_results_without_raw_execution_environment(mode):
             if mode == "passed":
                 assert run_suite(host, "querymetrics", destination, "", workflow="common")["status"] == "passed"
             else:
-                with pytest.raises(RuntimeError):
+                with pytest.raises(RuntimeError) as raised:
                     run_suite(host, "querymetrics", destination, "", workflow="common")
+                if mode == "missing-reports":
+                    assert "Expected one JUnit report" in str(raised.value)
+                assert secret not in str(raised.value)
         assert not host.workflow_unsettled
         assert host.commands.private_downloads == ([True] if mode in
                                                    {"settled", "download-fails", "passed-download-fails",

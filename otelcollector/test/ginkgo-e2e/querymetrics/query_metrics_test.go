@@ -4,17 +4,25 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	"github.com/prometheus/client_golang/api"
+	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +33,73 @@ import (
 
 	"prometheus-collector/otelcollector/test/utils"
 )
+
+const acnsDNSProbeCommand = `printf '%s' "$PROBE" > /tmp/probe.go; go build -o /tmp/probe /tmp/probe.go; /tmp/probe; : > /tmp/acns-ready; while [ ! -f /tmp/acns-stop ]; do sleep 15; [ -f /tmp/acns-stop ] || /tmp/probe; done`
+
+func labelMetricQuery(metric, job, runID string) string {
+	query := fmt.Sprintf(`%s{job=%q`, metric, job)
+	if job == "prometheus-reference-service" && runID != "" {
+		query += fmt.Sprintf(`,scenario_run=%q`, runID)
+	}
+	return query + "}"
+}
+
+func TestLabelMetricQuery(t *testing.T) {
+	for _, test := range []struct {
+		job, runID, want string
+	}{
+		{"prometheus-reference-service", "run-id", `up{job="prometheus-reference-service",scenario_run="run-id"}`},
+		{"prometheus-reference-service", "", `up{job="prometheus-reference-service"}`},
+		{"prometheus_ref_app", "run-id", `up{job="prometheus_ref_app"}`},
+	} {
+		if got := labelMetricQuery("up", test.job, test.runID); got != test.want {
+			t.Errorf("query = %q, want %q", got, test.want)
+		}
+	}
+}
+
+func TestACNSDNSProbeCommand(t *testing.T) {
+	shell, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is unavailable")
+	}
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail-repeat-%t", fail), func(t *testing.T) {
+			dir := t.TempDir()
+			fake := filepath.Join(dir, "fake.sh")
+			calls := filepath.Join(dir, "calls")
+			probe := "#!/bin/sh\nprintf 'lookup\\n' >> \"$CALLS\"\nif [ \"$FAIL_ON_REPEAT\" = true ] && [ \"$(wc -l < \"$CALLS\")\" -ge 2 ]; then exit 7; fi\n"
+			if err := os.WriteFile(fake, []byte(probe), 0700); err != nil {
+				t.Fatal(err)
+			}
+			script := strings.ReplaceAll(acnsDNSProbeCommand, "/tmp/", `"$PROBE_DIR"/`)
+			script = `n=0; go() { cp "$FAKE" "$3"; chmod +x "$3"; }; sleep() { n=$((n+1)); [ "$n" -lt 3 ] || : > "$PROBE_DIR/acns-stop"; }; ` + script
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, shell, "-ec", script)
+			cmd.WaitDelay = time.Second
+			cmd.Env = append(os.Environ(), "PROBE=ignored", "PROBE_DIR="+filepath.ToSlash(dir), "FAKE="+filepath.ToSlash(fake), "CALLS="+filepath.ToSlash(calls), fmt.Sprintf("FAIL_ON_REPEAT=%t", fail))
+			output, err := cmd.CombinedOutput()
+			if (err != nil) != fail {
+				t.Fatalf("unexpected probe exit: %v: %s", err, output)
+			}
+			data, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := 3
+			if fail {
+				want = 2
+			}
+			if got := strings.Count(string(data), "lookup\n"); got != want {
+				t.Fatalf("got %d lookups, want %d", got, want)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "acns-ready")); err != nil {
+				t.Fatalf("probe was not ready after its first successful lookup: %v", err)
+			}
+		})
+	}
+}
 
 func acnsCounterSnapshot(samples model.Vector, source string) map[model.Fingerprint]model.SampleValue {
 	snapshot := make(map[model.Fingerprint]model.SampleValue, len(samples))
@@ -56,6 +131,54 @@ func TestACNSCounterSnapshot(t *testing.T) {
 	}
 }
 
+func freshNodeSamples(g Gomega, client v1.API, metric, job, cluster string, started time.Time, requireUp bool) model.Vector {
+	samples := utils.FreshSamples(g, client, utils.MetricQuery(metric, job, cluster), started)
+	g.Expect(utils.ValidateMetricSamples(samples, metric, job, cluster, time.Now(), requireUp)).To(Succeed())
+	return samples
+}
+
+func TestFreshNodeSamples(t *testing.T) {
+	for _, test := range []struct {
+		metric, job string
+		requireUp   bool
+	}{
+		{"windows_cpu_time_total", "windows-exporter", false},
+		{"up", "kubelet", true},
+	} {
+		t.Run(test.job, func(t *testing.T) {
+			started := time.Now().Add(-time.Minute)
+			sourceTime := started.Add(-time.Minute)
+			selector := utils.MetricQuery(test.metric, test.job, "cluster")
+			filter := fmt.Sprintf("timestamp(%s) >= %.3f", selector, float64(started.UnixMilli())/1000)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				result := "[]"
+				if !strings.Contains(r.FormValue("query"), filter) || !sourceTime.Before(started) {
+					result = fmt.Sprintf(`[{"metric":{"__name__":%q,"job":%q,"cluster":"cluster","instance":"node"},"value":[%d,"1"]}]`,
+						test.metric, test.job, time.Now().Unix())
+				}
+				fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":%s}}`, result)
+			}))
+			defer server.Close()
+			client, err := api.NewClient(api.Config{Address: server.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			failed := false
+			g := NewGomega(func(string, ...int) { failed = true })
+			freshNodeSamples(g, v1.NewAPI(client), test.metric, test.job, "cluster", started, test.requireUp)
+			if !failed {
+				t.Fatal("a sample scraped before the test was accepted")
+			}
+			sourceTime = started.Add(time.Second)
+			failed = false
+			freshNodeSamples(g, v1.NewAPI(client), test.metric, test.job, "cluster", started, test.requireUp)
+			if failed {
+				t.Fatal("a sample scraped after the test started was rejected")
+			}
+		})
+	}
+}
+
 var _ = Describe("Scenario cluster metrics", func() {
 	var expectedCluster string
 	BeforeEach(func() {
@@ -68,8 +191,8 @@ var _ = Describe("Scenario cluster metrics", func() {
 		Expect(expectedCluster).To(Equal("Customer_Config_POC"))
 		started := time.Now()
 		pods := fmt.Sprintf(`weather_temperature{job="kubernetes-pods",cluster=%q,kubernetes_pod_name="annotation-target"`, expectedCluster)
-		included := pods + `,kubernetes_namespace="ama-settings-included"}`
-		excluded := pods + `,kubernetes_namespace="ama-settings-excluded"}`
+		included := pods + fmt.Sprintf(`,kubernetes_namespace=%q}`, utils.ScenarioNamespace("ama-settings-included"))
+		excluded := pods + fmt.Sprintf(`,kubernetes_namespace=%q}`, utils.ScenarioNamespace("ama-settings-excluded"))
 		Eventually(func(g Gomega) {
 			g.Expect(utils.ValidateMetricSamples(utils.FreshSamples(g, PrometheusQueryClient, utils.MetricQuery("up", "kubelet", expectedCluster), started),
 				"up", "kubelet", expectedCluster, time.Now(), true)).To(Succeed())
@@ -90,8 +213,8 @@ var _ = Describe("Scenario cluster metrics", func() {
 		}
 		Eventually(func(g Gomega) {
 			for _, check := range checks {
-				selector := fmt.Sprintf(`%s{job=%q,cluster=%q,namespace="candidate-ksm-allowlist"%s}`,
-					check.metric, job, expectedCluster, check.match)
+				selector := fmt.Sprintf(`%s{job=%q,cluster=%q,namespace=%q%s}`,
+					check.metric, job, expectedCluster, utils.ScenarioNamespace("candidate-ksm-allowlist"), check.match)
 				samples := utils.FreshSamples(g, PrometheusQueryClient, selector, started)
 				g.Expect(utils.ValidateMetricSamples(samples, check.metric, job, expectedCluster, time.Now(), false)).To(Succeed())
 				for _, sample := range samples {
@@ -143,14 +266,10 @@ var _ = Describe("Scenario cluster metrics", func() {
 		pods, err := utils.GetPodsWithLabel(K8sClient, "kube-system", "dsName", "ama-metrics-win-node")
 		Expect(err).NotTo(HaveOccurred())
 		Expect(pods).NotTo(BeEmpty())
+		started := time.Now()
 		for _, metric := range []string{"windows_cpu_time_total", "windows_memory_available_bytes", "windows_container_cpu_usage_seconds_total"} {
 			Eventually(func(g Gomega) {
-				warnings, result, err := utils.InstantQuery(PrometheusQueryClient, utils.MetricQuery(metric, "windows-exporter", expectedCluster))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(warnings).To(BeEmpty())
-				samples, ok := result.(model.Vector)
-				g.Expect(ok).To(BeTrue())
-				g.Expect(utils.ValidateMetricSamples(samples, metric, "windows-exporter", expectedCluster, time.Now(), false)).To(Succeed())
+				samples := freshNodeSamples(g, PrometheusQueryClient, metric, "windows-exporter", expectedCluster, started, false)
 				for _, pod := range pods {
 					found := false
 					for _, sample := range samples {
@@ -233,8 +352,7 @@ var _ = Describe("Scenario cluster metrics", func() {
 								NodeSelector:  map[string]string{"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"},
 								Containers: []corev1.Container{{
 									Name: "dns", Image: probeImage,
-									Command: []string{"/bin/sh", "-ec",
-										`printf '%s' "$PROBE" > /tmp/probe.go; go run /tmp/probe.go; : > /tmp/acns-ready; while [ ! -f /tmp/acns-stop ]; do sleep 2; done`},
+									Command: []string{"/bin/sh", "-ec", acnsDNSProbeCommand},
 									ReadinessProbe: &corev1.Probe{
 										ProbeHandler:  corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"/bin/sh", "-c", "test -f /tmp/acns-ready"}}},
 										PeriodSeconds: 2,
@@ -306,8 +424,14 @@ func main() {
 					_, err := net.LookupHost("prometheus-reference-service.default.svc.cluster.local")
 					g.Expect(err).NotTo(HaveOccurred())
 					response, err := client.Get("http://prometheus-reference-service.default.svc.cluster.local:2112/metrics")
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(response.StatusCode).To(Equal(http.StatusOK))
+					requestFailure := "request_failed"
+					if errors.Is(err, syscall.ECONNREFUSED) {
+						requestFailure = "connection_refused"
+					}
+					g.Expect(err).NotTo(HaveOccurred(),
+						"SCENARIO_ACNS expected=reference_service_ready actual=%s", requestFailure)
+					g.Expect(response.StatusCode).To(Equal(http.StatusOK),
+						"SCENARIO_ACNS expected=http_200 actual=http_%d", response.StatusCode)
 					_, copyErr := io.Copy(io.Discard, response.Body)
 					closeErr := response.Body.Close()
 					g.Expect(copyErr).NotTo(HaveOccurred())
@@ -320,7 +444,9 @@ func main() {
 				samples, ok := result.(model.Vector)
 				g.Expect(ok).To(BeTrue())
 				g.Expect(utils.ValidateMetricSamples(samples, "up", target.job, expectedCluster, time.Now(), true)).To(Succeed())
-				g.Expect(samples).NotTo(BeEmpty(), "managed %s scrape target is required", target.job)
+				g.Expect(samples).NotTo(BeEmpty(),
+					"SCENARIO_ACNS expected=fresh_up_samples actual=empty metric=up job=%s samples=%d baseline=%d",
+					target.job, len(samples), len(baseline))
 				warnings, result, err = utils.InstantQuery(PrometheusQueryClient,
 					utils.FreshMetricQuery(query, started))
 				g.Expect(err).NotTo(HaveOccurred())
@@ -328,7 +454,9 @@ func main() {
 				samples, ok = result.(model.Vector)
 				g.Expect(ok).To(BeTrue())
 				g.Expect(utils.ValidateMetricSamples(samples, target.metric, target.job, expectedCluster, time.Now(), false)).To(Succeed())
-				g.Expect(samples).NotTo(BeEmpty(), "fresh managed %s metric is required", target.metric)
+				g.Expect(samples).NotTo(BeEmpty(),
+					"SCENARIO_ACNS expected=fresh_metric_samples actual=empty metric=%s job=%s samples=%d baseline=%d",
+					target.metric, target.job, len(samples), len(baseline))
 				if target.job == nodeJob {
 					for _, pod := range nodePods {
 						g.Expect(pod.Spec.NodeName).NotTo(BeEmpty())
@@ -344,7 +472,9 @@ func main() {
 					before, existed := baseline[fingerprint]
 					observedTraffic = observedTraffic || (source != "" && value > 0) || (existed && value > before)
 				}
-				g.Expect(observedTraffic).To(BeTrue(), "managed %s counter must exceed the fresh pre-probe snapshot", target.metric)
+				g.Expect(observedTraffic).To(BeTrue(),
+					"SCENARIO_ACNS expected=positive_counter actual=%t metric=%s job=%s samples=%d baseline=%d",
+					observedTraffic, target.metric, target.job, len(samples), len(baseline))
 				fmt.Fprintf(GinkgoWriter, "Managed ACNS evidence: job=%s metric=%s source=%q freshSamples=%d positiveIncrease=%t\n",
 					target.job, target.metric, source, len(samples), observedTraffic)
 			}, 8*time.Minute, 15*time.Second).Should(Succeed())
@@ -409,13 +539,9 @@ func main() {
 			pods, err := utils.GetPodsWithLabel(K8sClient, "kube-system", "dsName", controller)
 			Expect(err).NotTo(HaveOccurred())
 			Expect(pods).NotTo(BeEmpty())
+			started := time.Now()
 			Eventually(func(g Gomega) {
-				warnings, result, err := utils.InstantQuery(PrometheusQueryClient, utils.MetricQuery("up", "kubelet", expectedCluster))
-				g.Expect(err).NotTo(HaveOccurred())
-				g.Expect(warnings).To(BeEmpty())
-				samples, ok := result.(model.Vector)
-				g.Expect(ok).To(BeTrue())
-				g.Expect(utils.ValidateMetricSamples(samples, "up", "kubelet", expectedCluster, time.Now(), true)).To(Succeed())
+				samples := freshNodeSamples(g, PrometheusQueryClient, "up", "kubelet", expectedCluster, started, true)
 				for _, pod := range pods {
 					g.Expect(pod.Spec.NodeName).NotTo(BeEmpty())
 					found := false
@@ -455,7 +581,7 @@ var _ = Describe("Query Metrics Test Suite", func() {
 	DescribeTable("should return the expected results for specified Prometheus metrics in each job",
 		func(job string, expectedMetrics []string) {
 			for _, metric := range expectedMetrics {
-				query := fmt.Sprintf("%s{job=\"%s\"}", metric, job)
+				query := labelMetricQuery(metric, job, os.Getenv("SCENARIO_RUN_ID"))
 
 				warnings, result, err := utils.InstantQuery(PrometheusQueryClient, query)
 				Expect(err).NotTo(HaveOccurred())

@@ -41,6 +41,7 @@ stages:
         TEST_RUNNER_ACR_REPOSITORY: $(TEST_RUNNER_ACR_REPOSITORY)
         GOLANG_VERSION: $(GOLANG_VERSION)
 
+# Linux/amd64 findings apply to arm64 by policy, not by an independent arm64 scan.
 - stage: VulnerabilityScan
   displayName: Compare build and baseline vulnerabilities
   dependsOn: Build
@@ -58,19 +59,23 @@ stages:
         displayName: Retain vulnerability comparison
         condition: always()
         targetPath: $(scanPublication)
-        artifactName: vulnerability-scan-$(Build.BuildId)-$(System.JobId)
+        artifactName: vulnerability-scan-$(scanAttempt)
     pool:
       name: Azure-Pipelines-CI-Test-EO
       image: ci-1es-managed-ubuntu-2204
       os: linux
     variables:
       producerTrivyArtifact: $[ stageDependencies.Build.Linux_Prometheus_Collector.outputs['sreTrivy.artifactName'] ]
-      producerTrivyScan: $(Agent.TempDirectory)/producer-trivy-$(Build.BuildId)-$(System.JobId)
+      scanAttempt: $(Build.BuildId)-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)
+      producerTrivyScan: $(Agent.TempDirectory)/producer-trivy-$(scanAttempt)
       baselineCollectorImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:195b238b026fcf7cfef5fddf66d4ea8b305ad093d99171b3079089a665030324
-      scanEvidence: $(Agent.TempDirectory)/vulnerability-scan-$(Build.BuildId)-$(System.JobId)
-      scanTools: $(Agent.TempDirectory)/vulnerability-scan-tools-$(Build.BuildId)-$(System.JobId)
-      scanPublication: $(Build.ArtifactStagingDirectory)/vulnerability-scan-$(Build.BuildId)-$(System.JobId)
+      scanEvidence: $(Agent.TempDirectory)/vulnerability-scan-$(scanAttempt)
+      scanTools: $(Agent.TempDirectory)/vulnerability-scan-tools-$(scanAttempt)
+      scanPublication: $(Build.ArtifactStagingDirectory)/vulnerability-scan-$(scanAttempt)
     steps:
+    - bash: |
+        echo "##vso[task.setvariable variable=artifact;isOutput=true]vulnerability-scan-$(scanAttempt)"
+      name: scanIdentity
     - checkout: self
       clean: true
     - task: UsePythonVersion@0
@@ -159,15 +164,19 @@ stages:
         displayName: Retain Windows Qualys comparison
         condition: always()
         targetPath: $(windowsPublication)
-        artifactName: vulnerability-windows-$(Build.BuildId)-$(System.JobId)
+        artifactName: vulnerability-windows-$(scanAttempt)
     pool:
       name: Azure-Pipelines-CI-Test-EO
       image: ci-1es-managed-windows-2022
       os: windows
     variables:
       WINDOWS_MANIFEST_DIGEST: $[ stageDependencies.Build.WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest'] ]
-      windowsPublication: $(Build.ArtifactStagingDirectory)\windows-qualys-$(Build.BuildId)-$(System.JobId)
+      scanAttempt: $(Build.BuildId)-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)
+      windowsPublication: $(Build.ArtifactStagingDirectory)\windows-qualys-$(scanAttempt)
     steps:
+    - powershell: |
+        Write-Output "##vso[task.setvariable variable=artifact;isOutput=true]vulnerability-windows-$(scanAttempt)"
+      name: scanIdentity
     - checkout: self
       clean: true
     - task: UsePythonVersion@0
@@ -230,10 +239,10 @@ stages:
           artifactName: scenario-e2e-$(scenarioAttempt)
       variables:
         scenarioEnvironment: $[ dependencies.LockScenarioEnvironment.outputs['LockScenarioEnvironment.lockedEnvironment.environmentName'] ]
-        IMAGE_TAG: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
-        IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_IMAGE_TAG'] ]
-        IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_IMAGE_TAG'] ]
-        IMAGE_TAG_CONFIG_READER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_IMAGE_TAG'] ]
+        IMAGE_TAG: $[ stageDependencies.Build.Linux_Prometheus_Collector.outputs['sreCollectorManifest.digest'] ]
+        IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest'] ]
+        IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Linux_Target_Allocator.outputs['sreTargetAllocatorManifest.digest'] ]
+        IMAGE_TAG_CONFIG_READER: $[ stageDependencies.Build.Linux_Config_Reader.outputs['sreConfigReaderManifest.digest'] ]
         testRunnerImage: $[ stageDependencies.TestRunnerImage.ImportRunner.outputs['resolveRunner.image'] ]
         skipComponentGovernanceDetection: true
         scenarioAttempt: $(Build.BuildId)-${{ scenario }}-$(System.StageAttempt)-$(System.JobAttempt)
@@ -246,6 +255,9 @@ stages:
         image: ci-1es-managed-ubuntu-2204
         os: linux
       steps:
+      - bash: |
+          echo "##vso[task.setvariable variable=attempt;isOutput=true]$(scenarioAttempt)"
+        name: scenarioIdentity
       - template: /.pipelines/pr-e2e/templates/azure-template-scenario.yml@self
         parameters:
           scenario: ${{ scenario }}
@@ -265,6 +277,11 @@ stages:
   - job: Aggregate
     variables:
       windowsManifestDigest: $[ stageDependencies.Build.WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest'] ]
+      SCAN_ARTIFACT_LINUX: $[ stageDependencies.VulnerabilityScan.Scan.outputs['scanIdentity.artifact'] ]
+      SCAN_ARTIFACT_WS2019: $[ stageDependencies.VulnerabilityScan.WindowsQualys.outputs['WS2019.scanIdentity.artifact'] ]
+      SCAN_ARTIFACT_WS2022: $[ stageDependencies.VulnerabilityScan.WindowsQualys.outputs['WS2022.scanIdentity.artifact'] ]
+      ${{ each scenario in split(parameters.scenarios, ',') }}:
+        EXPECTED_ATTEMPT_${{ replace(scenario, '-', '_') }}: $[ stageDependencies.Scenario_${{ replace(scenario, '-', '_') }}.ScenarioTestkube.outputs['scenarioIdentity.attempt'] ]
     pool:
       name: Azure-Pipelines-CI-Test-EO
       image: ci-1es-managed-ubuntu-2204

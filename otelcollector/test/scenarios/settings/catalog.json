@@ -159,6 +159,53 @@
       ]
     },
     {
+      "id": "all-targets-disabled",
+      "workflow": "testkube-config-test-all-targets-disabled-crs.yaml",
+      "description": "Existing ConfigTests all-targets-disabled scenario.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-all-targets-disabled.yaml"
+      ],
+      "customResources": [],
+      "addonParams": {},
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-common-with-config-maps",
+        "config-processing-all-targets-disabled"
+      ]
+    },
+    {
+      "id": "mip-false",
+      "workflow": "testkube-config-test-mip-false-crs.yaml",
+      "description": "Existing ConfigTests minimal-ingestion-profile false scenario.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/controlplane/ama-metrics-settings-configmap-mipfalse-emptykeep.yaml"
+      ],
+      "customResources": [],
+      "addonParams": {},
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-mip-false"
+      ]
+    },
+    {
       "id": "all-targets-enabled",
       "workflow": "testkube-config-test-all-targets-enabled-crs.yaml",
       "description": "Existing ConfigTests all target jobs enabled; asserts generated jobs, not availability of every optional exporter.",
@@ -481,7 +528,7 @@
     {
       "id": "global-labels-error",
       "workflow": "testkube-config-test-global-ext-labels-error-crs.yaml",
-      "description": "Existing ConfigTests global-ext-labels-error scenario; reuses its exact workflow labels and fixtures.",
+      "description": "Existing ConfigTests global-ext-labels-error scenario with the node error configmaps inherited from the preceding slot.",
       "platforms": [
         "linux",
         "windows"
@@ -493,7 +540,9 @@
       },
       "configmaps": [
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on.yaml",
-        "../../../test-cluster-yamls/configmaps/global-settings/ama-metrics-prometheus-config-configmap-with-global-error.yaml"
+        "../../../test-cluster-yamls/configmaps/global-settings/ama-metrics-prometheus-config-configmap-with-global-error.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map-node/ama-metrics-prometheus-config-node-configmap-errors.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map-win/ama-metrics-prometheus-config-node-windows-configmap-errors.yaml"
       ],
       "customResources": [],
       "addonParams": {},

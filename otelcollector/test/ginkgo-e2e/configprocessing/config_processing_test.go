@@ -193,7 +193,6 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 		Expect(prometheusConfig).NotTo(BeNil())
 		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-		// Debug: always log discovered job names to help diagnose mismatches
 		var jobNames []string
 		for _, sc := range prometheusConfig.ScrapeConfigs {
 			jobNames = append(jobNames, sc.JobName)
@@ -201,11 +200,8 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 		GinkgoWriter.Printf("[NoConfigMaps] jobs=%v\n", jobNames)
 
 		if controllerLabelValue == "ama-metrics" {
-			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
 			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
-			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-			}
+			Expect(jobNames).To(ConsistOf(rsJobs), "SCENARIO_REPLICA_JOBS expected=%v actual=%v", rsJobs, jobNames)
 		} else if controllerLabelValue == "ama-metrics-node" {
 			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
 			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
@@ -278,11 +274,8 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 		GinkgoWriter.Printf("[DefaultTargetsEnabled] jobs=%v\n", jobNames)
 
 		if controllerLabelValue == "ama-metrics" {
-			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
 			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
-			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-			}
+			Expect(jobNames).To(ConsistOf(rsJobs), "SCENARIO_REPLICA_JOBS expected=%v actual=%v", rsJobs, jobNames)
 		} else if controllerLabelValue == "ama-metrics-node" {
 			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
 			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
@@ -1369,7 +1362,9 @@ var _ = Describe("Customer ConfigMap annotation selection",
 	Label("config-processing-customer-settings-v1", "config-processing-customer-settings-v2"), func() {
 		It("discovers the included annotated pod but never scrapes the excluded pod", func() {
 			Eventually(func(g Gomega) {
-				for _, ns := range []string{"ama-settings-included", "ama-settings-excluded"} {
+				includedNamespace := utils.ScenarioNamespace("ama-settings-included")
+				excludedNamespace := utils.ScenarioNamespace("ama-settings-excluded")
+				for _, ns := range []string{includedNamespace, excludedNamespace} {
 					pod, err := K8sClient.CoreV1().Pods(ns).Get(context.Background(), "annotation-target", metav1.GetOptions{})
 					g.Expect(err).NotTo(HaveOccurred())
 					g.Expect(string(pod.Status.Phase)).To(Equal("Running"), ns)
@@ -1393,10 +1388,10 @@ var _ = Describe("Customer ConfigMap annotation selection",
 							continue
 						}
 						switch target.Labels["kubernetes_namespace"] {
-						case "ama-settings-included":
+						case includedNamespace:
 							included = included || target.Health == "up"
 							g.Expect(target.LastScrape).To(BeTemporally(">", time.Now().Add(-5*time.Minute)))
-						case "ama-settings-excluded":
+						case excludedNamespace:
 							excluded = true
 						}
 					}
@@ -1500,7 +1495,7 @@ var _ = Describe("Monitor secret namespace enforcement", func() {
 			if !parsed.AtLeast(utilversion.MustParseSemantic("v1.37.0")) {
 				Skip("scoped secret watching is supported on Kubernetes 1.37+; use the current auto-upgrading lane")
 			}
-			namespace := "ama-secret-watch-test"
+			namespace := utils.ScenarioNamespace("ama-secret-watch-test")
 			secretName := "settings-auth-creds"
 			for _, verb := range []string{"get", "list", "watch"} {
 				review, err := K8sClient.AuthorizationV1().SubjectAccessReviews().Create(context.Background(),
@@ -1620,11 +1615,13 @@ var _ = Describe("Customer alias and annotation transitions", Serial, func() {
 			Label(variant.label), func() {
 				utils.RestoreSettingsAfterTransition()
 				api, fallback := utils.TransitionAPI(), utils.TransitionCluster()
+				includedNamespace := utils.ScenarioNamespace("ama-settings-included")
+				excludedNamespace := utils.ScenarioNamespace("ama-settings-excluded")
 				for _, phase := range []struct{ file, cluster, namespace string }{
-					{"initial.yaml", "Customer_Config_POC", "ama-settings-included"},
-					{"alias-updated.yaml", "Customer_Config_Updated", "ama-settings-included"},
-					{"alias-cleared.yaml", fallback, "ama-settings-included"},
-					{"namespace-updated.yaml", fallback, "ama-settings-excluded"},
+					{"initial.yaml", "Customer_Config_POC", includedNamespace},
+					{"alias-updated.yaml", "Customer_Config_Updated", includedNamespace},
+					{"alias-cleared.yaml", fallback, includedNamespace},
+					{"namespace-updated.yaml", fallback, excludedNamespace},
 					{"namespace-invalid.yaml", fallback, ""},
 					{"namespace-removed.yaml", fallback, ""},
 				} {
@@ -1644,11 +1641,11 @@ var _ = Describe("Customer alias and annotation transitions", Serial, func() {
 							return err
 						}
 						return utils.ValidateTransitionTargets(targets, []string{
-							"podMonitor/ama-settings-included/settings-alias/0",
-							"serviceMonitor/ama-settings-included/settings-alias/0",
+							"podMonitor/" + includedNamespace + "/settings-alias/0",
+							"serviceMonitor/" + includedNamespace + "/settings-alias/0",
 						}, "up", started)
 					}, 8*time.Minute, 15*time.Second).Should(Succeed())
-					for _, job := range []string{"ama-settings-included/settings-alias", "settings-monitor-target"} {
+					for _, job := range []string{includedNamespace + "/settings-alias", "settings-monitor-target"} {
 						utils.ExpectTransitionMetric(api, "weather_temperature", job, phase.cluster, "", started)
 						utils.ExpectTransitionMetric(api, "up", job, phase.cluster, "", started)
 					}
@@ -1701,11 +1698,12 @@ var _ = Describe("Credential reload and allowlist transitions, not valid-passwor
 		Describe(schema, Ordered, Label(variant.label), func() {
 			var api v1.API
 			var cluster string
-			jobs := []string{"podMonitor/ama-settings-auth/settings-auth/0", "serviceMonitor/ama-settings-auth/settings-auth/0"}
-			metrics := []string{"ama-settings-auth/settings-auth", "settings-auth-target"}
+			namespace := utils.ScenarioNamespace("ama-settings-auth")
+			jobs := []string{"podMonitor/" + namespace + "/settings-auth/0", "serviceMonitor/" + namespace + "/settings-auth/0"}
+			metrics := []string{namespace + "/settings-auth", "settings-auth-target"}
 			BeforeAll(func() {
 				utils.RestoreSettingsAfterTransition()
-				secret, err := K8sClient.CoreV1().Secrets("ama-settings-auth").Get(context.Background(),
+				secret, err := K8sClient.CoreV1().Secrets(namespace).Get(context.Background(),
 					"settings-auth-creds", metav1.GetOptions{})
 				Expect(err).NotTo(HaveOccurred())
 				original := secret.DeepCopy().Data

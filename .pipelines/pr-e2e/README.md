@@ -25,38 +25,48 @@ stage IDs and must match the runnable rows in `matrix.json`.
    output variable selects its artifact through a native pipeline-artifact input.
 2. The SRE-only stages run after `Build` succeeds, using the same build ID and commit.
    Stage dependencies enforce Build success; no ADO API lookup or build receipt is
-   needed. Cluster jobs use the existing Build-stage image-tag outputs and resolve
-   them to digests. Reused tags can resolve to images from a later build. Windows
-   CoMET uses each Windows producer job's immutable push digest as the child input.
+   needed. Cluster jobs and scanners use Build-stage image digests.
 3. `scan_trivy.py` compares filtered build-image Trivy findings with the released
    baseline using the same scanner version and DB. Open and new findings are
    reported without failing the comparison; missing evidence and scanner errors
-   block it. Scenario stages depend on `Build` and the runner import, not this
-   scan stage, so the findings do not prevent scenario execution.
+   block it, including a missing OS package scan result. Scenario stages depend
+   on `Build` and the runner import, not this scan stage, so the findings do
+   not prevent scenario execution.
    Findings in collector binaries owned by the separate OpenTelemetry Collector
    upgrade are reported as deferred. `scan_qualys.py` runs
    CoMET on the same build image and baseline and compares Qualys XML QIDs. Open and
-   new QIDs are reported; missing evaluations block, and closure requires an explicit
-   not-found QID. Separate Windows CoMET jobs compare the WS2019 and WS2022 build
-   images with the corresponding released images. Trivy covers Linux/amd64 only.
+   new QIDs are reported; a finding absent from a successful comparable scan is fixed.
+   Separate Windows CoMET jobs compare the WS2019 and WS2022 build
+   images with the corresponding released images. Both Linux scanners run on
+   the Linux/amd64 child only. By policy their findings also count for Linux/arm64;
+   arm64 is not independently scanned and equivalence is unverified. This policy
+   does not remove arm64 image or scenario runtime requirements. The Linux job
+   requests the producer's amd64 Trivy artifact; the Windows jobs still use the
+   producer's immutable Windows manifest and require both Windows comparisons.
+   The Linux CoMET console threshold of 11 avoids an observed display crash;
+   its effect on Linux report completeness has not been independently verified.
    Neither scanner proves full image clearance: ME and mdsd package inventory is not
    copied into the final image, and Qualys language coverage requires validation.
 4. `run-scenario.py` deploys the resolved images to test clusters and runs the
    Ginkgo suites through TestKube. Before those stages, the pipeline mirrors the
    latest Ginkgo runner into its ACR and passes its resolved digest to TestKube.
-   Network probe ServiceMonitors use per-run names; cleanup removes only the
-   monitor created by that execution.
+   Network probe ServiceMonitors use per-run names; cleanup removes the legacy
+   fixed-name test monitor and the monitor created by that execution.
    Published scenario artifacts contain sanitized JSON/XML only; raw YAML,
    rendered manifests, command history, logs, and credential files are excluded.
+   Failed container-log assertions print the rejected timestamped line with
+   recognized credentials masked in the build log. Replica scrape-job and ACNS
+   failures include bounded expected/actual diagnostics in the published reports.
    Raw TestKube responses stay in a private temporary directory. Qualys wrapper
    logs are private, temporary and not published. CoMET failures retain only
    allowlisted diagnostic categories, never raw scanner text. Trivy retains vulnerability results
    only, omitting raw secret matches and scan logs. These controls do not
    guarantee that every secret is absent.
 5. `ScenarioApproval` depends on every scenario and scanner stage succeeding.
-   The existing scenario runner aggregates current-run artifacts, requiring
+   The existing scenario runner selects each stage's published attempt and aggregates its artifacts, requiring
    each retained setting and health suite, fresh ingestion, retained resources,
-   source/build identity and scan-to-runtime collector digest agreement.
+   AMPLS and ME configuration proof where applicable, source/build identity,
+   and scan-to-runtime collector digest agreement.
    Windows 2019 is built/scanned but has no retained node pool; its scan is
    bound to the immutable build manifest, not a fictitious runtime.
    Missing scanner evidence or reported coverage/cleanup gaps block review

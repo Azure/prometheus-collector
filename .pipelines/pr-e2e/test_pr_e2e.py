@@ -1,5 +1,6 @@
+import copy
 import hashlib
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 import json
 import os
@@ -11,7 +12,8 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest import SkipTest
+from unittest.mock import Mock, patch
 
 import yaml
 import scan_qualys
@@ -19,12 +21,19 @@ import scan_trivy
 from scan_trivy import compare, main, print_comparison, scan_published_image
 
 
+LINUX_ARCHITECTURE_POLICY = (
+    "Linux/amd64 findings apply to Linux/arm64 by policy; "
+    "Linux/arm64 was not independently scanned and equivalence is unverified"
+)
+
+
 def test_published_image_scan_retains_the_selected_child(tmp_path):
     images = [
         {"os": "linux", "arch": "amd64", "ref": "repo@sha256:" + "a" * 64},
         {"os": "linux", "arch": "arm64", "ref": "repo@sha256:" + "b" * 64},
     ]
-    image = "containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector/images:tag"
+    digest = "sha256:" + "f" * 64
+    image = "containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector/images@" + digest
     output = tmp_path / "artifact"
     raw_outputs = []
 
@@ -85,7 +94,7 @@ def test_published_image_scan_retains_the_selected_child(tmp_path):
             }):
         scan_published_image(image, "linux/amd64", output)
 
-    resolve_tag.assert_called_once_with("collector", "tag")
+    resolve_tag.assert_called_once_with("collector", digest)
     assert trivy.call_count == 3
     assert len(raw_outputs) == 1 and not raw_outputs[0].exists()
     result_path = output / "trivy" / "result.json"
@@ -153,7 +162,36 @@ def test_published_image_scan_retains_the_selected_child(tmp_path):
             result_path.write_bytes(raw)
             metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
             metadata_path.write_text(json.dumps(metadata))
-    assert compare(baseline, output)["verdict"] == "PASS"
+    comparison = compare(baseline, output)
+    assert comparison["verdict"] == "PASS"
+    with redirect_stdout(StringIO()) as text:
+        assert print_comparison(comparison, tmp_path) == 0
+    assert LINUX_ARCHITECTURE_POLICY in text.getvalue()
+
+    baseline_path = baseline / "trivy" / "result.json"
+    baseline_data = json.loads(baseline_path.read_text())
+    baseline_data["Results"][0]["Vulnerabilities"] = [{
+        "VulnerabilityID": "CVE-2026-1000", "PkgName": "example",
+        "InstalledVersion": "1", "Severity": "HIGH",
+    }]
+    candidate_data = json.loads(result_path.read_text())
+    candidate_data["Results"] = [{
+        "Target": "opt/example", "Class": "lang-pkgs", "Type": "gobinary",
+        "Packages": [], "Vulnerabilities": [],
+    }]
+    for directory, data in ((baseline, baseline_data), (output, candidate_data)):
+        raw = json.dumps(data).encode()
+        (directory / "trivy" / "result.json").write_bytes(raw)
+        metadata_path = directory / "trivy" / "metadata.json"
+        metadata = json.loads(metadata_path.read_text())
+        metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
+        metadata_path.write_text(json.dumps(metadata))
+    try:
+        compare(baseline, output)
+    except ValueError as error:
+        assert "OS package" in str(error)
+    else:
+        raise AssertionError("A candidate without OS package scan coverage was accepted")
 
 
 def test_failed_trivy_scan_removes_raw_secret_evidence(tmp_path):
@@ -199,7 +237,7 @@ def test_comparison_cli_uses_producer_scan(tmp_path):
     report.assert_called_once_with(result, output.resolve())
 
 
-def test_compare_reports_findings_but_blocks_incomplete_coverage():
+def test_compare_reports_open_new_and_absent_findings():
     metadata = {
         "version": "0.76.2", "dbUpdatedAt": "2026-01-01T00:00:00+00:00",
         "dbSha256": "a" * 64, "platform": "linux/amd64", "configuration": {},
@@ -219,22 +257,65 @@ def test_compare_reports_findings_but_blocks_incomplete_coverage():
     with patch("scan_trivy.load", side_effect=[baseline, candidate]):
         result = compare(Path("baseline"), Path("candidate"))
     assert result["verdict"] == "FINDINGS"
+    assert result["architecturePolicy"] == LINUX_ARCHITECTURE_POLICY
+    assert result["supportedCoverage"] == [
+        "Trivy vulnerability scan of the ama-metrics collector linux/amd64 child",
+    ]
+    assert not any("arm64" in coverage.lower() for coverage in result["unsupportedCoverage"])
+    assert any("windows" in coverage.lower() for coverage in result["unsupportedCoverage"])
     assert [row["status"] for row in result["baselineFindings"]] == ["OPEN"]
     assert [finding["status"] for finding in result["newFindings"]] == ["NEW"]
 
-    incomplete_candidate = (metadata, {"Results": [{
+    candidate_without_finding = (metadata, {"Results": [{
         "Target": "opt/example", "Class": "os-pkgs", "Type": "alpine", "Packages": [],
     }]}, [])
-    with patch("scan_trivy.load", side_effect=[baseline, incomplete_candidate]):
+    with patch("scan_trivy.load", side_effect=[baseline, candidate_without_finding]):
         result = compare(Path("baseline"), Path("candidate"))
-    assert result["verdict"] == "BLOCKED"
-    assert result["unresolvedFindings"][0]["status"] == "NOT_REPORTED"
+    assert result["verdict"] == "PASS"
+    assert result["baselineFindings"][0]["status"] == "CLOSED"
+
+    mismatched = ({**metadata, "dbSha256": "b" * 64}, data, [])
+    with patch("scan_trivy.load", side_effect=[baseline, mismatched]):
+        try:
+            compare(Path("baseline"), Path("candidate"))
+        except ValueError as error:
+            assert "Incomparable" in str(error)
+        else:
+            raise AssertionError("Mismatched scan databases were accepted")
+
+
+def test_trivy_comparison_rejects_native_arm64_evidence(tmp_path):
+    metadata = {
+        "version": "0.76.2", "dbUpdatedAt": "2026-01-01T00:00:00+00:00",
+        "dbSha256": "a" * 64, "platform": "linux/arm64", "configuration": {},
+    }
+    arm_scan = (metadata, {"Results": []}, [])
+    with patch("scan_trivy.load", side_effect=[arm_scan, arm_scan]):
+        try:
+            compare(Path("baseline"), Path("candidate"))
+        except ValueError as error:
+            assert "linux/amd64" in str(error).lower()
+        else:
+            raise AssertionError("Native arm64 reports were mislabeled as an amd64 comparison")
+
+    baseline = ("mcr.microsoft.com/azuremonitor/containerinsights/ciprod/"
+                "prometheus-collector/images@sha256:" + "a" * 64)
+    output = tmp_path / "comparison"
+    with patch("scan_trivy.scan") as scan:
+        try:
+            scan_trivy.run_comparison(baseline, "linux/arm64", output, tmp_path / "producer")
+        except ValueError as error:
+            assert "amd64" in str(error).lower()
+        else:
+            raise AssertionError("An arm64 producer scan was requested for comparison")
+    scan.assert_not_called()
+    assert not output.exists()
 
 
 def test_comparison_cli_reports_findings_and_blocks_incomplete_evidence(tmp_path):
     args = ["--baseline-image", "baseline", "--producer-scan", str(tmp_path / "producer"),
             "--platform", "linux/amd64", "--output", str(tmp_path / "comparison")]
-    for verdict, expected, status in (("FINDINGS", 0, "OPEN"), ("BLOCKED", 2, "NOT_REPORTED")):
+    for verdict, expected, status in (("FINDINGS", 0, "OPEN"), ("PASS", 0, "CLOSED")):
         result = {
             "verdict": verdict, "scope": "Linux/amd64", "findingPolicy": "test",
             "baseline": {"requestedRef": "baseline"}, "candidate": {"requestedRef": "candidate"},
@@ -260,6 +341,44 @@ def test_comparison_cli_reports_findings_and_blocks_incomplete_evidence(tmp_path
             pass
         else:
             raise AssertionError("Scan errors must not be reported as findings")
+
+
+def test_qualys_compares_complete_reports_without_negative_records(tmp_path):
+    root = tmp_path / "qualys-comparison"
+    root.mkdir()
+    baseline, candidate = root / "baseline", root / "candidate"
+    for directory, qids in ((baseline, (101, 102)), (candidate, (102, 103))):
+        directory.mkdir()
+        (directory / "result.json").write_text("{}")
+        (directory / "result.xml").write_text(
+            "<HOST><PARTIAL_REPORT_FLAG>false</PARTIAL_REPORT_FLAG><SCA_SCAN_ENABLED>true</SCA_SCAN_ENABLED>"
+            "<OS>Linux</OS><VULNSIGS_VERSION>1</VULNSIGS_VERSION><AGENT_MANIFEST_VERSION>1</AGENT_MANIFEST_VERSION>"
+            "<REPORT_GENERATED_DATE>now</REPORT_GENERATED_DATE>"
+            + "".join(f"<VULN><QID>{qid}</QID><FLAGS>v</FLAGS></VULN>" for qid in qids) + "</HOST>")
+    result = scan_qualys.compare(baseline, candidate, "baseline", "candidate")
+    assert result["architecturePolicy"] == LINUX_ARCHITECTURE_POLICY
+    assert result["scope"].startswith("Linux/amd64")
+    assert result["notCovered"] == [scan_qualys.NOT_COVERED_WINDOWS]
+    assert {row["qid"]: row["status"] for row in result["qids"]} == {
+        "101": "CLOSED", "102": "OPEN", "103": "NEW",
+    }
+    args = ["scan_qualys.py", "--baseline-image", "baseline", "--producer-scan", str(root),
+            "--output", str(tmp_path / "qualys-cli")]
+    with patch("sys.argv", args), patch("scan_qualys.run", return_value=result), \
+            redirect_stdout(StringIO()) as text:
+        assert scan_qualys.main() == 0
+    assert LINUX_ARCHITECTURE_POLICY in text.getvalue()
+    xml = candidate / "result.xml"
+    original = xml.read_text()
+    for invalid in (original.replace("<PARTIAL_REPORT_FLAG>false", "<PARTIAL_REPORT_FLAG>true"),
+                    original.replace("<VULNSIGS_VERSION>1", "<VULNSIGS_VERSION>2")):
+        xml.write_text(invalid)
+        try:
+            scan_qualys.compare(baseline, candidate, "baseline", "candidate")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Partial or incomparable Qualys report was accepted")
 
 
 def test_qualys_passes_token_over_stdin(tmp_path):
@@ -375,10 +494,26 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
     ]
     scans = []
     windows2019 = "repo@sha256:" + "e" * 64
+    linux_scan = "vulnerability-scan-123-1-1-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    windows2019_scan = "vulnerability-windows-123-1-1-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    windows2022_scan = "vulnerability-windows-123-1-1-cccccccc-cccc-cccc-cccc-cccccccccccc"
+    attempt_env = {
+        "EXPECTED_ATTEMPT_ACNS": "123-acns-1-1",
+        "EXPECTED_ATTEMPT_ACNS_CILIUM": "123-acns-cilium-1-1",
+        "SCAN_ARTIFACT_LINUX": linux_scan,
+        "SCAN_ARTIFACT_WS2019": windows2019_scan,
+        "SCAN_ARTIFACT_WS2022": windows2022_scan,
+    }
+    scan_paths = [
+        (linux_scan, "scans/comparison.json"),
+        (linux_scan, "qualys/comparison.json"),
+        (windows2019_scan, "comparison.json"),
+        (windows2022_scan, "comparison.json"),
+    ]
     for index, scope in enumerate(scopes):
-        scan = evidence / f"vulnerability-{index}"
-        scan.mkdir()
-        path = scan / "comparison.json"
+        artifact, relative = scan_paths[index]
+        path = evidence / artifact / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"scope": scope, "verdict": "FINDINGS", "candidate": {
             "image": windows2019 if index == 2 else image}}))
         scans.append(path)
@@ -395,7 +530,7 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
         "resolve_tag": lambda *_: [{"ref": ref, "os": "windows", "arch": "amd64"}
                                   for ref in (image, windows2019)],
         "load": lambda path: {} if path == Path(".") else json.loads(path.read_text()),
-    }), redirect_stdout(StringIO()):
+    }), patch.dict(os.environ, attempt_env), redirect_stdout(StringIO()):
         cases = ({}, {"settings": {}}, {"sourceSha": "c" * 40},
                  {"coverageGaps": {}}, {"ingestion": {"status": "fresh", "marker": "other"}},
                  {"resources": {"retained": False}}, {"suites": {"health": {"status": "failed"}}})
@@ -403,6 +538,11 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
             (scenario / "result.json").write_text(json.dumps(dict(result, **change)))
             args.output = tmp_path / f"report-{index}.json"
             assert aggregate(args) == int(index != 0)
+            if index == 0:
+                approval = json.loads(args.output.read_text())
+                assert approval["linuxArchitecturePolicy"] == LINUX_ARCHITECTURE_POLICY
+                assert approval["scanEvidenceGaps"] == []
+                assert approval["vulnerabilityFindings"] == scopes
         for index, (setting, labels, key) in enumerate((
                 ("alias", ["config-processing-customer-settings-v1"], "aliasIngestion"),
                 ("collector-controls", [], "ksmAllowlist"),
@@ -419,6 +559,25 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
             assert aggregate(args) == 0
         variants.clear()
         variants["setting"] = {}
+        for features in (["ampls"], ["ampls", "http-proxy"]):
+            proxy = "http-proxy" in features
+            row = dict(rows(["acns"])[0], clusterFeatures=features)
+            suites = dict(result["suites"])
+            if proxy:
+                suites["otlp-processes"] = {"status": "passed"}
+            complete = dict(result, suites=suites, ampls={"status": "verified"})
+            if proxy:
+                complete["meConfiguration"] = {"status": "PASS"}
+            cases = [("complete", {}, 0), ("missing-ampls", {"ampls": None}, 1),
+                     ("failed-ampls", {"ampls": {"status": "failed"}}, 1)]
+            if proxy:
+                cases += [("missing-me", {"meConfiguration": None}, 1),
+                          ("failed-me", {"meConfiguration": {"status": "FAIL"}}, 1)]
+            with patch.dict(aggregate.__globals__, {"validate_matrix": lambda *args: {"scenarios": [row]}}):
+                for case, change, expected in cases:
+                    (scenario / "result.json").write_text(json.dumps(dict(complete, **change)))
+                    args.output = tmp_path / f"ampls-{proxy}-{case}.json"
+                    assert aggregate(args) == expected
         (scenario / "result.json").write_text(json.dumps(result))
         second = evidence / "scenario-e2e-123-acns-cilium-1-1"
         (second / "result.json").write_text(json.dumps(dict(result, scenario="acns-cilium")))
@@ -445,14 +604,111 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
             ]))
             args.output = tmp_path / "mixed-after.json"
             assert aggregate(args) == 1
+        original_scan = scans[0].read_text()
         scans[0].write_text(json.dumps({"scope": scopes[0], "verdict": "FINDINGS",
                                       "candidate": {"image": "repo@sha256:" + "c" * 64}}))
         args.output = tmp_path / "wrong-image.json"
         assert aggregate(args) == 1
-        scans[0].unlink()
+        scans[0].write_text(original_scan)
+        for index, scan_path in enumerate(scans):
+            original = scan_path.read_text()
+            scan_path.unlink()
+            try:
+                args.output = tmp_path / f"missing-scan-{index}.json"
+                assert aggregate(args) == 1
+                assert json.loads(args.output.read_text())["scanEvidenceGaps"] == [scopes[index]]
+            finally:
+                scan_path.write_text(original)
+
+
+def test_aggregate_uses_only_authoritative_attempts(tmp_path):
+    runner = runpy.run_path(str(Path(__file__).parents[2] / "otelcollector/test/scenarios/run-scenario.py"))
+    aggregate = runner["aggregate"]
+    evidence = tmp_path / "evidence"
+    current = evidence / "scenario-e2e-123-default-2-1"
+    current.mkdir(parents=True)
+    stale = evidence / "scenario-e2e-123-default-1-1"
+    stale.mkdir()
+    image = "repo@sha256:" + "b" * 64
+    result = {
+        "scenario": "default", "buildId": "123", "sourceSha": "a" * 40, "runId": "run",
+        "status": "PASS", "settings": {}, "suites": {"health": {"status": "passed"}},
+        "ingestion": {"status": "fresh", "marker": "run"}, "resources": {"retained": True},
+    }
+    (current / "result.json").write_text(json.dumps(result))
+    (stale / "result.json").write_text(json.dumps(dict(result, status="FAIL")))
+    (current / "images.json").write_text(json.dumps([
+        {"name": "collector", "os": "linux", "arch": "amd64", "ref": image, "indexRef": image}
+    ]))
+    for phase in ("before", "after"):
+        (current / f"images-{phase}.json").write_text(json.dumps([
+            {"component": "collector", "os": "linux", "arch": "amd64",
+             "image": image, "imageID": "containerd://" + image}
+        ]))
+    linux = "vulnerability-scan-123-1-1-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+    ws19 = "vulnerability-windows-123-1-1-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+    ws22 = "vulnerability-windows-123-1-1-cccccccc-cccc-cccc-cccc-cccccccccccc"
+    scans = [
+        (linux, "scans/comparison.json", "Linux/amd64 collector HIGH/CRITICAL/MEDIUM findings with fixes; not full image clearance"),
+        (linux, "qualys/comparison.json", "Linux/amd64 collector Qualys QIDs; not full image clearance"),
+        (ws19, "comparison.json", "Windows Server 2019/amd64 collector Qualys QIDs; not full image clearance"),
+        (ws22, "comparison.json", "Windows Server 2022/amd64 collector Qualys QIDs; not full image clearance"),
+    ]
+    for artifact, relative, scope in scans:
+        path = evidence / artifact / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"scope": scope, "verdict": "COMPLETE", "candidate": {"image": image}}))
+    stale_scan = evidence / "vulnerability-scan-123-1-2-dddddddd-dddd-dddd-dddd-dddddddddddd" / "scans"
+    stale_scan.mkdir(parents=True)
+    (stale_scan / "comparison.json").write_text(json.dumps({
+        "scope": scans[0][2], "verdict": "PASS", "candidate": {"image": image},
+    }))
+    env = {"EXPECTED_ATTEMPT_DEFAULT": "123-default-2-1", "SCAN_ARTIFACT_LINUX": linux,
+           "SCAN_ARTIFACT_WS2019": ws19, "SCAN_ARTIFACT_WS2022": ws22}
+    args = SimpleNamespace(settings_root=Path("."), matrix=Path("."), evidence=evidence, build_id="123",
+                           source_sha="a" * 40, output=tmp_path / "report.json",
+                           windows_manifest_digest="sha256:" + "d" * 64)
+    with patch.dict(aggregate.__globals__, {
+        "catalog": lambda _: ({}, {}),
+        "validate_matrix": lambda *_: {"scenarios": [{"id": "default", "settingsVariants": [], "clusterFeatures": []}]},
+        "health_suites": lambda: ["health"],
+        "resolve_tag": lambda *_: [{"ref": image, "os": "windows", "arch": "amd64"}],
+        "load": lambda path: {} if path == Path(".") else json.loads(path.read_text()),
+    }), patch.dict(os.environ, env), redirect_stdout(StringIO()):
+        assert aggregate(args) == 0
+        args.output = tmp_path / "missing-scenario.json"
+        with patch.dict(os.environ, {"EXPECTED_ATTEMPT_DEFAULT": "123-default-3-1"}):
+            assert aggregate(args) == 1
         args.output = tmp_path / "missing-scan.json"
-        assert aggregate(args) == 1
-        assert json.loads(args.output.read_text())["scanEvidenceGaps"]
+        with patch.dict(os.environ, {"SCAN_ARTIFACT_LINUX": "vulnerability-scan-123-1-3-eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"}):
+            assert aggregate(args) == 1
+
+
+def test_scenario_resolves_only_the_producer_manifest(tmp_path):
+    runner = runpy.run_path(str(Path(__file__).parents[2] / "otelcollector/test/scenarios/run-scenario.py"))
+    resolve = runner["resolve_build_images"]
+    config = {"tagSources": [{"component": "collector", "environment": "IMAGE_TAG"}]}
+    digest = "sha256:" + "a" * 64
+    image = {"name": "collector", "indexRef": "repo@" + digest, "ref": "repo@sha256:" + "b" * 64}
+    with patch.dict(resolve.__globals__, {"resolve_tag": lambda *_: [image]}):
+        for value in ("mutable-tag", "", "sha256:bad"):
+            with patch.dict(os.environ, {"IMAGE_TAG": value}):
+                try:
+                    resolve(SimpleNamespace(evidence=tmp_path), config)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError("A mutable or malformed producer image was accepted")
+        with patch.dict(os.environ, {"IMAGE_TAG": digest}):
+            assert resolve(SimpleNamespace(evidence=tmp_path), config)[0]["indexRef"] == image["indexRef"]
+        with patch.dict(os.environ, {"IMAGE_TAG": "sha256:" + "c" * 64}):
+            try:
+                resolve(SimpleNamespace(evidence=tmp_path), config)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("A different resolved producer manifest was accepted")
+
 
 def test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_path):
     baseline = "mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:" + "a" * 64
@@ -488,6 +744,28 @@ def test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_p
         "docker", "ps", "--all", "--quiet", "--filter", f"volume={volume}",
     ]
     assert container_cleanup < volume_cleanup
+
+
+def test_linux_qualys_rejects_non_amd64_producer(tmp_path):
+    baseline = ("mcr.microsoft.com/azuremonitor/containerinsights/ciprod/"
+                "prometheus-collector/images@sha256:" + "a" * 64)
+    candidate = ("mcr.microsoft.com/azuremonitor/containerinsights/cidev/"
+                 "prometheus-collector/images@sha256:" + "b" * 64)
+    producer = tmp_path / "producer" / "trivy"
+    producer.mkdir(parents=True)
+    (producer / "metadata.json").write_text(json.dumps({
+        "platform": "linux/arm64", "requestedRef": candidate,
+    }))
+    with patch("scan_qualys.subprocess.run", side_effect=AssertionError(
+            "CoMET invoked with non-amd64 evidence")) as docker, patch("scan_qualys.scan") as scan:
+        try:
+            scan_qualys.run(baseline, producer.parent, tmp_path / "qualys")
+        except ValueError as error:
+            assert "Linux/amd64" in str(error)
+        else:
+            raise AssertionError("Linux CoMET accepted arm64 producer evidence")
+    docker.assert_not_called()
+    scan.assert_not_called()
 
 
 def test_windows_qualys_scanner_uses_process_isolation_without_capturing_output(tmp_path):
@@ -580,6 +858,7 @@ def test_windows_qualys_compares_matching_image_children(tmp_path):
             assert result["verdict"] == "FINDINGS"
             assert result["qids"] == [{"qid": "1", "status": "OPEN"}, {"qid": "2", "status": "NEW"}]
             assert result["scanner"] == scan_qualys.WINDOWS_SCANNER
+            assert "architecturePolicy" not in result
             assert json.loads((directory / "comparison.json").read_text()) == result
         assert scan.call_count == 4
         assert all(call.args == ("collector", manifest) for call in resolve.call_args_list)
@@ -698,6 +977,77 @@ def test_candidate_workflow_rendering():
         raise AssertionError("A missing TestWorkflow was accepted")
 
 
+def test_mip_false_settings_selects_configprocessing_workflow():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    select = runpy.run_path(str(script))["settings_workflow"]
+    template = "testkube-config-test-mip-false-crs.yaml"
+    assert select({"id": "mip-false", "workflow": template}) == (template, "configprocessingmipfalse")
+
+
+def test_health_monitor_target_marker_preserves_reference_rules_and_ingestion():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    mark = runpy.run_path(str(script))["mark_health_monitors"]
+    source = script.parent.parent / "test-cluster-yamls" / "customresources" / "prometheus-reference-app.yaml"
+    monitors = list(yaml.safe_load_all(source.read_text(encoding="utf-8")))
+    expected = copy.deepcopy(monitors)
+    marker = "123E4567-E89B-12D3-A456-426614174000"
+    canonical = "123e4567-e89b-12d3-a456-426614174000"
+    kinds = set()
+    for monitor in expected:
+        kind = monitor["kind"]
+        kinds.add(kind)
+        field = "endpoints" if kind == "ServiceMonitor" else "podMetricsEndpoints"
+        for endpoint in monitor["spec"][field]:
+            rules = endpoint["metricRelabelings"]
+            keep = [rule for rule in rules if rule.get("action") == "keep"
+                    and rule.get("sourceLabels") == ["__name__"] and rule.get("regex") == "up"]
+            assert len(keep) == 1
+            keep[0]["regex"] = "up|myapp_temperature"
+            rules.append({"action": "replace", "targetLabel": "scenario_run", "replacement": marker})
+            if kind == "ServiceMonitor":
+                endpoint.setdefault("relabelings", []).append({
+                    "action": "replace", "targetLabel": "scenario_run", "replacement": canonical,
+                })
+    assert kinds == {"PodMonitor", "ServiceMonitor"}
+    assert mark(monitors, marker) is monitors
+    assert monitors == expected, "Reference target relabel or ingestion rules changed"
+
+    invalid = list(yaml.safe_load_all(source.read_text(encoding="utf-8")))
+    before = copy.deepcopy(invalid)
+    try:
+        mark(invalid, "not-a-uuid")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("An invalid run UUID was accepted")
+    assert invalid == before
+
+
+def test_reference_app_starts_python_before_go():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    apply = runpy.run_path(str(script))["apply_reference_app"]
+    calls = []
+    apply(SimpleNamespace(kube=lambda *args, **kwargs: calls.append((args, kwargs))))
+    assert len(calls) == 2 and calls[0][0] == ("apply", "-f", "-")
+    assert calls[1][0] == ("rollout", "status", "deployment/prometheus-reference-app", "--timeout=10m")
+
+    documents = list(yaml.safe_load_all(calls[0][1]["data"]))
+    source = script.parents[3] / "internal" / "referenceapp" / "prometheus-reference-app.yaml"
+    expected = list(yaml.safe_load_all(source.read_text(encoding="utf-8")))
+    pod = expected[0]["spec"]["template"]["spec"]
+    python = next(container for container in pod["containers"]
+                  if container["name"] == "prometheus-reference-app-python")
+    pod["containers"].remove(python)
+    python["restartPolicy"] = "Always"
+    python["startupProbe"] = {
+        "tcpSocket": {"port": python["ports"][0]["containerPort"]},
+        "periodSeconds": 1,
+        "failureThreshold": 60,
+    }
+    pod.setdefault("initContainers", []).append(python)
+    assert documents == expected
+
+
 def test_retained_ampls_fixture_is_not_reinitialized():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     initialize = runpy.run_path(str(script))["initialize_ampls"]
@@ -712,7 +1062,78 @@ def test_retained_ampls_fixture_is_not_reinitialized():
             "metrics.enabled=false" in call[-1] for call in calls)
 
 
-def test_network_probe_monitor_isolated_from_preexisting_resources():
+def test_reused_ampls_runs_private_and_me_proofs():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    execute = runpy.run_path(str(script))["execute"]
+    actions = []
+
+    class FakeHost:
+        def __init__(self, args, scenario, commands):
+            self.args, self.scenario, self.commands = args, scenario, commands
+            self.receipt, self.kubeconfig = {"resourceGroup": "group"}, Path("unused")
+            self.reused, self.cleanup_failed = True, False
+
+        def provision(self, *_):
+            return {"clusterName": "cluster"}
+
+        def assert_owned(self):
+            pass
+
+        def protect_private_host(self):
+            pass
+
+        def retain(self):
+            return {"retained": True}
+
+        def az(self, *_args, **_kwargs):
+            return {"kubernetesVersion": "1.30.0", "azureMonitorProfile": {"metrics": {"enabled": False}}}
+
+        def kube(self, *args, **_kwargs):
+            actions.append(args)
+            return {"items": []} if args[:2] == ("get", "nodes") else ""
+
+    args = SimpleNamespace(evidence=Path("unused"), run_id="123e4567-e89b-12d3-a456-426614174000",
+                           max_run_seconds=300)
+    lifecycle = {"resetConfigMaps": [], "settingsConfigMap": "settings", "namespace": "kube-system"}
+    commands = SimpleNamespace(deadline=None, run=lambda *_args, **_kwargs: None)
+    noop = lambda *_args, **_kwargs: None
+    for features in (["ampls"], ["ampls", "http-proxy", "private-api"]):
+        proof = Mock(return_value={"status": "verified"})
+        me = Mock(return_value={"status": "PASS", "collectors": [{"pod": "old-collector"}]})
+        proxy = Mock(return_value={"status": "PASS"})
+        scenario = {"id": "test", "clusterFeatures": features, "platforms": ["linux"], "settingsVariants": []}
+        overrides = {name: noop for name in (
+            "save", "acquire_workflow_hold", "release_workflow_hold", "configure_ampls_cluster_proxy",
+            "verify_secret_watch_version", "restore", "cleanup_reference_apps", "apply_reference_app",
+            "restart_collectors", "network_probe_monitor")}
+        overrides.update({
+            "Host": FakeHost, "resolve_build_images": lambda *_: [], "scenario_settings": lambda *_: [],
+            "label_filter": lambda *_: "",
+            "preflight": lambda *_: {"existing": True, "expectedPools": [], "kubernetesVersion": "1.30.0"},
+            "image_mapping": lambda *_: ([], {}), "prepare_testkube": lambda *_: (None, None, None),
+            "deployment_env": lambda *_args, **_kwargs: {}, "private_api": lambda *_: nullcontext(),
+            "bootstrap_testkube": lambda *_args, **_kwargs: {"agentPoolProfiles": []},
+            "verify_pool_inventory": lambda *_: [], "snapshot": lambda *_: {},
+            "render_chart": lambda *_args, **_kwargs: Path("chart"), "enable_otlp_settings": lambda *_: "",
+            "audit_images": lambda *_: [], "verify_ampls": proof, "verify_me_configuration": me,
+            "verify_proxy": proxy, "mark_health_monitors": lambda monitors, *_: monitors,
+            "run_suite": lambda *_: {"status": "passed"},
+            "verify_ingestion": lambda *_: {"status": "fresh"},
+        })
+        with patch.dict(execute.__globals__, overrides), \
+                patch.dict(os.environ, {"BUILD_SOURCEVERSION": "a" * 40, "BUILD_BUILDID": "123"}), \
+                redirect_stdout(StringIO()):
+            result = execute(args, scenario, {}, lifecycle, {"containerRoles": {}}, [], commands)
+        assert result["status"] == "PASS"
+        proof.assert_called_once()
+        assert result["ampls"] == proof.return_value
+        if "http-proxy" in features:
+            assert me.call_count == 2 and me.call_args.args[2] > 0
+            assert proxy.call_args.kwargs["ampls_proof"] == proof.return_value
+            assert any(call[:2] == ("wait", "--for=delete") for call in actions)
+
+
+def test_network_probe_monitor_cleans_only_legacy_and_run_owned_resources():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     module = runpy.run_path(str(script))
     run_id = "133337-ampls-proxy-1-1"
@@ -736,24 +1157,29 @@ def test_network_probe_monitor_isolated_from_preexisting_resources():
             if args[0] == "get":
                 if "--ignore-not-found" in args:
                     name = args[2]
-                    return (f"servicemonitor.azmonitoring.coreos.com/{name}"
-                            if name in self.existing else "")
-                return {"spec": self.monitor["spec"]}
+                    if name not in self.existing:
+                        return ""
+                    if args[-1] == "name":
+                        return f"servicemonitor.azmonitoring.coreos.com/{name}"
+                    return json.dumps(self.monitor)
+                return copy.deepcopy(self.monitor)
             if args[0] in {"create", "apply"}:
                 self.monitor = yaml.safe_load(data)
+                self.monitor["metadata"].update(uid="own-uid", resourceVersion="1")
                 self.existing.add(self.network_probe_name)
-            elif args[0] == "delete" and "servicemonitors.azmonitoring.coreos.com" in args:
+                return copy.deepcopy(self.monitor) if kwargs.get("json_output") else ""
+            if args[0] == "delete" and "servicemonitors.azmonitoring.coreos.com" in args:
                 self.existing.discard(args[2])
             return ""
 
-    legacy = FakeHost("scenario-network-probe")
+    legacy = FakeHost("scenario-network-probe", "unrelated-monitor")
     module["network_probe_monitor"](legacy, run_id)
     assert legacy.network_probe_name in legacy.existing
     module["cleanup_reference_apps"](legacy)
-    assert legacy.existing == {"scenario-network-probe"}
+    assert legacy.existing == {"unrelated-monitor"}
     legacy_deletes = [args for args, _ in legacy.calls
-                      if args[0] == "delete" and "servicemonitors.azmonitoring.coreos.com" in args]
-    assert len(legacy_deletes) == 1 and legacy.network_probe_name in legacy_deletes[0]
+                      if args[:2] == ("delete", "servicemonitors.azmonitoring.coreos.com")]
+    assert {args[2] for args in legacy_deletes} == {"scenario-network-probe", legacy.network_probe_name}
 
     occupied = FakeHost("scenario-network-probe-" + hashlib.sha256(
         run_id.encode("utf-8")).hexdigest()[:16])
@@ -764,18 +1190,343 @@ def test_network_probe_monitor_isolated_from_preexisting_resources():
     else:
         raise AssertionError("An existing run-specific monitor was overwritten")
     module["cleanup_reference_apps"](occupied)
-    assert not any(args[0] == "delete" and "servicemonitors.azmonitoring.coreos.com" in args
+    assert not any(args[:2] == ("delete", "servicemonitors.azmonitoring.coreos.com")
+                   and args[2] == occupied.network_probe_name
                    for args, _ in occupied.calls)
 
     owned = FakeHost()
     module["network_probe_monitor"](owned, run_id)
     assert owned.monitor["metadata"]["name"] == owned.network_probe_name
+    assert {"action": "replace", "targetLabel": "job", "replacement": owned.network_probe_name} in \
+        owned.monitor["spec"]["endpoints"][0].get("relabelings", []), "New probe lacks its own target job"
+    assert {"action": "replace", "targetLabel": "scenario_run", "replacement": run_id} in \
+        owned.monitor["spec"]["endpoints"][0]["metricRelabelings"]
     assert owned.created_network_probe_monitor
     module["cleanup_reference_apps"](owned)
     monitor_deletes = [args for args, _ in owned.calls
-                       if args[0] == "delete" and "servicemonitors.azmonitoring.coreos.com" in args]
-    assert len(monitor_deletes) == 1 and owned.network_probe_name in monitor_deletes[0]
+                       if args[:2] == ("delete", "servicemonitors.azmonitoring.coreos.com")
+                       and args[2] == owned.network_probe_name]
+    assert len(monitor_deletes) == 1 and monitor_deletes[0][2] == owned.network_probe_name
     assert not owned.created_network_probe_monitor
+
+
+def test_run_scoped_namespaces_preserve_unowned_fixtures(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    module = runpy.run_path(str(script))
+    fixture = tmp_path / "scoped-fixture.yaml"
+    fixture.write_text("""\
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: settings, namespace: kube-system}
+data:
+  namespaces: "^ama-settings-included$ ama-settings-auth"
+  target: ama-settings-auth-target
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: ama-settings-included}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: ama-settings-auth}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: fixture, namespace: ama-settings-included}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: ama-settings-runner, namespace: default}
+rules: []
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: ama-settings-runner, namespace: default}
+subjects: []
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ama-settings-runner}
+""")
+    lifecycle = {"resetConfigMaps": ["settings"], "settingsConfigMap": "settings", "namespace": "kube-system"}
+    variant = {"id": "isolation", "addonParams": {}, "configmaps": [fixture], "customResources": [],
+               "ginkgoLabels": []}
+    legacy = ("Namespace", "ama-settings-included", "default")
+    legacy_role = ("Role", "ama-settings-runner", "default")
+    resources = {legacy: {"apiVersion": "v1", "kind": "Namespace",
+                          "metadata": {"name": legacy[1], "uid": "unrelated"}},
+                 legacy_role: {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "Role",
+                               "metadata": {"name": legacy_role[1], "namespace": "default", "uid": "unrelated"}}}
+
+    class FakeHost:
+        def __init__(self, run_id):
+            self.args = SimpleNamespace(run_id=run_id, evidence=Path("unused-evidence"))
+            self.scenario = {"ginkgoLabels": [], "clusterFeatures": [], "platforms": ["linux"]}
+            self.commands = SimpleNamespace(deadline=None)
+
+        def kube(self, *args, data=None, json_output=False, **kwargs):
+            if args[0] == "get":
+                kind, name = args[1:3]
+                namespace = args[args.index("-n") + 1] if "-n" in args else "default"
+                resource = resources.get((kind, name, namespace))
+                return copy.deepcopy(resource) if json_output else json.dumps(resource) if resource else ""
+            if args[0] == "apply":
+                for document in yaml.safe_load_all(data):
+                    metadata = document["metadata"]
+                    resources[(document["kind"], metadata["name"], metadata.get("namespace", "default"))] = document
+                return ""
+            if args[0] == "delete":
+                kind, name = args[1:3]
+                kind = {"configmap": "ConfigMap"}.get(kind, kind)
+                namespace = args[args.index("-n") + 1]
+                resources.pop((kind, name, namespace), None)
+                return ""
+            raise AssertionError(f"Unexpected fixture operation: {args}")
+
+    slot = module["settings_slot"]
+    observed = []
+
+    def run_suite(host, *_args, **_kwargs):
+        suffix = host.args.run_id.replace("-", "")
+        included = "ama-settings-included-" + suffix
+        auth = "ama-settings-auth-" + suffix
+        role = "ama-settings-runner-" + suffix
+        assert ("Pod", "fixture", included) in resources
+        assert ("Role", role, "default") in resources
+        assert resources[("RoleBinding", role, "default")]["roleRef"]["name"] == role
+        assert resources[("ConfigMap", "settings", "kube-system")]["data"] == {
+            "namespaces": f"^{included}$ {auth}", "target": "ama-settings-auth-target"}
+        observed.append(included)
+        return {"status": "passed"}
+
+    overrides = {"save": lambda *_: None, "settings_workflow": lambda _: ("file", "workflow"),
+                 "label_filter": lambda *_: "selected", "restart_collectors": lambda *_: None,
+                 "run_suite": run_suite}
+    with patch.dict(slot.__globals__, overrides):
+        for run_id in ("123e4567-e89b-12d3-a456-426614174000", "123e4567-e89b-12d3-a456-426614174001"):
+            host = FakeHost(run_id)
+            assert slot(host, variant, lifecycle)["status"] == "passed"
+            assert host.cleanup_failed is False
+            assert resources[legacy]["metadata"]["uid"] == "unrelated"
+            assert resources[legacy_role]["metadata"]["uid"] == "unrelated"
+        assert len(set(observed)) == 2
+
+
+def test_workflow_hold_and_unsettled_cleanup_fail_closed():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    module = runpy.run_path(str(script))
+    previous_run = "123e4567-e89b-12d3-a456-426614174000"
+    hold = {"metadata": {"uid": "hold-uid", "resourceVersion": "1"}, "data": {"runId": previous_run}}
+
+    class LockedHost:
+        def __init__(self, run_id):
+            self.args = SimpleNamespace(run_id=run_id)
+            self.calls = []
+
+        def kube(self, *args, **kwargs):
+            self.calls.append(args)
+            assert args[1:3] == ("configmap", "ama-e2e-workflow-hold"), f"Unexpected hold operation: {args}"
+            if args[0] == "get":
+                return copy.deepcopy(hold) if kwargs.get("json_output") else json.dumps(hold)
+            assert args[0] == "patch", f"Unexpected hold mutation: {args}"
+            operations = json.loads(args[args.index("-p") + 1])
+            assert operations[:3] == [
+                {"op": "test", "path": "/metadata/uid", "value": hold["metadata"]["uid"]},
+                {"op": "test", "path": "/metadata/resourceVersion", "value": hold["metadata"]["resourceVersion"]},
+                {"op": "test", "path": "/data/runId", "value": hold["data"]["runId"]},
+            ], "Unexpected hold mutation: precondition mismatch"
+            assert len(operations) == 4 and operations[3]["op"] == "replace" and operations[3]["path"] == "/data/runId"
+            hold["data"]["runId"] = operations[3]["value"]
+            hold["metadata"]["resourceVersion"] = str(int(hold["metadata"]["resourceVersion"]) + 1)
+            return ""
+
+    for run_id in (previous_run, "123e4567-e89b-12d3-a456-426614174001"):
+        host = LockedHost(run_id)
+        try:
+            module["acquire_workflow_hold"](host)
+        except RuntimeError as error:
+            assert "blocks cluster reuse" in str(error)
+        else:
+            raise AssertionError("A nonempty workflow hold was bypassed")
+        assert len(host.calls) == 1
+        assert hold["data"]["runId"] == previous_run
+
+    module["release_workflow_hold"](LockedHost(previous_run))
+    assert hold["data"]["runId"] == ""
+    next_run = "123e4567-e89b-12d3-a456-426614174001"
+    module["acquire_workflow_hold"](LockedHost(next_run))
+    assert hold["data"]["runId"] == next_run
+
+    calls = []
+
+    def kube(*args, **kwargs):
+        calls.append(args)
+        if args[0] == "get" or (
+                args[:3] == ("delete", "configmap", "settings") and not getattr(host, "workflow_unsettled", False)):
+            return ""
+        raise AssertionError(f"Unexpected unsettled-workflow mutation: {args}")
+
+    host = SimpleNamespace(
+        args=SimpleNamespace(run_id=previous_run, evidence=Path("unused-evidence")),
+        scenario={"clusterFeatures": ["ampls"], "platforms": ["linux"]},
+        commands=SimpleNamespace(deadline=77), kube=kube,
+    )
+    variant = {"id": "unsettled", "addonParams": {}, "configmaps": [], "customResources": [],
+               "ginkgoLabels": ["config-processing-scenario-deny-fs-access"]}
+    lifecycle = {"resetConfigMaps": ["settings"], "settingsConfigMap": "settings", "namespace": "kube-system"}
+
+    def run_unsettled(*args, **kwargs):
+        host.workflow_unsettled = True
+        raise RuntimeError("simulated workflow failure")
+
+    def forbidden_restore(*args, **kwargs):
+        raise AssertionError("Restoration attempted while workflow is unsettled")
+
+    slot = module["settings_slot"]
+    with patch.dict(slot.__globals__, {"save": lambda *_: None, "settings_workflow": lambda _: ("file", "workflow"),
+                                      "label_filter": lambda *_: "selected", "restart_collectors": lambda *_: None,
+                                      "run_suite": run_unsettled, "restore": forbidden_restore}):
+        try:
+            slot(host, variant, lifecycle)
+        except RuntimeError as error:
+            assert "simulated workflow failure" in str(error)
+            assert "execution not confirmed stopped" in str(error)
+        else:
+            raise AssertionError("An unsettled workflow was treated as safe to restore")
+    assert host.cleanup_failed is True
+    assert host.commands.deadline == 77
+    assert sum(call[:3] == ("delete", "configmap", "settings") for call in calls) == 1
+
+
+def test_run_suite_failed_settlement_remains_unsettled():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    suite = runpy.run_path(str(script))["run_suite"]
+    source = script.parent.parent / "testkube" / "testkube-test-crs.yaml"
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        workflow_dir = root / "otelcollector" / "test" / "testkube"
+        workflow_dir.mkdir(parents=True)
+        evidence = root / "evidence"
+
+        def kube(*args, **kwargs):
+            assert args[0] in {"get", "apply"}, f"Unexpected workflow operation: {args}"
+            return ""
+
+        def fail_launcher(command, **kwargs):
+            assert command[0] == "bash" and "--run-existing" in command
+            raise RuntimeError("simulated launcher failure")
+
+        host = SimpleNamespace(
+            args=SimpleNamespace(evidence=evidence, source_sha="a" * 40, kubectl="kubectl",
+                                 run_id="123e4567-e89b-12d3-a456-426614174000"),
+            scenario={"platforms": ["linux"]}, query_endpoint="https://example.invalid",
+            query_client_id="client", cluster_name="cluster", kubeconfig=root / "kubeconfig",
+            commands=SimpleNamespace(run=fail_launcher, deadline=None), kube=kube,
+        )
+        overrides = {"REPO": root, "resource_path": lambda *_: source,
+                     "render_workflow": lambda *_: {"kind": "TestWorkflow"},
+                     "settle_workflow": lambda *_: False, "publish_testkube_evidence": lambda *_args, **_kwargs: None}
+        with patch.dict(suite.__globals__, overrides), \
+                patch.dict(os.environ, {"TEST_RUNNER_IMAGE": "example/runner@sha256:" + "b" * 64}):
+            try:
+                suite(host, "querymetrics", evidence / "case", "selected")
+            except RuntimeError as error:
+                assert "not confirmed stopped" in str(error), f"Settlement failure was lost: {error}"
+                assert "simulated launcher failure" in str(error.__context__)
+            else:
+                raise AssertionError("A failed settlement was accepted")
+        assert host.workflow_unsettled is True
+        assert not list(workflow_dir.glob("scenario-*.yaml"))
+
+
+def test_execute_unsettled_workflow_keeps_hold_and_skips_restoration():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    execute = runpy.run_path(str(script))["execute"]
+    actions = []
+    hold = {"active": False}
+    settlement_failed = {"value": False}
+
+    class FakeHost:
+        def __init__(self, args, scenario, commands):
+            self.args, self.scenario, self.commands = args, scenario, commands
+            self.receipt = {"resourceGroup": "group"}
+            self.reused = True
+            self.kubeconfig = Path("unused-kubeconfig")
+            self.cleanup_failed = False
+
+        def provision(self, *args):
+            return {"clusterName": "cluster"}
+
+        def assert_owned(self):
+            pass
+
+        def az(self, *args, **kwargs):
+            if settlement_failed["value"]:
+                raise AssertionError(f"Unexpected Azure operation after unsettled workflow: {args}")
+            if args[:2] == ("aks", "show"):
+                return {"kubernetesVersion": "1.30.0", "azureMonitorProfile": {"metrics": {"enabled": False}}}
+            return {}
+
+        def kube(self, *args, **kwargs):
+            if settlement_failed["value"] and args[0] != "get":
+                raise AssertionError(f"Unexpected fixture mutation after unsettled workflow: {args}")
+            return {"items": []} if args[:2] == ("get", "nodes") else ""
+
+        def retain(self):
+            actions.append("retain")
+            return {"retained": True}
+
+    def acquire(_host):
+        hold["active"] = True
+        actions.append("acquire")
+
+    def release(_host):
+        hold["active"] = False
+        actions.append("release")
+
+    def unsettled(host, *args, **kwargs):
+        settlement_failed["value"] = True
+        host.workflow_unsettled = True
+        raise RuntimeError("simulated health workflow failure")
+
+    def cleanup_reference(host):
+        assert not settlement_failed["value"], "Reference cleanup began after unsettled workflow"
+        actions.append("reference-cleanup")
+
+    def command(*args, **kwargs):
+        if settlement_failed["value"]:
+            raise AssertionError(f"Unexpected command after unsettled workflow: {args}")
+        return ""
+
+    args = SimpleNamespace(evidence=Path("unused-evidence"), run_id="123e4567-e89b-12d3-a456-426614174000",
+                           max_run_seconds=300)
+    scenario = {"id": "test", "clusterFeatures": [], "platforms": ["linux"], "ginkgoLabels": [],
+                "settingsVariants": []}
+    lifecycle = {"resetConfigMaps": ["settings"], "settingsConfigMap": "settings", "namespace": "kube-system"}
+    commands = SimpleNamespace(deadline=None, run=command)
+    overrides = {
+        "Host": FakeHost, "save": lambda *_: None, "resolve_build_images": lambda *_: [],
+        "label_filter": lambda *_: "selected",
+        "preflight": lambda *_: {"existing": True, "expectedPools": [], "kubernetesVersion": "1.30.0"},
+        "image_mapping": lambda *_: ([], {}), "prepare_testkube": lambda *_: (None, None, None),
+        "deployment_env": lambda *_args, **_kwargs: {}, "acquire_workflow_hold": acquire,
+        "release_workflow_hold": release,
+        "bootstrap_testkube": lambda *_args, **_kwargs: {"agentPoolProfiles": []},
+        "verify_pool_inventory": lambda *_: [], "verify_secret_watch_version": lambda *_: None,
+        "snapshot": lambda *_: {"baseline": "synthetic"}, "restore": lambda *_args, **_kwargs: actions.append("restore"),
+        "render_chart": lambda *_args, **_kwargs: Path("chart"),
+        "cleanup_reference_apps": cleanup_reference,
+        "audit_images": lambda *_: [], "restart_collectors": lambda *_: None, "run_suite": unsettled,
+    }
+    with patch.dict(execute.__globals__, overrides), \
+            patch.dict(os.environ, {"BUILD_SOURCEVERSION": "a" * 40, "BUILD_BUILDID": "123"}):
+        try:
+            execute(args, scenario, {}, lifecycle, {"containerRoles": {}}, ["querymetrics"], commands)
+        except RuntimeError as error:
+            assert "execution not confirmed stopped" in str(error), f"Unsettled execution guard was bypassed: {error}"
+            assert "simulated health workflow failure" in str(error.__context__)
+        else:
+            raise AssertionError("An unsettled health workflow was accepted")
+    assert hold["active"], "Unsettled execution released its fixture hold"
+    assert actions.count("reference-cleanup") == 1
+    assert "restore" not in actions and "release" not in actions
 
 
 def test_scenario_package_feed_auth_precedes_pip_install():
@@ -789,6 +1540,75 @@ def test_scenario_package_feed_auth_precedes_pip_install():
     install_index = next(index for index, step in enumerate(steps)
                          if " -m pip install" in step.get("bash", ""))
     assert auth_index < install_index
+
+
+def test_windows_push_and_manifest_recovery(tmp_path):
+    if os.name != "nt":
+        raise SkipTest("Windows PowerShell 5 is required")
+    powershell = shutil.which("powershell.exe")
+    assert powershell
+    digest = "sha256:" + "a" * 64
+    log = tmp_path / "docker.log"
+    (tmp_path / "docker.cmd").write_text(
+        '@echo off\n'
+        'if "%1"=="login" exit /b 0\n'
+        'echo %* >> "%DOCKER_LOG%"\n'
+        'if "%1"=="push" (\n'
+        '  echo transient-warning 1>&2\n'
+        f'  echo image: digest: {digest} size: 1\n'
+        '  exit /b %DOCKER_EXIT_CODE%\n'
+        ')\n'
+        f'if "%1 %2"=="manifest push" echo {digest}\n'
+        'exit /b 0\n'
+    )
+    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+           "DOCKER_LOG": str(log)}
+    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(encoding="utf-8"))
+    build = next(stage for stage in pipeline["extends"]["parameters"]["stages"] if stage.get("stage") == "Build")
+    variables = {
+        "ACR_USERNAME": "test", "ACR_PASSWORD": "test",
+        "WINDOWS_FULL_IMAGE_NAME": "registry.example/repo:candidate",
+        "WINDOWS_2019_BASE_IMAGE_VERSION": "ltsc2019",
+        "WINDOWS_2022_BASE_IMAGE_VERSION": "ltsc2022",
+    }
+
+    def run(script, values, exit_code=0):
+        for key, value in {**variables, **values}.items():
+            script = script.replace(f"$({key})", value)
+        return subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+            env={**env, "DOCKER_EXIT_CODE": str(exit_code)},
+            capture_output=True, text=True, timeout=30,
+        )
+
+    for version in ("2019", "2022"):
+        job = next(item for item in build["jobs"] if item.get("job") == f"Windows{version}_Prometheus_Collector")
+        script = next(step["powershell"] for step in job["steps"] if step.get("name") == f"pushWindows{version}")
+        for code in (0, 1):
+            result = run(script, {}, code)
+            assert result.returncode == code, result.stdout + result.stderr
+            assert ("variable=imageDigest" in result.stdout) == (code == 0)
+
+    job = next(item for item in build["jobs"] if item.get("job") == "WindowsMultiArch_Prometheus_Collector")
+    script = next(step["powershell"] for step in job["steps"] if step.get("name") == "sreWindowsManifest")
+    script = script[script.index("docker login"):]
+    for sre in (False, True):
+        log.unlink(missing_ok=True)
+        values = {
+            "IS_SRE_BRANCH": str(sre),
+            "WINDOWS_2019_IMAGE_DIGEST": digest if sre else "",
+            "WINDOWS_2022_IMAGE_DIGEST": digest if sre else "",
+        }
+        result = run(script, values)
+        assert result.returncode == 0, result.stdout + result.stderr
+        create = next(line for line in log.read_text().splitlines() if line.startswith("manifest create"))
+        if sre:
+            assert create.count("registry.example/repo@" + digest) == 2
+        else:
+            assert "registry.example/repo:candidate-ltsc2019" in create
+            assert "registry.example/repo:candidate-ltsc2022" in create
+    values["WINDOWS_2019_IMAGE_DIGEST"] = ""
+    assert run(script, values).returncode != 0
 
 
 def test_pipeline_evidence_jobs_use_build_jobs():
@@ -810,8 +1630,8 @@ def test_pipeline_evidence_jobs_use_build_jobs():
     assert "$digest = docker manifest push" in push["powershell"]
     assert "docker manifest create $(WINDOWS_FULL_IMAGE_NAME) `" in push["powershell"]
     assert '"$imageRepository@$windows2019Digest" "$imageRepository@$windows2022Digest"' in push["powershell"]
-    assert "$(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION)" not in push["powershell"]
-    assert "$(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION)" not in push["powershell"]
+    assert "$(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION)" in push["powershell"]
+    assert "$(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION)" in push["powershell"]
     create = push["powershell"].index("docker manifest create")
     assert "if ($LASTEXITCODE -ne 0)" in push["powershell"][create:push["powershell"].index("$digest =")]
     assert "variable=digest;isOutput=true]$digest" in push["powershell"]
@@ -825,7 +1645,7 @@ def test_pipeline_evidence_jobs_use_build_jobs():
         )
     }
     for job_name, step in pushes.items():
-        assert "$pushOutput = docker push " in step["powershell"]
+        assert "docker push " in step["powershell"]
         assert "variable=imageDigest;isOutput=true]$imageDigest" in step["powershell"]
         assert f"dependencies.{job_name}.outputs" in producer["variables"][
             f"WINDOWS_{'2019' if '2019' in job_name else '2022'}_IMAGE_DIGEST"
@@ -862,6 +1682,71 @@ def test_pipeline_evidence_jobs_use_build_jobs():
     assert "VulnerabilityScan" in approval["dependsOn"]
     assert any(isinstance(dependency, dict) and next(iter(dependency)).startswith("${{ each scenario")
                for dependency in approval["dependsOn"])
+
+
+def test_scanner_stage_uses_one_linux_amd64_scan_and_keeps_windows():
+    template = Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml"
+    stages = yaml.safe_load(template.read_text(encoding="utf-8"))["stages"]
+    stage = next(stage for stage in stages if stage.get("stage") == "VulnerabilityScan")
+    assert {job["job"] for job in stage["jobs"]} == {"Scan", "WindowsQualys"}
+    linux = next(job for job in stage["jobs"] if job["job"] == "Scan")
+    assert linux["templateContext"]["inputs"] == [{
+        "input": "pipelineArtifact",
+        "artifactName": "$(producerTrivyArtifact)",
+        "targetPath": "$(producerTrivyScan)",
+    }]
+    assert "Linux_Prometheus_Collector.outputs['sreTrivy.artifactName']" in linux["variables"]["producerTrivyArtifact"]
+    trivy = next(step for step in linux["steps"]
+                 if step.get("displayName") == "Compare build and baseline with a shared Trivy DB")
+    qualys = next(step for step in linux["steps"]
+                  if step.get("displayName") == "Compare build and baseline Qualys QIDs")
+    assert trivy["bash"].count("--platform linux/amd64") == 1
+    assert "linux/arm64" not in "\n".join(step.get("bash", "") for step in linux["steps"])
+    assert '--producer-scan "$PRODUCER_TRIVY_SCAN"' in trivy["bash"]
+    assert '--producer-scan "$PRODUCER_TRIVY_SCAN"' in qualys["bash"]
+
+    windows = next(job for job in stage["jobs"] if job["job"] == "WindowsQualys")
+    assert set(windows["strategy"]["matrix"]) == {"WS2019", "WS2022"}
+    assert windows["strategy"]["matrix"]["WS2019"]["windowsRelease"] == "2019"
+    assert windows["strategy"]["matrix"]["WS2022"]["windowsRelease"] == "2022"
+    assert windows["pool"]["os"] == "windows"
+    assert "WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest']" in windows["variables"]["WINDOWS_MANIFEST_DIGEST"]
+    windows_step = next(step for step in windows["steps"]
+                        if step.get("displayName") == "Scan baseline and build images with Windows CoMET")
+    assert "--windows-manifest-digest" in windows_step["powershell"]
+    assert "--windows-release" in windows_step["powershell"]
+    approval = next(stage for stage in stages if stage.get("stage") == "ScenarioApproval")
+    aggregate = approval["jobs"][0]
+    assert {name for name in aggregate["variables"] if name.startswith("SCAN_ARTIFACT_")} == {
+        "SCAN_ARTIFACT_LINUX", "SCAN_ARTIFACT_WS2019", "SCAN_ARTIFACT_WS2022",
+    }
+
+    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(encoding="utf-8"))
+    build = next(stage for stage in pipeline["extends"]["parameters"]["stages"] if stage.get("stage") == "Build")
+    producer = next(job for job in build["jobs"] if job.get("job") == "Linux_Prometheus_Collector")
+    producer_scan = next(step for step in producer["steps"] if step.get("name") == "sreTrivy")
+    assert producer_scan["bash"].count("--published-image") == 1
+    assert producer_scan["bash"].count("--platform linux/amd64") == 1
+    assert "--platform linux/arm64" not in producer_scan["bash"]
+
+
+def test_scenario_arm64_build_image_requirement_is_retained():
+    runner = runpy.run_path(str(Path(__file__).parents[2] / "otelcollector/test/scenarios/run-scenario.py"))
+    manifest = "repo@sha256:" + "f" * 64
+    images = [
+        {"name": "collector", "os": "linux", "arch": arch,
+         "ref": "repo@sha256:" + digest * 64, "manifestRef": manifest}
+        for arch, digest in (("amd64", "a"), ("arm64", "b"))
+    ]
+    config = {"requiredByPlatform": {"linux": ["collector"]}}
+    _, mapping = runner["image_mapping"](images, ["linux"], ["arm64"], [], config)
+    assert mapping == {("collector", "linux"): manifest}
+    try:
+        runner["image_mapping"](images[:1], ["linux"], ["arm64"], [], config)
+    except ValueError as error:
+        assert "Missing build image collector/linux/arm64" in str(error)
+    else:
+        raise AssertionError("The arm64 runtime image requirement was removed")
 
 
 def test_scenario_run_requires_its_own_environment(tmp_path):
@@ -929,23 +1814,51 @@ def test_scenario_publication_uses_private_evidence_boundary():
 
 
 if __name__ == "__main__":
-    with TemporaryDirectory() as directory:
-        tmp_path = Path(directory)
-        test_published_image_scan_retains_the_selected_child(tmp_path)
-        test_comparison_cli_uses_producer_scan(tmp_path)
-        test_compare_reports_findings_but_blocks_incomplete_coverage()
-        test_comparison_cli_reports_findings_and_blocks_incomplete_evidence(tmp_path)
-        test_qualys_passes_token_over_stdin(tmp_path)
-        test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_path)
-        test_windows_qualys_scanner_uses_process_isolation_without_capturing_output(tmp_path)
-        test_windows_qualys_compares_matching_image_children(tmp_path)
-        test_windows_qualys_requires_immutable_manifest(tmp_path)
-        test_windows_qualys_does_not_remove_existing_scanner_volume(tmp_path)
-        test_windows_qualys_cli_reports_findings_and_blocks_errors(tmp_path)
-        test_comparison_logging_uses_public_fields(tmp_path)
-        test_candidate_workflow_rendering()
-        test_retained_ampls_fixture_is_not_reinitialized()
-        test_network_probe_monitor_isolated_from_preexisting_resources()
-        test_scenario_package_feed_auth_precedes_pip_install()
-        test_pipeline_evidence_jobs_use_build_jobs()
-        test_scenario_publication_uses_private_evidence_boundary()
+    for test in (
+        test_published_image_scan_retains_the_selected_child,
+        test_failed_trivy_scan_removes_raw_secret_evidence,
+        test_comparison_cli_uses_producer_scan,
+        test_trivy_comparison_rejects_native_arm64_evidence,
+        test_qualys_compares_complete_reports_without_negative_records,
+        test_comparison_cli_reports_findings_and_blocks_incomplete_evidence,
+        test_qualys_passes_token_over_stdin,
+        test_qualys_failure_retains_only_safe_diagnostic_categories,
+        test_unmatched_qualys_failure_keeps_only_allowlisted_words,
+        test_aggregate_blocks_missing_coverage_source_images_and_scans,
+        test_aggregate_uses_only_authoritative_attempts,
+        test_scenario_resolves_only_the_producer_manifest,
+        test_linux_qualys_removes_containers_holding_scan_volume_after_failure,
+        test_linux_qualys_rejects_non_amd64_producer,
+        test_windows_qualys_scanner_uses_process_isolation_without_capturing_output,
+        test_windows_qualys_compares_matching_image_children,
+        test_windows_qualys_requires_immutable_manifest,
+        test_windows_qualys_does_not_remove_existing_scanner_volume,
+        test_windows_qualys_cli_reports_findings_and_blocks_errors,
+        test_comparison_logging_uses_public_fields,
+        test_run_scoped_namespaces_preserve_unowned_fixtures,
+        test_scenario_run_requires_its_own_environment,
+    ):
+        with TemporaryDirectory() as directory:
+            test(Path(directory))
+    for test in (
+        test_compare_reports_open_new_and_absent_findings,
+        test_candidate_workflow_rendering,
+        test_mip_false_settings_selects_configprocessing_workflow,
+        test_health_monitor_target_marker_preserves_reference_rules_and_ingestion,
+        test_reference_app_starts_python_before_go,
+        test_retained_ampls_fixture_is_not_reinitialized,
+        test_reused_ampls_runs_private_and_me_proofs,
+        test_network_probe_monitor_cleans_only_legacy_and_run_owned_resources,
+        test_workflow_hold_and_unsettled_cleanup_fail_closed,
+        test_run_suite_failed_settlement_remains_unsettled,
+        test_execute_unsettled_workflow_keeps_hold_and_skips_restoration,
+        test_scenario_package_feed_auth_precedes_pip_install,
+        test_pipeline_evidence_jobs_use_build_jobs,
+        test_scanner_stage_uses_one_linux_amd64_scan_and_keeps_windows,
+        test_scenario_arm64_build_image_requirement_is_retained,
+        test_scenario_publication_uses_private_evidence_boundary,
+    ):
+        test()
+    if os.name == "nt":
+        with TemporaryDirectory() as directory:
+            test_windows_push_and_manifest_recovery(Path(directory))

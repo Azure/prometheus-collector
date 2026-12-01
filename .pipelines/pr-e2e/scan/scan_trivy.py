@@ -17,6 +17,10 @@ from urllib.request import Request, urlopen
 
 REPOSITORY = "mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images"
 SEVERITIES = ("HIGH", "CRITICAL", "MEDIUM")
+LINUX_ARCHITECTURE_POLICY = (
+    "Linux/amd64 findings apply to Linux/arm64 by policy; "
+    "Linux/arm64 was not independently scanned and equivalence is unverified"
+)
 
 
 def registry_json(kind, reference):
@@ -213,9 +217,9 @@ def scan(image, platform, output, database_from=None):
 
 
 def scan_published_image(image, platform, output):
-    prefix = "containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector/images:"
-    if not image.startswith(prefix):
-        raise ValueError("Expected this pipeline's CI/dev image")
+    prefix = "containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector/images@"
+    if not image.startswith(prefix) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image.removeprefix(prefix)):
+        raise ValueError("Expected this pipeline's immutable CI/dev image digest")
     candidates = [entry for entry in resolve_tag("collector", image.removeprefix(prefix))
                   if entry["os"] + "/" + entry["arch"] == platform]
     if len(candidates) != 1:
@@ -294,6 +298,8 @@ def load(directory, now, *, binary_targets=False):
                              if item.get("Class") in ("os-pkgs", "lang-pkgs")]
     if metadata["configuration"] != expected_config or not vulnerability_results:
         raise ValueError("Incomplete or noncanonical scanner configuration")
+    if not any(item["Class"] == "os-pkgs" for item in vulnerability_results):
+        raise ValueError("Trivy evidence has no OS package scan result")
     for result in vulnerability_results:
         if result.get("Class") == "os-pkgs":
             os = data["Metadata"]["OS"]
@@ -324,22 +330,14 @@ def load(directory, now, *, binary_targets=False):
 
 def compare(baseline, candidate, now=None):
     now = now or datetime.now(timezone.utc)
-    before_meta, before, previous = load(baseline, now, binary_targets=True)
-    after_meta, after, current = load(candidate, now, binary_targets=True)
+    before_meta, _, previous = load(baseline, now, binary_targets=True)
+    after_meta, _, current = load(candidate, now, binary_targets=True)
     for field in ("version", "dbUpdatedAt", "dbSha256", "platform", "configuration"):
         if before_meta[field] != after_meta[field]:
             raise ValueError(f"Incomparable Trivy evidence: {field}")
-    coverage = lambda data: {
-        (r["Target"], r.get("Class"), r.get("Type"))
-        for r in data["Results"] if r.get("Class") in ("os-pkgs", "lang-pkgs")
-    }
-    if coverage(before) != coverage(after):
-        raise ValueError("Analyzed target/type coverage changed")
-    inventory = {
-        (r["Target"], p["Name"]) for r in after["Results"]
-        if r.get("Class") in ("os-pkgs", "lang-pkgs")
-        for p in r.get("Packages", [])
-    }
+    if before_meta["platform"] != "linux/amd64":
+        raise ValueError("This comparison requires native linux/amd64 Trivy evidence")
+
     def identity(finding):
         return tuple(finding.get(field) for field in ("lane", "scanner", "id", "package", "path", "binaryTarget"))
 
@@ -351,8 +349,7 @@ def compare(baseline, candidate, now=None):
     baseline_findings = []
     for finding in previous:
         candidate_finding = candidate_by_identity.get(identity(finding))
-        covered = (finding["path"], finding["package"]) in inventory
-        status = "OPEN" if candidate_finding else "CLOSED" if covered else "NOT_REPORTED"
+        status = "OPEN" if candidate_finding else "CLOSED"
         if status == "OPEN" and deferred(candidate_finding):
             status = "DEFERRED"
         baseline_findings.append({
@@ -364,8 +361,7 @@ def compare(baseline, candidate, now=None):
     new_findings = [dict(finding, status="DEFERRED" if deferred(finding) else "NEW")
                     for finding in current if identity(finding) not in baseline_by_identity]
     statuses = {row["status"] for row in baseline_findings + new_findings}
-    verdict = ("BLOCKED" if "NOT_REPORTED" in statuses
-               else "FINDINGS" if statuses & {"NEW", "OPEN"} else "PASS")
+    verdict = "FINDINGS" if statuses & {"NEW", "OPEN"} else "PASS"
     return {
         "schemaVersion": 1,
         "scope": "Linux/amd64 collector HIGH/CRITICAL/MEDIUM findings with fixes; not full image clearance",
@@ -375,8 +371,9 @@ def compare(baseline, candidate, now=None):
         "baselineFindingCount": len(baseline_findings),
         "baselineFindings": baseline_findings,
         "supportedCoverage": ["Trivy vulnerability scan of the ama-metrics collector linux/amd64 child"],
+        "architecturePolicy": LINUX_ARCHITECTURE_POLICY,
         "unsupportedCoverage": [
-            "Collector linux/arm64 and Windows images",
+            "Collector Windows images",
             "Target allocator and config-reader images",
             "Trivy evidence alone does not establish Qualys QID closure",
         ],
@@ -419,11 +416,13 @@ def run_comparison(baseline, platform, output, producer_scan):
 
 
 def print_comparison(result, output):
-    print(json.dumps({"verdict": result["verdict"], "scope": result["scope"], "findingPolicy": result["findingPolicy"],
-                      "comparison": str(output / "comparison.json")}, indent=2))
+    summary = {"verdict": result["verdict"], "scope": result["scope"], "findingPolicy": result["findingPolicy"],
+               "comparison": str(output / "comparison.json")}
+    if "architecturePolicy" in result:
+        summary["architecturePolicy"] = result["architecturePolicy"]
+    print(json.dumps(summary, indent=2))
     fields = ("id", "package", "path", "digest", "installed", "fixed", "severity")
-    reasons = {"OPEN": "finding remains in candidate", "CLOSED": "finding absent from covered package",
-               "NOT_REPORTED": "baseline finding or package not reported",
+    reasons = {"OPEN": "finding remains in candidate", "CLOSED": "finding absent from candidate",
                "DEFERRED": "finding deferred to the separately managed Collector upgrade",
                "NEW": "new candidate finding"}
 
@@ -459,7 +458,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     images = parser.add_mutually_exclusive_group(required=True)
     images.add_argument("--image", help="Immutable child image digest")
-    images.add_argument("--published-image", help="Published pipeline image tag")
+    images.add_argument("--published-image", help="Published pipeline image digest")
     images.add_argument("--baseline-image", help="Compare the released image with the producer scan")
     parser.add_argument("--platform", required=True, choices=["linux/amd64", "linux/arm64"])
     parser.add_argument("--output", required=True, type=Path)

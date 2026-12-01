@@ -6,6 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -13,12 +21,7 @@ import (
 	"github.com/prometheus/client_golang/api"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
-	"io"
-	"net/http"
-	"os"
-	"regexp"
-	"strings"
-	"time"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 /*
@@ -220,21 +223,20 @@ func HasOTLPContext(cluster, runID string) bool {
 	return cluster != "" && runID != ""
 }
 
-// SendOTLP posts one gauge point using the OTLP/HTTP JSON encoding.
+func protoMessage(b []byte, field protowire.Number, msg []byte) []byte {
+	return protowire.AppendBytes(protowire.AppendTag(b, field, protowire.BytesType), msg)
+}
+
+// SendOTLP posts one gauge point as protobuf; MetricsExtension's HTTP receiver rejects JSON.
 func SendOTLP(client *http.Client, endpoint, marker string, now time.Time) error {
-	point := map[string]any{
-		"attributes":   []any{map[string]any{"key": "scenario_run", "value": map[string]any{"stringValue": marker}}},
-		"timeUnixNano": fmt.Sprint(now.UnixNano()),
-		"asDouble":     1,
-	}
-	metric := map[string]any{"name": "otlpapp.intgauge", "gauge": map[string]any{"dataPoints": []any{point}}}
-	body, err := json.Marshal(map[string]any{"resourceMetrics": []any{map[string]any{
-		"scopeMetrics": []any{map[string]any{"metrics": []any{metric}}},
-	}}})
-	if err != nil {
-		return err
-	}
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(body))
+	value := protoMessage(nil, 1, []byte(marker))                                     // AnyValue.string_value
+	attribute := protoMessage(protoMessage(nil, 1, []byte("scenario_run")), 2, value) // KeyValue
+	point := protowire.AppendFixed64(protowire.AppendTag(nil, 3, protowire.Fixed64Type), uint64(now.UnixNano()))
+	point = protowire.AppendFixed64(protowire.AppendTag(point, 4, protowire.Fixed64Type), math.Float64bits(1))
+	point = protoMessage(point, 7, attribute)                                                                // NumberDataPoint
+	metric := protoMessage(protoMessage(nil, 1, []byte("otlpapp.intgauge")), 5, protoMessage(nil, 1, point)) // Metric.gauge
+	body := protoMessage(nil, 1, protoMessage(nil, 2, protoMessage(nil, 2, metric)))                         // Request.resource_metrics.scope_metrics.metrics
+	resp, err := client.Post(endpoint, "application/x-protobuf", bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
@@ -246,18 +248,40 @@ func SendOTLP(client *http.Client, endpoint, marker string, now time.Time) error
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("OTLP HTTP status %d: %s", resp.StatusCode, response)
 	}
-	var result struct {
-		PartialSuccess struct {
-			RejectedDataPoints json.Number `json:"rejectedDataPoints"`
-		} `json:"partialSuccess"`
-	}
-	if err := json.Unmarshal(response, &result); err != nil {
+	partial, err := protoField(response, 1, protowire.BytesType)
+	if err != nil {
 		return err
 	}
-	if rejected := result.PartialSuccess.RejectedDataPoints; rejected != "" && rejected != "0" {
-		return fmt.Errorf("OTLP rejected data points: %s", rejected)
+	rejected, err := protoField(partial, 1, protowire.VarintType)
+	if err != nil {
+		return err
+	}
+	if n, _ := protowire.ConsumeVarint(rejected); n != 0 {
+		return fmt.Errorf("OTLP rejected data points: %d", n)
 	}
 	return nil
+}
+
+func protoField(b []byte, field protowire.Number, typ protowire.Type) ([]byte, error) {
+	var value []byte
+	for len(b) > 0 {
+		num, t, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return nil, protowire.ParseError(n)
+		}
+		m := protowire.ConsumeFieldValue(num, t, b[n:])
+		if m < 0 {
+			return nil, protowire.ParseError(m)
+		}
+		if num == field && t == typ {
+			value = b[n : n+m]
+			if t == protowire.BytesType {
+				value, _ = protowire.ConsumeBytes(value)
+			}
+		}
+		b = b[n+m:]
+	}
+	return value, nil
 }
 
 func ProbeOTLP(client *http.Client, endpoint string, queryClient v1.API, cluster, marker string, started time.Time) error {
