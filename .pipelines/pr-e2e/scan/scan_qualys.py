@@ -101,15 +101,29 @@ def compare(baseline, candidate, baseline_image, candidate_image, windows_releas
     }
 
 
-SAFE_WORD = re.compile(r"[A-Za-z][a-z]{0,15}[:.,;)]?|[A-Z]{2,8}:?|\(?[0-9]{1,3}[:.,)]?|[-=>|#*\[\]]+")
+SAFE_WORDS = frozenset("""
+a abort aborted and at attempt auth authentication authorization bad by cannot certificate code comet complete
+completed connection container could debug denied directory disk dns docker done download downloading empty
+entrypoint error errors exception exit expired fail failed failure fatal file for forbidden found from gateway
+handshake http https image in info internal invalid is key killed limit limited manifest memory missing network
+no not of oidc ok on oom or out panic permission pull pulling qualys rate read refused request requests reset
+resolve response result results retry retrying returned scan scanner scanning sensor server service signal space
+start started starting status such timed timeout tls to token too unable unauthorized unavailable unreachable
+upload volume warn warning was with write x509
+""".split())
 DOCKER_RUN_FAILURES = {125: "docker-run", 126: "entrypoint-not-executable", 127: "entrypoint-not-found"}
 
 
+def safe_word(word):
+    core = word.strip(":.,;()")
+    return core.lower() in SAFE_WORDS or (core.isdigit() and len(core) <= 3)
+
+
 def redacted_tail(text, secret, lines=20):
-    # ponytail: word allowlist, not secret detection; JWTs, URLs, paths, IDs and mixed-case strings become *.
+    # Fixed vocabulary, not secret detection: every word outside SAFE_WORDS or a status code becomes *.
     text = text.replace(secret, "*") if secret else text
     kept = [line for line in text.splitlines() if line.strip()][-lines:]
-    return [" ".join(word if SAFE_WORD.fullmatch(word) else "*" for word in line.split()[:40]) for line in kept]
+    return [" ".join(word if safe_word(word) else "*" for word in line.split()[:40]) for line in kept]
 
 
 def oidc_token():

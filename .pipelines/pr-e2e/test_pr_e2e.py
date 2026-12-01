@@ -459,12 +459,13 @@ def test_qualys_failure_retains_only_safe_diagnostic_categories(tmp_path, capsys
 
 def test_unmatched_qualys_failure_keeps_only_allowlisted_words(tmp_path):
     token = "eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl"
-    leaks = ["eyJhbGciOi", "https://qualys.example/api?sig=AbC123", "/comet/private", "HfQkZrTbWx"]
+    leaks = ["eyJhbGciOi", "https://qualys.example/api?sig=AbC123", "/comet/private", "HfQkZrTbWx", "hunter", "ACMEPASS"]
 
     def fake_run(command, **kwargs):
         if command[:2] == ["docker", "run"]:
             kwargs["stdout"].write(f"INFO: Starting scan {token}\n"
-                                   f"ERROR: request to {leaks[1]} returned 503 for {leaks[2]} key {leaks[3]}\n")
+                                   f"ERROR: request to {leaks[1]} returned 503 for {leaks[2]} key {leaks[3]}\n"
+                                   f"password {leaks[4]} secret {leaks[5]}\n")
             return SimpleNamespace(returncode=255)
         return SimpleNamespace(returncode=0, stdout="linux/amd64")
 
@@ -474,11 +475,11 @@ def test_unmatched_qualys_failure_keeps_only_allowlisted_words(tmp_path):
         try:
             scan_qualys.scan("repo@sha256:" + "a" * 64, evidence, "volume")
         except ValueError as error:
-            assert "source: scanner, 2 output lines" in str(error)
+            assert "source: scanner, 3 output lines" in str(error)
         else:
             raise AssertionError("Scanner error was accepted")
     metadata = json.loads((evidence / "metadata.json").read_text())
-    assert metadata["redactedTail"] == ["INFO: Starting scan *", "ERROR: request to * returned 503 for * key *"]
+    assert metadata["redactedTail"] == ["INFO: Starting scan *", "ERROR: request to * returned 503 for * key *", "* * * *"]
     assert not any(leak in json.dumps(metadata) for leak in [token, *leaks])
 
 
