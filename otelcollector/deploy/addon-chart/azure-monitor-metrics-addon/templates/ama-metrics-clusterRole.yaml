@@ -59,7 +59,9 @@ rules:
     - servicemonitors
     - podmonitors
     verbs:
-    - '*'
+    - get
+    - list
+    - watch
   - apiGroups:
     - discovery.k8s.io
     resources:

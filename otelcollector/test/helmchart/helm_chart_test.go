@@ -92,6 +92,84 @@ func TestHPALookupCompatibility(t *testing.T) {
 	}
 }
 
+func TestMonitorReadOnlyRBAC(t *testing.T) {
+	for _, version := range []string{"1.36.0", "1.37.1"} {
+		for _, tt := range []struct {
+			name            string
+			resourceID      string
+			targetAllocator bool
+			arcOperator     bool
+			wantMonitors    bool
+		}{
+			{name: "AKS target allocator", resourceID: "/subscriptions/test/providers/Microsoft.ContainerService/managedClusters/test", targetAllocator: true, wantMonitors: true},
+			{name: "AKS operator without target allocator", resourceID: "/subscriptions/test/providers/Microsoft.ContainerService/managedClusters/test", wantMonitors: true},
+			{name: "Arc operator", targetAllocator: true, arcOperator: true, wantMonitors: true},
+			{name: "Arc target allocator only", targetAllocator: true, wantMonitors: true},
+			{name: "Arc monitors disabled", arcOperator: true},
+		} {
+			t.Run(version+"/"+tt.name, func(t *testing.T) {
+				chart := t.TempDir()
+				if err := os.Mkdir(filepath.Join(chart, "templates"), 0700); err != nil {
+					t.Fatal(err)
+				}
+				for _, name := range []string{"_arc-extension-helpers.tpl", "ama-metrics-clusterRole.yaml"} {
+					data, err := os.ReadFile(filepath.Join(chartDirectory(), "templates", name))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(chart, "templates", name), data, 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := os.WriteFile(filepath.Join(chart, "Chart.yaml"), []byte("apiVersion: v2\nname: chart-regression-tests\nversion: 0.1.0\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command("helm", "template", "ama-metrics", chart,
+					"--values", filepath.Join(chartDirectory(), "values-template.yaml"),
+					"--set", "global.commonGlobals.Versions.Kubernetes="+version,
+					"--set", "global.commonGlobals.Customer.AzureResourceID="+tt.resourceID,
+					"--set", fmt.Sprintf("AzureMonitorMetrics.TargetAllocatorEnabled=%t", tt.targetAllocator),
+					"--set", fmt.Sprintf("AzureMonitorMetrics.ArcEnableOperator=%t", tt.arcOperator))
+				rendered, err := cmd.CombinedOutput()
+				if err != nil {
+					t.Fatalf("helm template: %v\n%s", err, rendered)
+				}
+				var role struct {
+					Rules []struct {
+						APIGroups []string `json:"apiGroups"`
+						Resources []string `json:"resources"`
+						Verbs     []string `json:"verbs"`
+					} `json:"rules"`
+				}
+				if err := yaml.Unmarshal(rendered, &role); err != nil {
+					t.Fatal(err)
+				}
+				for _, resource := range []string{"servicemonitors", "podmonitors"} {
+					matches := 0
+					for _, rule := range role.Rules {
+						if !slices.Contains(rule.APIGroups, "azmonitoring.coreos.com") || !slices.Contains(rule.Resources, resource) {
+							continue
+						}
+						matches++
+						verbs := slices.Clone(rule.Verbs)
+						slices.Sort(verbs)
+						if !slices.Equal(verbs, []string{"get", "list", "watch"}) {
+							t.Errorf("%s verbs = %q, want get/list/watch only", resource, rule.Verbs)
+						}
+					}
+					wantMatches := 0
+					if tt.wantMonitors {
+						wantMatches = 1
+					}
+					if matches != wantMatches {
+						t.Errorf("%s rules = %d, want %d", resource, matches, wantMatches)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestKSMArguments(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
