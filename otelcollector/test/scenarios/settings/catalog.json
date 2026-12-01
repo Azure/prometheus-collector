@@ -481,7 +481,7 @@
     {
       "id": "global-labels-error",
       "workflow": "testkube-config-test-global-ext-labels-error-crs.yaml",
-      "description": "Existing ConfigTests global-ext-labels-error scenario; reuses its exact workflow labels and fixtures.",
+      "description": "Existing ConfigTests global-ext-labels-error scenario; also applies the node error configmaps that ConfigTests inherits from its preceding custom-configmap-error step.",
       "platforms": [
         "linux",
         "windows"
@@ -493,7 +493,9 @@
       },
       "configmaps": [
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on.yaml",
-        "../../../test-cluster-yamls/configmaps/global-settings/ama-metrics-prometheus-config-configmap-with-global-error.yaml"
+        "../../../test-cluster-yamls/configmaps/global-settings/ama-metrics-prometheus-config-configmap-with-global-error.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map-node/ama-metrics-prometheus-config-node-configmap-errors.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map-win/ama-metrics-prometheus-config-node-windows-configmap-errors.yaml"
       ],
       "customResources": [],
       "addonParams": {},

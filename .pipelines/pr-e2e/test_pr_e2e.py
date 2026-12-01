@@ -978,6 +978,17 @@ def test_retained_ampls_fixture_is_not_reinitialized():
             "metrics.enabled=false" in call[-1] for call in calls)
 
 
+def test_error_config_variants_apply_node_error_configmaps():
+    settings = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "settings"
+    variants, _ = runpy.run_path(str(settings.parent / "run-scenario.py"))["catalog"](settings)
+    for variant in variants.values():
+        if "config-processing-common-with-error-config-maps" in variant["ginkgoLabels"]:
+            names = {Path(path).name for path in variant["configmaps"]}
+            assert "ama-metrics-prometheus-config-node-configmap-errors.yaml" in names, variant["id"]
+            if "windows" in variant["platforms"]:
+                assert "ama-metrics-prometheus-config-node-windows-configmap-errors.yaml" in names, variant["id"]
+
+
 def test_network_probe_monitor_isolated_from_preexisting_resources():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     module = runpy.run_path(str(script))
@@ -1213,6 +1224,7 @@ if __name__ == "__main__":
         test_comparison_logging_uses_public_fields(tmp_path)
         test_candidate_workflow_rendering()
         test_retained_ampls_fixture_is_not_reinitialized()
+        test_error_config_variants_apply_node_error_configmaps()
         test_network_probe_monitor_isolated_from_preexisting_resources()
         test_scenario_package_feed_auth_precedes_pip_install()
         test_pipeline_evidence_jobs_use_build_jobs()
