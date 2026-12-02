@@ -1,0 +1,137 @@
+const {execFileSync} = require('node:child_process');
+
+// CODEOWNERS' Azure/prometheus-collector-devs; update when team membership changes.
+const reviewers = [
+  'bragi92', 'gracewehner', 'joby-thomas', 'mthompson83',
+  'rashmichandrashekar', 'suyadav1', 'vishiy', 'zanejohnson-azure',
+];
+const notifiedLabel = 'sre-review-sla-notified';
+const isAgent = pr => /^(sre-agent|sre)\//.test(pr.head.ref)
+  && pr.head.repo?.full_name === pr.base.repo.full_name;
+const humanReview = review => review.user.type !== 'Bot'
+  && ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED'].includes(review.state);
+
+function chooseReviewer(history, author) {
+  const last = history.filter(event => reviewers.includes(event.requested_reviewer?.login))
+    .sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id - b.id).at(-1);
+  const start = (reviewers.indexOf(last?.requested_reviewer.login) + 1) % reviewers.length;
+  return [...reviewers.slice(start), ...reviewers.slice(0, start)].find(name => name !== author);
+}
+
+function overdue(pr, events, reviews, now) {
+  if (pr.draft || pr.labels.some(label => label.name === notifiedLabel)) return [];
+  return pr.requested_reviewers.filter(user => reviewers.includes(user.login)).flatMap(user => {
+    const request = events.filter(event => event.event === 'review_requested'
+      && event.requested_reviewer?.login === user.login).at(-1);
+    if (!request || now - Date.parse(request.created_at) < 24 * 60 * 60 * 1000
+      || reviews.some(review => humanReview(review) && review.user.login !== pr.user.login
+        && Date.parse(review.submitted_at) >= Date.parse(request.created_at))) return [];
+    return [user.login];
+  });
+}
+
+function message(pr, names) {
+  return `Hardening PR #${pr.number} is awaiting review more than 24 hours after assignment.\n`
+    + `Reviewers: ${names.map(name => `@${name}`).join(', ')}\n${pr.html_url}`;
+}
+
+async function run({api, notify, dryRun, now = Date.now(), log = console.log}) {
+  // ponytail: serialize the hourly sweep; GitHub review requests are the rotation state.
+  const prs = (await api('GET', '/pulls?state=all&per_page=100')).filter(isAgent);
+  const history = [];
+  const timelines = new Map();
+  for (const pr of prs) {
+    const events = await api('GET', `/issues/${pr.number}/timeline?per_page=100`);
+    timelines.set(pr.number, events);
+    history.push(...events.filter(event => event.event === 'review_requested'));
+  }
+  for (const pr of prs.filter(pr => pr.state === 'open' && !pr.draft)
+    .sort((a, b) => a.number - b.number)) {
+    const reviews = await api('GET', `/pulls/${pr.number}/reviews?per_page=100`);
+    if (reviews.some(review => humanReview(review) && review.user.login !== pr.user.login)) {
+      log(`#${pr.number}: already reviewed`);
+      continue;
+    }
+    if (!pr.requested_reviewers.some(user => reviewers.includes(user.login))) {
+      const checks = await api('GET', `/commits/${pr.head.sha}/check-runs?per_page=100`);
+      const status = await api('GET', `/commits/${pr.head.sha}/status`);
+      if ((!checks.length && !status.statuses.length)
+        || checks.some(check => !['success', 'neutral', 'skipped'].includes(check.conclusion))
+        || (status.statuses.length && status.state !== 'success')) {
+        log(`#${pr.number}: waiting for successful checks`);
+        continue;
+      }
+      const reviewer = chooseReviewer(history, pr.user.login);
+      log(`#${pr.number}: ${dryRun ? 'would request' : 'requesting'} review from @${reviewer}`);
+      if (!dryRun) await api('POST', `/pulls/${pr.number}/requested_reviewers`, {reviewers: [reviewer]});
+      history.push({event: 'review_requested', created_at: new Date(now).toISOString(),
+        requested_reviewer: {login: reviewer}});
+      continue;
+    }
+    const names = overdue(pr, timelines.get(pr.number), reviews, now);
+    if (!names.length) {
+      log(`#${pr.number}: no overdue review`);
+      continue;
+    }
+    const text = message(pr, names);
+    log(`${dryRun ? 'Would ping' : 'Overdue'}: ${text}`);
+    if (!dryRun && await notify(text)) {
+      await api('POST', `/issues/${pr.number}/labels`, {labels: [notifiedLabel]});
+    }
+  }
+}
+
+async function main() {
+  const repo = process.env.GITHUB_REPOSITORY;
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) throw new Error('GITHUB_REPOSITORY is required');
+  const api = async (method, path, body) => {
+    const args = ['api', '--method', method, `repos/${repo}${path}`];
+    if (body) args.push('--input', '-');
+    else if (path.startsWith('/pulls?')) args.push('--paginate', '--jq',
+      '[.[] | select(.head.ref | test("^(sre-agent|sre)/"))] | @json');
+    else args.push('--paginate', '--slurp');
+    const output = execFileSync('gh', args, {
+      input: body ? JSON.stringify(body) : undefined, encoding: 'utf8',
+    });
+    if (path.startsWith('/pulls?')) return output.trim().split('\n').flatMap(line => JSON.parse(line));
+    const result = JSON.parse(output);
+    if (body) return result;
+    if (path.includes('/check-runs?')) return result.flatMap(page => page.check_runs);
+    return Array.isArray(result[0]) ? result.flat() : result[0];
+  };
+  await run({api, dryRun: !process.argv.includes('--apply'), notify: async text => {
+    const webhook = process.env.SRE_REVIEW_TEAMS_WEBHOOK;
+    if (!webhook) {
+      console.log('Teams webhook not configured; skipping notification.');
+      return false;
+    }
+    const labels = await api('GET', '/labels?per_page=100');
+    if (!labels.some(label => label.name === notifiedLabel)) {
+      await api('POST', '/labels', {name: notifiedLabel, color: 'fbca04',
+        description: 'Initial hardening review SLA reminder delivered to Teams'});
+    }
+    let response;
+    try {
+      response = await fetch(webhook, {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({type: 'message', attachments: [{
+          contentType: 'application/vnd.microsoft.card.adaptive', contentUrl: null,
+          content: {type: 'AdaptiveCard', version: '1.2',
+            $schema: 'http://adaptivecards.io/schemas/adaptive-card.json',
+            body: [{type: 'TextBlock', text, wrap: true}]},
+        }]}),
+        signal: AbortSignal.timeout(30000),
+      });
+    } catch {
+      throw new Error('Teams webhook request failed; URL omitted to protect the secret');
+    }
+    if (!response.ok) throw new Error(`Teams webhook returned HTTP ${response.status}`);
+    return true;
+  }});
+}
+
+module.exports = {reviewers, chooseReviewer, overdue, message, run};
+if (require.main === module) main().catch(error => {
+  console.error(error.message);
+  process.exitCode = 1;
+});

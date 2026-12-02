@@ -1,0 +1,36 @@
+name: SRE hardening review
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Assign reviewers and send overdue Teams notifications
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+  statuses: read
+
+concurrency:
+  group: sre-review
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - run: node --test .github/scripts/sre-review.test.js
+      - run: node .github/scripts/sre-review.js ${{ (github.event_name == 'schedule' || inputs.apply) && '--apply' || '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SRE_REVIEW_TEAMS_WEBHOOK: ${{ secrets.SRE_REVIEW_TEAMS_WEBHOOK }}
