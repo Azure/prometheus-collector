@@ -208,7 +208,7 @@ steps:
       flock -w 780 "$SCENARIO_TOOLS/.scenario-active.lock" \
         bash -c ': > "$1"' _ "$SCENARIO_TOOLS/.scenario-closed" || {
         : > "$SCENARIO_TOOLS/.scenario-closed"
-        echo "Scenario runner did not stop; fencing private ingress" >&2
+        echo "Scenario runner did not stop; retaining private files" >&2
         exit 1
       }
     fi
@@ -217,28 +217,6 @@ steps:
   condition: always()
   env:
     SCENARIO_TOOLS: $(scenarioTools)
-
-- task: AzureCLI@2
-  displayName: "Always revoke temporary private API ingress and SSH key"
-  condition: always()
-  inputs:
-    azureSubscription: ${{ parameters.azureSubscription }}
-    scriptType: bash
-    scriptLocation: inlineScript
-    inlineScript: |
-      set -euo pipefail
-      [[ -f "$SCENARIO_EVIDENCE/ownership.json" ]] || exit 0
-      subscription="$(az account show --query id -o tsv)"
-      [[ -n "$subscription" ]] || { echo "Azure service connection has no active subscription" >&2; exit 1; }
-      fence=()
-      if [[ "${SCENARIO_CLEANUP_READY:-false}" != true ]]; then fence+=(--fence-live-runner); fi
-      "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/run-scenario.py" close-private-api \
-        --scenario "$SCENARIO" --subscription "$subscription" --evidence "$SCENARIO_EVIDENCE" "${fence[@]}"
-  env:
-    SCENARIO_EVIDENCE: $(scenarioEvidence)
-    SCENARIO: ${{ parameters.scenario }}
-    PYTHON: $(scenarioPython)/bin/python
-    SCENARIO_CLEANUP_READY: $(scenarioCleanupReady)
 
 - bash: |
     set -euo pipefail

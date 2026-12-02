@@ -53,8 +53,11 @@ stage IDs and must match the runnable rows in `matrix.json`.
    Long-running scenario tasks refresh their workload-identity session. Azure CLI
    commands use temporary profile snapshots, and refresh restores the selected subscription.
    A single Azure CLI command can still fail if it outlives its initial credentials.
-   After cancellation, private cleanup waits for the runner. On timeout it
-   attempts owner-scoped ingress fencing and retains the private files.
+   Private and AMPLS scenarios require pre-existing protected fixtures; private
+   scenarios also require direct private API access.
+   They do not open SSH ingress. Until VNet agents are available, they fail if
+   the pipeline agent cannot reach the cluster. After cancellation, cleanup waits
+   for the runner and retains private files if it does not stop.
    Network probe ServiceMonitors use per-run names; cleanup removes the legacy
    fixed-name test monitor and the monitor created by that execution.
    Published scenario artifacts contain sanitized JSON/XML only; raw YAML,

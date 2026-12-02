@@ -31,7 +31,7 @@ param proxyCustomCa bool = false
 param proxyBootstrapOnly bool = false
 param proxyTrustCertificate string = ''
 param noProxy string[] = []
-@description('Initial public key for owned proxy/orchestrator VMs; NSGs deny inbound SSH by default.')
+@description('Initial public key for the owned proxy VM; inbound SSH is denied by default.')
 param proxyAdminSshPublicKey string = ''
 @description('Optional DNS servers reachable from the owned VNet; caller owns forwarding of private zones.')
 param dnsServers string[] = []
@@ -88,7 +88,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   properties: {
     addressSpace: { addressPrefixes: ['10.224.0.0/12'] }
     dhcpOptions: { dnsServers: dnsServers }
-    subnets: [
+    subnets: concat([
       {
         name: 'nodes'
         properties: {
@@ -122,24 +122,23 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
           defaultOutboundAccess: false
         }
       }
-    ]
+    ], effectivePrivateApi ? [{
+      name: 'pipeline-agents'
+      properties: {
+        addressPrefix: '10.228.0.0/27'
+        defaultOutboundAccess: false
+        natGateway: proxyEnabled ? { id: proxyNat!.id } : null
+        delegations: [{
+          name: '0'
+          properties: { serviceName: 'Microsoft.DevOpsInfrastructure/pools' }
+        }]
+      }
+    }] : [])
   }
 }
 var nodeSubnetId = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, 'nodes')
 var endpointSubnetId = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, 'endpoints')
 var proxySubnetId = resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, 'proxy')
-
-module orchestrator 'orchestrator.bicep' = if (effectivePrivateApi) {
-  name: '${clusterName}-orchestrator'
-  params: {
-    name: '${clusterName}-runner'
-    location: location
-    tags: tags
-    subnetId: resourceId('Microsoft.Network/virtualNetworks/subnets', vnet.name, 'orchestrator')
-    adminSshPublicKey: proxyAdminSshPublicKey
-  }
-  dependsOn: [guards]
-}
 
 resource proxyIp 'Microsoft.Network/publicIPAddresses@2024-05-01' = if (proxyEnabled) {
   name: '${clusterName}-proxy-egress'
@@ -155,75 +154,11 @@ resource proxyNat 'Microsoft.Network/natGateways@2024-05-01' = if (proxyEnabled)
   sku: { name: 'Standard' }
   properties: { publicIpAddresses: [{ id: proxyIp!.id }] }
 }
-resource proxyNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (proxyEnabled) {
+resource proxyNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' existing = if (proxyEnabled) {
   name: '${clusterName}-proxy-nsg'
-  location: location
-  tags: tags
-  properties: {
-    securityRules: [
-      {
-        name: 'AllowNodesProxy'
-        properties: {
-          priority: 100
-          access: 'Allow'
-          direction: 'Inbound'
-          protocol: 'Tcp'
-          sourceAddressPrefix: '10.224.0.0/16'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '10.226.0.4'
-          destinationPortRange: '3128'
-        }
-      }
-      {
-        name: 'DenyOtherInbound'
-        properties: {
-          priority: 200
-          access: 'Deny'
-          direction: 'Inbound'
-          protocol: '*'
-          sourceAddressPrefix: '*'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '*'
-          destinationPortRange: '*'
-        }
-      }
-    ]
-  }
 }
-resource nodeEgressNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (proxyEnabled) {
+resource nodeEgressNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' existing = if (proxyEnabled) {
   name: '${clusterName}-node-egress-nsg'
-  location: location
-  tags: tags
-  properties: {
-    securityRules: [
-      {
-        name: 'AllowOwnedNetwork'
-        properties: {
-          priority: 100
-          access: 'Allow'
-          direction: 'Outbound'
-          protocol: '*'
-          sourceAddressPrefix: '*'
-          sourcePortRange: '*'
-          destinationAddressPrefix: '10.224.0.0/12'
-          destinationPortRange: '*'
-        }
-      }
-      {
-        name: 'DenyDirectWeb'
-        properties: {
-          priority: 200
-          access: 'Deny'
-          direction: 'Outbound'
-          protocol: 'Tcp'
-          sourceAddressPrefix: '*'
-          sourcePortRange: '*'
-          destinationAddressPrefix: 'Internet'
-          destinationPortRanges: ['80', '443']
-        }
-      }
-    ]
-  }
 }
 
 module proxyHost 'proxy.bicep' = if (proxyEnabled) {
@@ -568,9 +503,6 @@ output oidcIssuerUrl string = workloadIdentityEnabled && !proxyBootstrapOnly ? c
 output workloadIdentityEnabled bool = workloadIdentityEnabled
 output resourceTags object = tags
 output privateApiEnabled bool = effectivePrivateApi
-output orchestratorVmName string = effectivePrivateApi ? orchestrator!.outputs.vmName : ''
-output orchestratorNsgName string = effectivePrivateApi ? orchestrator!.outputs.nsgName : ''
-output orchestratorPublicIp string = effectivePrivateApi ? orchestrator!.outputs.publicIp : ''
 output proxyVmId string = proxyEnabled ? proxyHost!.outputs.vmId : ''
 output proxyVmName string = proxyEnabled ? proxyHost!.outputs.vmName : ''
 output proxyEndpoint string = proxyEnabled ? proxyHost!.outputs.endpoint : ''

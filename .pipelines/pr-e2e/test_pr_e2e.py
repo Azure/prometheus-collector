@@ -1847,7 +1847,7 @@ def test_reused_ampls_runs_private_and_me_proofs():
             "label_filter": lambda *_: "",
             "preflight": lambda *_: {"existing": True, "expectedPools": [], "kubernetesVersion": "1.30.0"},
             "image_mapping": lambda *_: ([], {}), "prepare_testkube": lambda *_: (None, None, None),
-            "deployment_env": lambda *_args, **_kwargs: {}, "private_api": lambda *_: nullcontext(),
+            "deployment_env": lambda *_args, **_kwargs: {}, "verify_private_api": lambda *_: None,
             "bootstrap_testkube": lambda *_args, **_kwargs: {
                 "agentPoolProfiles": [], "azureMonitorProfile": {"metrics": {"enabled": managed_enabled}}},
             "verify_pool_inventory": lambda *_: [], "snapshot": lambda *_: {},
@@ -2571,8 +2571,6 @@ def test_scenario_azure_cli_refresh_stops_on_exit_and_cancel(tmp_path):
                                "azure-template-scenario.yml").read_text(encoding="utf-8"))
     runner = next(step for step in template["steps"] if step.get("displayName") ==
                   "Run authenticated scenario through existing TestKube harness")
-    cleanup = next(step for step in template["steps"] if step.get("displayName") ==
-                   "Always revoke temporary private API ingress and SSH key")
     tools = tmp_path / "tools"
     tools.mkdir()
     wrapper = tools / "az"
@@ -2589,12 +2587,6 @@ def test_scenario_azure_cli_refresh_stops_on_exit_and_cancel(tmp_path):
     fake_python = tmp_path / "python"
     fake_python.write_text("#!/usr/bin/env bash\n"
                            "if [[ ${1-} == -c ]]; then echo test-run; exit; fi\n"
-                           "if [[ ${3-} == close-private-api ]]; then\n"
-                           "  if [[ \" $* \" == *\" --fence-live-runner \"* ]]; then "
-                           "touch \"$EMERGENCY_FENCED\"; exit 0; fi\n"
-                           "  [[ -e \"$RUNNER_STOPPED\" ]]\n"
-                           "  exit $?\n"
-                           "fi\n"
                            "trap 'sleep 2; [[ -e \"$PRIVATE_ROOT/kubeconfig\" ]] || "
                            "touch \"$CLEANUP_RACED\"; touch \"$RUNNER_STOPPED\"; exit 143' TERM\n"
                            "touch \"$RUNNER_READY\"\n"
@@ -2621,8 +2613,6 @@ def test_scenario_azure_cli_refresh_stops_on_exit_and_cancel(tmp_path):
                "SCENARIO": "acns", "PYTHON": str(fake_python),
                "BUILD_SOURCESDIRECTORY": str(tmp_path), "RUNNER_READY": str(ready),
                "RUNNER_STOPPED": str(stopped), "CLEANUP_RACED": str(raced),
-               "EMERGENCY_FENCED": str(tmp_path / "emergency-fenced"),
-               "SCENARIO_CLEANUP_READY": "true",
                "PRIVATE_ROOT": str(private_root), "CANCEL_RUN": "yes" if cancel else "no"}
         subprocess.run([str(wrapper), "login", "--federated-token", assertion], env=env, check=True)
         command = ([sys.executable, "-c",
@@ -2649,8 +2639,6 @@ def test_scenario_azure_cli_refresh_stops_on_exit_and_cancel(tmp_path):
                 for step in template["steps"][first:last]:
                     if "bash" in step:
                         script = step["bash"]
-                    elif step is cleanup:
-                        script = step["inputs"]["inlineScript"]
                     else:
                         continue
                     cleanup_results.append(subprocess.run(
@@ -2687,14 +2675,9 @@ def test_scenario_azure_cli_refresh_stops_on_exit_and_cancel(tmp_path):
         env={**env, "PATH": str(failure_tools) + os.pathsep + env["PATH"]},
         capture_output=True, text=True, timeout=10,
     )
-    assert blocked.returncode != 0 and "fencing private ingress" in blocked.stderr
+    assert blocked.returncode != 0 and "retaining private files" in blocked.stderr
     assert "variable=scenarioCleanupReady]true" not in blocked.stdout
     assert (tools / ".scenario-closed").exists()
-    assert cleanup["condition"] == "always()"
-    subprocess.run(["bash", "-c", cleanup["inputs"]["inlineScript"]],
-                   env={**env, "AZURE_CONFIG_DIR": str(cleanup_profile),
-                        "SCENARIO_CLEANUP_READY": "false"}, check=True)
-    assert Path(env["EMERGENCY_FENCED"]).exists(), "cleanup did not fence the still-running scenario"
     for name in ("Always remove private scenario kubeconfig", "Always remove private scenario evidence"):
         step = next(step for step in template["steps"] if step.get("displayName") == name)
         assert "variables.scenarioCleanupReady" in step["condition"]

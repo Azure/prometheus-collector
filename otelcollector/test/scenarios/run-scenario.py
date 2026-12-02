@@ -4,8 +4,8 @@
 import argparse
 import base64
 import copy
-from contextlib import contextmanager, ExitStack, nullcontext
-from datetime import datetime, timedelta, timezone
+from contextlib import contextmanager, ExitStack
+from datetime import datetime, timezone
 from functools import cache
 import hashlib
 import inspect
@@ -601,7 +601,8 @@ class Host:
                                   "--kubeconfig", str(self.kubeconfig), *args], **kwargs)
 
     def remove_kubeconfig(self):
-        self.kubeconfig.unlink(missing_ok=True)
+        if not getattr(self, "workflow_unsettled", False):
+            self.kubeconfig.unlink(missing_ok=True)
 
     def sre_read_assignment(self, scope, role):
         assignments = self.az("role", "assignment", "list", "--assignee-object-id", SRE_PRINCIPAL,
@@ -738,6 +739,8 @@ class Host:
         name, owner = persistent_identity(self.scenario["id"])
         existing = self.persistent_state(env, expected_pools)
         if existing:
+            if {"private-api", "ampls"} & set(self.scenario["clusterFeatures"]):
+                self.protect_private_host()
             if principal_type == "ServicePrincipal":
                 self.wait_for_rbac(principal, retained=True)
             self.grant_sre_read()
@@ -755,6 +758,8 @@ class Host:
                 "scenario": self.scenario["id"], "location": self.args.location,
             })
             return existing
+        if {"private-api", "ampls"} & set(self.scenario["clusterFeatures"]):
+            raise RuntimeError("Private or AMPLS scenario requires an existing protected fixture")
         if "secrets-watch-enforcement" in self.scenario["clusterFeatures"]:
             raise ValueError("The retained secret-watch cluster is missing; refusing to recreate it")
         if getattr(self.args, "admitted_existing", False):
@@ -776,15 +781,6 @@ class Host:
             if any(row.get("properties", {}).get("provisioningState") not in ("Succeeded", "Failed", "Canceled")
                    for row in deployments):
                 raise ValueError("A deployment is still active; refusing concurrent provisioning")
-            if "private-api" in self.scenario["clusterFeatures"]:
-                # VM creation keys are immutable; tunnel authentication still uses a fresh per-run key.
-                vms = self.az("vm", "list", "--resource-group", name, json_output=True)
-                if vms:
-                    keys = {key["keyData"] for vm in vms
-                            for key in vm["osProfile"]["linuxConfiguration"]["ssh"]["publicKeys"]}
-                    if len(keys) != 1:
-                        raise ValueError("Retained private VMs must have one matching initial public key")
-                    env = dict(env, SCENARIO_PROXY_SSH_PUBLIC_KEY=keys.pop())
         if principal_type == "ServicePrincipal":
             self.wait_for_rbac(principal)
         self.grant_sre_read()
@@ -859,8 +855,7 @@ class Host:
         locks = self.az("lock", "list", "--resource-group", group, json_output=True)
         if not any(row.get("level") == "CanNotDelete" and row.get("name") == "scenario-retain"
                    for row in locks):
-            self.az("lock", "create", "--resource-group", group, "--name", "scenario-retain",
-                    "--lock-type", "CanNotDelete", "--notes", "Retained ama-metrics scenario; no expiry")
+            raise RuntimeError("Private scenario deletion protection is missing")
         observed = self.az("lock", "show", "--resource-group", group, "--name", "scenario-retain",
                            json_output=True)
         if observed.get("level") != "CanNotDelete":
@@ -1264,13 +1259,6 @@ while ($true) {
         finally:
             self.remove_kubeconfig()
 
-def agent_prefix(value):
-    address = ipaddress.ip_address(value.strip())
-    if address.version != 4 or not address.is_global:
-        raise ValueError("Private API ingress requires the current agent's public IPv4 /32")
-    return str(address) + "/32"
-
-
 def vm_script(host, name, script):
     response = host.az(
         "vm", "run-command", "invoke", "--resource-group", host.receipt["resourceGroup"],
@@ -1292,198 +1280,7 @@ def vm_script(host, name, script):
     return json.loads(values[0])
 
 
-def tunnel_lease(run_id, claim_until=None, root="/var/lib/scenario-tunnel"):
-    """Serialize shared tunnel key and NSG rule operations on the VM."""
-    run_id = str(uuid.UUID(run_id))
-    # Keep error cursors open before writes; reopening for syncfs can miss earlier writeback errors.
-    script = f"""exec 7<"$(dirname {root})"
-install -d -m 700 {root}
-exec 9>{root}/lock
-flock -w 120 9
-flush_state() {{
-  python3 -c 'import ctypes, os, sys
-libc = ctypes.CDLL(None, use_errno=True)
-for fd in map(int, sys.argv[1:]):
-    if libc.syncfs(fd) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))' "$@"
-}}
-tunnel_sessions_status() {{
-  if id scenario-tunnel >/dev/null 2>&1; then
-    process_status=0
-    pgrep -u scenario-tunnel >/dev/null 2>&1 || process_status=$?
-    if [ "$process_status" -eq 0 ]; then return 0; fi
-    if [ "$process_status" -ne 1 ]; then return 2; fi
-  elif [ "$1" = required ]; then
-    if [ ! -e {root}/account-not-created ] || [ -e /home/scenario-tunnel ]; then return 2; fi
-    account_status=0
-    getent passwd scenario-tunnel >/dev/null 2>&1 || account_status=$?
-    if [ "$account_status" -ne 2 ]; then return 2; fi
-  fi
-  connections=$(ss -Htn state connected exclude time-wait '( sport = :22 )') || return 2
-  if [ -n "$connections" ]; then return 0; fi
-  return 1
-}}
-OWNER= UNTIL=0
-if [ -s {root}/lease ]; then read -r OWNER UNTIL < {root}/lease; fi
-case "$UNTIL" in ''|*[!0-9]*) echo 'Corrupt private API tunnel lease' >&2; exit 1;; esac
-"""
-    if claim_until is None:
-        return script + f"""if [ "$OWNER" != '{run_id}' ]; then
-  printf '%s\\n' '{run_id}' >> {root}/revoked
-  flush_state 7 9
-  printf 'SCENARIO_RESULT={{"owned":false}}\\n'; exit 0
-fi
-"""
-    # A claim delayed past its own cleanup must not install a key nobody will remove.
-    return script + f"""if [ -e {root}/revoked ] && grep -qxF '{run_id}' {root}/revoked; then
-  printf 'SCENARIO_RESULT={{"leaseOwner":"revoked","leaseUntil":0}}\\n'; exit 0
-fi
-if [ -e {root}/pending ]; then
-  printf 'SCENARIO_RESULT={{"leaseOwner":"unsettled","leaseUntil":0}}\\n'; exit 0
-fi
-if [ -n "$OWNER" ] && [ "$OWNER" != '{run_id}' ]; then
-  printf 'SCENARIO_RESULT={{"leaseOwner":"%s","leaseUntil":%s}}\\n' "$OWNER" "$UNTIL"; exit 0
-fi
-session_status=0
-tunnel_sessions_status optional || session_status=$?
-if [ "$session_status" -ne 1 ]; then
-  printf 'SCENARIO_RESULT={{"leaseOwner":"unsettled","leaseUntil":0}}\\n'; exit 0
-fi
-rm -f {root}/account-not-created
-printf '%s %s\\n' '{run_id}' '{int(claim_until)}' > {root}/lease.tmp
-mv {root}/lease.tmp {root}/lease
-flush_state 7 9
-"""
-
-
-def set_private_api_rule(host, nsg, access, prefixes, *, emergency=False):
-    name = "EmergencyPipelineDeny" if emergency else "ActivePipelineTunnel"
-    priority = 100 if emergency else 110
-    group = host.receipt["resourceGroup"]
-    host.az("network", "nsg", "rule", "create", "--resource-group", group,
-            "--nsg-name", nsg, "--name", name, "--priority", str(priority),
-            "--access", access, "--direction", "Inbound", "--protocol", "Tcp",
-            "--source-address-prefixes", *prefixes, "--source-port-ranges", "*",
-            "--destination-address-prefixes", "*", "--destination-port-ranges", "22",
-            timeout_seconds=300)
-    rule = host.az("network", "nsg", "rule", "show", "--resource-group", group,
-                   "--nsg-name", nsg, "--name", name, json_output=True, timeout_seconds=120)
-    if (rule.get("access") != access or rule.get("priority") != priority
-            or rule.get("provisioningState") != "Succeeded"):
-        raise RuntimeError(f"Private API {name} rule was not confirmed")
-
-
-def close_private_api(host, outputs, run_id):
-    run_id = str(uuid.UUID(run_id))
-    vm = outputs["orchestratorVmName"]
-    # Only the lease owner may touch the shared key/rule; the lease is kept until ingress is denied.
-    operation = str(uuid.uuid4())
-    stop_sessions = """stop_tunnel_sessions() {
-  if id scenario-tunnel >/dev/null 2>&1; then
-    status=0
-    pids=$(pgrep -u scenario-tunnel) || status=$?
-    if [ "$status" -gt 1 ]; then echo 'Cannot inspect tunnel sessions' >&2; return 1; fi
-    for pid in $pids; do
-      case "$pid" in ''|*[!0-9]*) return 1;; esac
-      if ! kill -TERM "$pid" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then return 1; fi
-    done
-  fi
-}
-"""
-
-    def stop_owned_sessions():
-        stopped = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + stop_sessions +
-                            "stop_tunnel_sessions\nprintf 'SCENARIO_RESULT={\"stopped\":true}\\n'\n")
-        if stopped.get("stopped") is not True:
-            raise RuntimeError("Private API tunnel session termination was not confirmed")
-
-    result = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""printf '%s\\n' '{run_id}' >> /var/lib/scenario-tunnel/revoked
-if [ -d /home/scenario-tunnel/.ssh ]; then
-  exec 8< /home/scenario-tunnel/.ssh
-else
-  exec 8< /home
-fi
-rm -f /home/scenario-tunnel/.ssh/authorized_keys
-test ! -e /home/scenario-tunnel/.ssh/authorized_keys
-if [ -e /var/lib/scenario-tunnel/pending ]; then
-  touch /var/lib/scenario-tunnel/uncertain
-  flush_state 7 8 9
-  printf 'SCENARIO_RESULT={{"unsettled":true}}\\n'; exit 0
-fi
-printf '%s\\n' '{operation}' > /var/lib/scenario-tunnel/pending
-flush_state 7 8 9
-printf 'SCENARIO_RESULT={{"owned":true,"keyRemoved":true}}\\n'
-""")
-    if result.get("owned") is False:
-        previous = host.args.evidence / "private-api-cleanup.json"
-        if previous.exists():
-            old_proof = load(previous)
-            if old_proof.get("status") == "PASS" and old_proof.get("runId") == run_id:
-                print("Private API cleanup: previous PASS for this run retained", flush=True)
-                return
-        proof = {"status": "SKIPPED", "reason": "private API tunnel lease is not held by this run"}
-        (host.args.evidence / "private-api-cleanup.json").write_text(json.dumps(proof) + "\n")
-        print("Private API cleanup: " + json.dumps(proof), flush=True)
-        return
-    unsettled = result.get("unsettled") is True
-    if not unsettled and result.get("keyRemoved") is not True:
-        raise RuntimeError("Temporary SSH key removal was not confirmed")
-    try:
-        # An unsettled rule needs a separate higher-priority deny.
-        set_private_api_rule(host, outputs["orchestratorNsgName"], "Deny", ["*"], emergency=unsettled)
-    except (RuntimeError, ValueError, OSError) as deny_failure:
-        try:
-            stop_owned_sessions()
-        except (RuntimeError, ValueError, OSError) as stop_failure:
-            raise RuntimeError(f"Private API deny failed: {deny_failure}; "
-                               f"tunnel termination failed: {stop_failure}") from stop_failure
-        raise
-    if unsettled:
-        stop_owned_sessions()
-        raise RuntimeError("Private API NSG operation is unsettled; tunnel lease retained for manual recovery")
-    released = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""if [ -e /var/lib/scenario-tunnel/uncertain ] ||
-   [ "$(cat /var/lib/scenario-tunnel/pending)" != '{operation}' ]; then
-  printf 'SCENARIO_RESULT={{"released":false}}\\n'; exit 0
-fi
-{stop_sessions}
-if ! stop_tunnel_sessions; then
-  rm -f /var/lib/scenario-tunnel/pending
-  flush_state 7 9
-  printf 'SCENARIO_RESULT={{"released":false,"sessionsUnsettled":true}}\\n'; exit 0
-fi
-attempt=0
-while [ "$attempt" -lt 18 ]; do
-  session_status=0
-  tunnel_sessions_status required || session_status=$?
-  if [ "$session_status" -ne 0 ]; then break; fi
-  attempt=$((attempt + 1))
-  if [ "$attempt" -lt 18 ]; then sleep 5; fi
-done
-if [ "$session_status" -ne 1 ]; then
-  rm -f /var/lib/scenario-tunnel/pending
-  flush_state 7 9
-  printf 'SCENARIO_RESULT={{"released":false,"sessionsUnsettled":true}}\\n'; exit 0
-fi
-rm -f /var/lib/scenario-tunnel/lease /var/lib/scenario-tunnel/pending /var/lib/scenario-tunnel/account-not-created
-flush_state 7 9
-printf 'SCENARIO_RESULT={{"released":true}}\\n'
-""")
-    if released.get("sessionsUnsettled") is True:
-        raise RuntimeError("Private API tunnel sessions are active or uninspectable; tunnel lease retained")
-    if released.get("released") is not True:
-        raise RuntimeError("Private API tunnel lease release was not confirmed")
-    proof = {"status": "PASS", "runId": run_id, "ingress": "Deny", "keyRemoved": True, "leaseReleased": True,
-             "sessionsClosed": True}
-    (host.args.evidence / "private-api-cleanup.json").write_text(json.dumps(proof) + "\n")
-    print("Private API cleanup: " + json.dumps(proof), flush=True)
-
-
-@contextmanager
-def private_api(host, outputs):
-    if "private-api" not in host.scenario["clusterFeatures"]:
-        yield
-        return
+def verify_private_api(host, outputs):
     cluster = host.az("aks", "show", "--resource-group", host.receipt["resourceGroup"],
                       "--name", outputs["clusterName"], json_output=True)
     profile = cluster.get("apiServerAccessProfile") or {}
@@ -1494,170 +1291,15 @@ def private_api(host, outputs):
             or not re.fullmatch(r"[a-z0-9.-]+\.azmk8s\.io", fqdn)
             or len(config["clusters"]) != 1
             or urlparse(config["clusters"][0]["cluster"]["server"]).hostname != fqdn):
-        raise RuntimeError("Private API adapter requires a private-only AKS API and its exact kubeconfig")
-    for tool in ("ssh", "ssh-keygen"):
-        if not shutil.which(tool):
-            raise RuntimeError(f"Private API adapter requires {tool}")
-    group = host.receipt["resourceGroup"]
-    vm, nsg = outputs["orchestratorVmName"], outputs["orchestratorNsgName"]
-    public_ip = str(ipaddress.IPv4Address(outputs["orchestratorPublicIp"]))
-    prefixes = []
-
-    def update_tunnel_rule(access, addresses):
-        operation = str(uuid.uuid4())
-        reserved = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""if grep -qxF '{run_id}' /var/lib/scenario-tunnel/revoked 2>/dev/null ||
-   [ "$UNTIL" -le "$(date +%s)" ] || [ -e /var/lib/scenario-tunnel/pending ]; then
-  printf 'SCENARIO_RESULT={{"reserved":false}}\\n'; exit 0
-fi
-printf '%s\\n' '{operation}' > /var/lib/scenario-tunnel/pending
-flush_state 7 9
-printf 'SCENARIO_RESULT={{"reserved":true}}\\n'
-""")
-        if reserved.get("reserved") is not True:
-            raise RuntimeError("Private API tunnel lease cannot reserve the NSG operation")
-        set_private_api_rule(host, nsg, access, addresses)
-        completed = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""if [ -e /var/lib/scenario-tunnel/uncertain ] ||
-   [ "$(cat /var/lib/scenario-tunnel/pending)" != '{operation}' ]; then
-  printf 'SCENARIO_RESULT={{"completed":false}}\\n'; exit 0
-fi
-rm -f /var/lib/scenario-tunnel/pending
-flush_state 7 9
-printf 'SCENARIO_RESULT={{"completed":true}}\\n'
-""")
-        if completed.get("completed") is not True:
-            raise RuntimeError("Private API NSG operation was not safely settled; tunnel lease retained")
-
-    def admit_agent():
-        tools = os.environ.get("SCENARIO_TOOLS")
-        if tools and (Path(tools) / ".scenario-closed").exists():
-            raise RuntimeError("Private API cleanup already started; refusing tunnel admission")
-        # Agent NAT egress rotates across a few IPs per flow (133856 saw three); a lone /32 can miss SSH.
-        for _ in range(4):
-            with build_opener(ProxyHandler({})).open(
-                    "https://api.ipify.org", timeout=remaining_time(host.commands, 30)) as response:
-                prefix = agent_prefix(response.read(128).decode("ascii"))
-            if prefix not in prefixes:
-                prefixes.append(prefix)
-        if len(prefixes) > 8:
-            raise RuntimeError("Private API agent egress spans more than eight addresses")
-        update_tunnel_rule("Allow", prefixes)
-        print(f"Private API ingress: {' '.join(prefixes)} -> {public_ip}:22 (direct IPv4 discovery)", flush=True)
-
-    process = None
-    key_attempted = False
-    with tempfile.TemporaryDirectory(prefix="ama-private-api-") as directory:
-        key = Path(directory) / "key"
-        host.commands.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], private=True)
-        public_key = key.with_suffix(".pub").read_text().strip()
-        run_id = str(uuid.UUID(host.args.run_id))
-        until = datetime.now(timezone.utc) + timedelta(seconds=host.args.max_run_seconds + 3600)
-        expires = until.strftime("%Y%m%d%H%M%SZ")
-        try:
-            lease = host.args.evidence / "private-api-lease.json"
-            staged_lease = lease.with_suffix(".json.tmp")
-            staged_lease.write_text(json.dumps({"runId": run_id}) + "\n")
-            staged_lease.replace(lease)
-            tools = os.environ.get("SCENARIO_TOOLS")
-            if tools and (Path(tools) / ".scenario-closed").exists():
-                raise RuntimeError("Private API cleanup already started; refusing tunnel admission")
-            key_attempted = True
-            proof = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id, until.timestamp()) + f"""if ! id scenario-tunnel >/dev/null 2>&1; then
-  if ! useradd --create-home --shell /bin/bash scenario-tunnel; then
-    account_status=0
-    getent passwd scenario-tunnel >/dev/null 2>&1 || account_status=$?
-    if [ "$account_status" -eq 2 ] && [ ! -e /home/scenario-tunnel ]; then
-      touch /var/lib/scenario-tunnel/account-not-created
-      flush_state 7 9
-    fi
-    echo 'Could not create private API tunnel account' >&2
-    exit 1
-  fi
-fi
-printf '%s\\n' 'Match User scenario-tunnel' '    AuthenticationMethods publickey' '    AllowTcpForwarding local' '    ClientAliveInterval 15' '    ClientAliveCountMax 3' 'Match all' > /etc/ssh/sshd_config.d/00-scenario-tunnel.conf
-systemctl start ssh
-sshd -t
-test "$(sshd -T -C user=scenario-tunnel,host=localhost,addr=127.0.0.1 | awk '$1 == "allowtcpforwarding" {{print $2}}')" = local
-test "$(sshd -T -C user=scenario-tunnel,host=localhost,addr=127.0.0.1 | awk '$1 == "clientaliveinterval" {{print $2}}')" = 15
-test "$(sshd -T -C user=scenario-tunnel,host=localhost,addr=127.0.0.1 | awk '$1 == "clientalivecountmax" {{print $2}}')" = 3
-systemctl reload ssh
-install -d -m 700 -o scenario-tunnel -g scenario-tunnel /home/scenario-tunnel/.ssh
-printf '%s\\n' 'expiry-time="{expires}",no-agent-forwarding,no-X11-forwarding,no-pty,no-user-rc,command="/bin/false",permitopen="{fqdn}:443" {public_key}' > /home/scenario-tunnel/.ssh/authorized_keys
-chown scenario-tunnel:scenario-tunnel /home/scenario-tunnel/.ssh/authorized_keys
-chmod 600 /home/scenario-tunnel/.ssh/authorized_keys
-IP=$(getent ahostsv4 '{fqdn}' | head -n1 | cut -d' ' -f1)
-KEY=$(cat /etc/ssh/ssh_host_ed25519_key.pub)
-printf 'SCENARIO_RESULT={{"privateIp":"%s","hostKey":"%s"}}\\n' "$IP" "$KEY"
-""")
-            if "leaseOwner" in proof:
-                key_attempted = False
-                (host.args.evidence / "private-api-lease.json").unlink(missing_ok=True)
-                raise RuntimeError(f"Private API tunnel is leased by run {proof['leaseOwner']} until {proof['leaseUntil']}")
-            private_ip = ipaddress.IPv4Address(proof["privateIp"])
-            if not private_ip.is_private or not re.fullmatch(
-                    r"ssh-ed25519 [A-Za-z0-9+/=]+(?: [^\r\n]*)?", proof["hostKey"]):
-                raise RuntimeError("Orchestrator did not resolve a private API address or supply an SSH host key")
-            known_hosts = Path(directory) / "known_hosts"
-            known_hosts.write_text(public_ip + " " + proof["hostKey"] + "\n")
-            update_tunnel_rule("Deny", ["*"])
-            admit_agent()
-            with socket.socket() as listener:
-                listener.bind(("127.0.0.1", 0))
-                port = listener.getsockname()[1]
-            command = [
-                shutil.which("ssh"), "-N", "-T", "-i", str(key),
-                "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
-                "-o", "StrictHostKeyChecking=yes", "-o", f"UserKnownHostsFile={known_hosts}",
-                "-o", "ExitOnForwardFailure=yes", "-o", "ConnectTimeout=30",
-                "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
-                "-L", f"127.0.0.1:{port}:{fqdn}:443", f"scenario-tunnel@{public_ip}",
-            ]
-            with (Path(directory) / "ssh.log").open("w+") as log:
-                process = subprocess.Popen(command, stdout=log, stderr=log)
-                config["clusters"][0]["cluster"].update(
-                    server=f"https://127.0.0.1:{port}", **{"tls-server-name": fqdn})
-                host.kubeconfig.write_text(yaml.safe_dump(config))
-                deadline = time.monotonic() + 600
-                while True:
-                    if process.poll() is not None:
-                        log.seek(0)
-                        error = log.read()
-                        if "Connection timed out" not in error or time.monotonic() >= deadline:
-                            raise RuntimeError("Private API tunnel exited: " + error)
-                        print("Private API connect timed out; admitting any new agent egress /32 before retry", flush=True)
-                        admit_agent()
-                        log.seek(0)
-                        log.truncate()
-                        process = subprocess.Popen(command, stdout=log, stderr=log)
-                        continue
-                    try:
-                        if host.kube("get", "--raw=/readyz", "--request-timeout=10s").strip() != "ok":
-                            raise RuntimeError("Private API is not ready")
-                        break
-                    except RuntimeError:
-                        if time.monotonic() >= deadline:
-                            raise
-                        time.sleep(remaining_time(host.commands, 5))
-                evidence = {"status": "PASS", "privateFqdn": fqdn, "privateIp": str(private_ip),
-                            "orchestrator": vm, "agentPrefixes": prefixes, "authentication": "ephemeral SSH key",
-                            "hostKeySource": "authenticated Azure VM run-command", "readyz": "ok"}
-                (host.args.evidence / "private-api.json").write_text(json.dumps(evidence, indent=2) + "\n")
-                print("Private API proof: " + json.dumps(evidence), flush=True)
-                yield
-        finally:
-            if process is not None:
-                process.terminate()
-                try:
-                    process.wait(timeout=15)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=15)
-            # Cleanup gets its own budget even when the scenario deadline expired.
-            deadline, host.commands.deadline = host.commands.deadline, None
-            try:
-                if key_attempted:
-                    close_private_api(host, outputs, run_id)
-            finally:
-                host.commands.deadline = deadline
+        raise RuntimeError("Private API requires a private-only AKS API and its exact kubeconfig")
+    addresses = sorted({row[4][0] for row in socket.getaddrinfo(fqdn, 443, type=socket.SOCK_STREAM)})
+    if not addresses or any(not ipaddress.ip_address(address).is_private for address in addresses):
+        raise RuntimeError("Private AKS API must resolve to private addresses on the scenario agent")
+    if host.kube("get", "--raw=/readyz", "--request-timeout=10s").strip() != "ok":
+        raise RuntimeError("Private AKS API is not ready from the scenario agent")
+    proof = {"status": "PASS", "privateFqdn": fqdn, "addresses": addresses, "readyz": "ok"}
+    save(host.args.evidence / "private-api.json", proof)
+    print("Private API proof: " + json.dumps(proof), flush=True)
 
 
 @cache
@@ -4367,7 +4009,6 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
     env = deployment_env(args, resolved["kubernetesVersion"], proxy="private-api" in scenario["clusterFeatures"],
                          deadline=commands.deadline)
     host = Host(args, scenario, commands)
-    transport = ExitStack()
     outcome = {"scenario": scenario["id"], "runId": args.run_id, "buildId": os.environ["BUILD_BUILDID"],
                "executionEngine": "testkube",
                "sourceSha": source, "status": "RUNNING", "settings": {}}
@@ -4383,7 +4024,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
         host.az("aks", "get-credentials", "--resource-group", group, "--name", cluster,
                 "--file", str(host.kubeconfig), "--admin", private=True)
         if "private-api" in scenario["clusterFeatures"]:
-            transport.enter_context(private_api(host, outputs))
+            verify_private_api(host, outputs)
         acquire_workflow_hold(host)
         hold_acquired = True
         if secret_watch:
@@ -4606,10 +4247,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
                     if hold_acquired and cleanup_completed:
                         release_workflow_hold(host)
                 finally:
-                    try:
-                        transport.close()
-                    finally:
-                        outcome["resources"] = host.retain()
+                    outcome["resources"] = host.retain()
                 if outcome["status"] == "TESTS_PASSED":
                     if not outcome["resources"].get("retained"):
                         raise RuntimeError("Successful tests but retained resource inventory is incomplete")
@@ -4779,8 +4417,7 @@ def aggregate(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("validate", "compile", "plan", "preflight", "run",
-                                           "close-private-api", "aggregate"))
+    parser.add_argument("action", choices=("validate", "compile", "plan", "preflight", "run", "aggregate"))
     parser.add_argument("--matrix", type=Path, default=ROOT / "matrix.json")
     parser.add_argument("--settings-root", type=Path, default=ROOT / "settings")
     parser.add_argument("--scenario", default="default")
@@ -4796,10 +4433,7 @@ def main(argv=None):
     parser.add_argument("--windows-manifest-digest")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--max-run-seconds", type=int, default=14400)
-    parser.add_argument("--fence-live-runner", action="store_true")
     args = parser.parse_args(argv)
-    if args.fence_live_runner and args.action != "close-private-api":
-        parser.error("--fence-live-runner is only valid for private API cleanup")
     if args.action == "aggregate":
         if args.output is None:
             parser.error("Aggregate requires --output")
@@ -4813,36 +4447,11 @@ def main(argv=None):
     uuid.UUID(args.run_id)
     if args.max_run_seconds <= 0:
         raise ValueError("max-run-seconds must be positive")
-    commands = Commands(args.evidence / "private-api-revocation" if args.fence_live_runner else args.evidence)
+    commands = Commands(args.evidence)
     if args.action == "run":
         commands.deadline = time.monotonic() + args.max_run_seconds
-    if args.action in {"preflight", "run"} or (
-            args.action == "close-private-api" and (args.evidence / "ownership.json").exists()):
+    if args.action in {"preflight", "run"}:
         args.subscription = active_subscription(commands, args.subscription)
-    if args.action == "close-private-api":
-        if not (args.evidence / "ownership.json").exists():
-            return 0
-        scenario = next((row for row in load(args.matrix)["scenarios"] if row["id"] == args.scenario), None)
-        if not scenario:
-            raise ValueError(f"Unknown scenario: {args.scenario}")
-        with nullcontext() if args.fence_live_runner else execution_lock(args.evidence):
-            host = Host(args, scenario, commands)
-            host.receipt = load(args.evidence / "ownership.json")
-            if host.receipt["scenario"] != args.scenario:
-                raise ValueError("Private API recovery scenario differs from the ownership receipt")
-            if "private-api" not in scenario["clusterFeatures"]:
-                print(f"No private API to clean up for {args.scenario}")
-                return 0
-            host.assert_owned()
-            deployment = args.evidence / "deployment.json"
-            lease = args.evidence / "private-api-lease.json"
-            try:
-                if deployment.exists() and lease.exists():
-                    close_private_api(host, load(deployment), load(lease)["runId"])
-            finally:
-                if not args.fence_live_runner:
-                    host.protect_private_host()
-        return 0
     variants, lifecycle = catalog(args.settings_root.resolve())
     matrix = validate_matrix(load(args.matrix), variants)
     suites = health_suites()

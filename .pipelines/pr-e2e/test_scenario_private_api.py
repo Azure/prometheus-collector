@@ -1,0 +1,86 @@
+import json
+from pathlib import Path
+import runpy
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+import pytest
+
+
+RUNNER = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+
+
+def test_private_api_uses_direct_private_endpoint(tmp_path):
+    verify = runpy.run_path(str(RUNNER))["verify_private_api"]
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("clusters:\n- cluster:\n    server: https://cluster.private.azmk8s.io\n")
+    host = SimpleNamespace(
+        args=SimpleNamespace(evidence=tmp_path),
+        receipt={"resourceGroup": "group"},
+        kubeconfig=kubeconfig,
+        az=Mock(return_value={
+            "apiServerAccessProfile": {
+                "enablePrivateCluster": True, "enablePrivateClusterPublicFqdn": False,
+            },
+            "privateFqdn": "cluster.private.azmk8s.io",
+        }),
+        kube=Mock(return_value="ok"),
+    )
+    socket = SimpleNamespace(SOCK_STREAM=1, getaddrinfo=Mock(
+        return_value=[(2, 1, 6, "", ("10.224.0.5", 443))]))
+    with patch.dict(verify.__globals__, {"socket": socket}):
+        verify(host, {"clusterName": "cluster"})
+        host.kube.assert_called_once_with("get", "--raw=/readyz", "--request-timeout=10s")
+        assert json.loads((tmp_path / "private-api.json").read_text())["addresses"] == ["10.224.0.5"]
+        socket.getaddrinfo.return_value = [(2, 1, 6, "", ("8.8.8.8", 443))]
+        with pytest.raises(RuntimeError, match="resolve to private"):
+            verify(host, {"clusterName": "cluster"})
+        socket.getaddrinfo.return_value = [(2, 1, 6, "", ("10.224.0.5", 443))]
+        host.kube.return_value = "not ready"
+        with pytest.raises(RuntimeError, match="not ready"):
+            verify(host, {"clusterName": "cluster"})
+        kubeconfig.write_text("clusters:\n- cluster:\n    server: https://other.azmk8s.io\n")
+        with pytest.raises(RuntimeError, match="exact kubeconfig"):
+            verify(host, {"clusterName": "cluster"})
+
+
+@pytest.mark.parametrize("features", [["private-api"], ["ampls"]])
+def test_provision_requires_existing_fixture_and_lock(tmp_path, features):
+    module = runpy.run_path(str(RUNNER))
+    args = SimpleNamespace(evidence=tmp_path, run_id="7e43f10d-d0fd-4f69-8e33-77350675c8d7",
+                           subscription="subscription")
+    host = module["Host"](args, {"id": "proxy", "clusterFeatures": features}, Mock())
+    host.persistent_state = Mock(return_value=None)
+    host.az = Mock(side_effect=AssertionError("private provisioning must not call Azure"))
+    with pytest.raises(RuntimeError, match="requires an existing protected fixture"):
+        host.provision({}, "principal", "ServicePrincipal", [])
+    host.az.assert_not_called()
+    host.receipt = {"resourceGroup": "group"}
+    host.assert_owned = Mock()
+    host.az = Mock(return_value=[])
+    with pytest.raises(RuntimeError, match="deletion protection is missing"):
+        host.protect_private_host()
+    host.az.assert_called_once_with("lock", "list", "--resource-group", "group", json_output=True)
+    host.receipt = None
+    host.persistent_state.return_value = {"clusterName": "existing"}
+    host.az.reset_mock()
+    host.protect_private_host = Mock(side_effect=RuntimeError("missing lock"))
+    with pytest.raises(RuntimeError, match="missing lock"):
+        host.provision({}, "principal", "ServicePrincipal", [])
+    host.az.assert_not_called()
+
+
+def test_unsettled_workflow_retains_recovery_kubeconfig(tmp_path):
+    module = runpy.run_path(str(RUNNER))
+    args = SimpleNamespace(evidence=tmp_path, run_id="7e43f10d-d0fd-4f69-8e33-77350675c8d7",
+                           subscription="subscription")
+    host = module["Host"](args, {"id": "proxy", "clusterFeatures": ["private-api"]}, Mock())
+    host.receipt = {"subscription": "subscription", "resourceGroup": "group"}
+    host.az = Mock(return_value="false")
+    host.kubeconfig.write_text("recovery kubeconfig")
+    host.workflow_unsettled = True
+    host.retain()
+    assert host.kubeconfig.exists()
+    host.workflow_unsettled = False
+    host.retain()
+    assert not host.kubeconfig.exists()

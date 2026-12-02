@@ -9,7 +9,7 @@ calls it once per scenario after its Build stage succeeds on `sre/*` branches.
 | Path | Purpose |
 |---|---|
 | `matrix.json` | Scenario rows plus build image inputs, container roles and runtime requirements. |
-| `clusters/` | Bicep for the AKS host (`aks.bicep`, `pools.bicep`, `proxy.bicep`, `orchestrator.bicep`) and one `.bicepparam` per profile. |
+| `clusters/` | Bicep for the AKS host (`aks.bicep`, `pools.bicep`, `proxy.bicep`) and one `.bicepparam` per profile. |
 | `settings/` | Customer settings fixtures; see [settings/README.md](settings/README.md). |
 
 ## Scenarios
@@ -66,7 +66,10 @@ metrics from the checked-in querymetrics source. The evidence directory gets
 logs, JUnit/Ginkgo results and `result.json`.
 
 Clusters are kept between runs and reused only after ownership checks; the runner
-never deletes them. Each AMPLS run verifies its private-link configuration;
+never deletes them. Private API and AMPLS scenarios require existing protected
+fixtures. Private API scenarios also require existing NSGs and direct network
+access to the private API. The runner does not create NSG rules or deletion locks.
+Each AMPLS run verifies its private-link configuration;
 AMPLS-proxy also checks fresh ME configuration after restarting collectors.
 Settings fixture namespaces and runner RBAC are unique to each
 run. Each settings slot snapshots and restores its resources and refuses to reuse
