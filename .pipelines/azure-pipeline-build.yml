@@ -2,6 +2,7 @@ trigger:
   branches:
     include:
     - main
+    - sre-agent/*
     - bot/otelcollector-upgrade-*
     - dependabot*
     
@@ -24,8 +25,9 @@ variables:
   KUBE_STATE_METRICS_IMAGE: 'mcr.microsoft.com/oss/v2/kubernetes/kube-state-metrics:v2.20.0-14'
   NODE_EXPORTER_IMAGE: 'mcr.microsoft.com/oss/v2/prometheus/node-exporter:v1.9.1'
   IS_PR: $[eq(variables['Build.Reason'], 'PullRequest')]
-  IS_MAIN_BRANCH: $[eq(variables['Build.SourceBranchName'], 'main')]
-  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranchName'], 'otelcollector-upgrade-')]
+  IS_MAIN_BRANCH: $[eq(variables['Build.SourceBranch'], 'refs/heads/main')]
+  IS_SRE_AGENT_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/sre-agent/')]
+  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]
   BUILD_WINDOWS: true
   Codeql.Enabled: true
   GOLANG_VERSION: '1.26.11'
@@ -2423,7 +2425,7 @@ extends:
       - deployment: Deploy_AKS_Chart
         displayName: "Deploy/Validate: AKS dev cluster"
         environment: Prometheus-Collector
-        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart')), eq(variables['System.StageAttempt'], 1))))
+        condition: or(eq(variables.IS_PR, true), and(or(eq(variables.IS_MAIN_BRANCH, true), eq(variables.IS_SRE_AGENT_BRANCH, true)), or(not(succeeded('Deploy_AKS_Chart')), eq(variables['System.StageAttempt'], 1))))
         variables:
           HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
           HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
@@ -2483,7 +2485,7 @@ extends:
                     echo "PR mode: Will validate charts with --dry-run (no actual deployment)"
                   else
                     echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]"
-                    echo "Main branch: Will perform actual deployment"
+                    echo "CI branch: Will perform actual deployment"
                   fi
                 displayName: "Set dry-run flag based on PR status"
               - task: HelmDeploy@0
@@ -2518,7 +2520,7 @@ extends:
       - deployment: Deploy_AKS_Chart_Test_Cluster
         displayName: "Deploy/Validate: AKS tests cluster"
         environment: Prometheus-Collector
-        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart_Test_Cluster')), eq(variables['System.StageAttempt'], 1))))
+        condition: or(eq(variables.IS_PR, true), and(or(eq(variables.IS_MAIN_BRANCH, true), eq(variables.IS_SRE_AGENT_BRANCH, true)), or(not(succeeded('Deploy_AKS_Chart_Test_Cluster')), eq(variables['System.StageAttempt'], 1))))
         variables:
           HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
           HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
@@ -2578,7 +2580,7 @@ extends:
                     echo "PR mode: Will validate charts with --dry-run (no actual deployment)"
                   else
                     echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]"
-                    echo "Main branch: Will perform actual deployment"
+                    echo "CI branch: Will perform actual deployment"
                   fi
                 displayName: "Set dry-run flag based on PR status"
               - task: HelmDeploy@0
@@ -2782,7 +2784,7 @@ extends:
         timeoutInMinutes: 90
         environment: Prometheus-Collector
         dependsOn: Deploy_AKS_Chart
-        condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
+        condition: and(succeeded(), and(eq(variables.IS_PR, false), or(eq(variables.IS_MAIN_BRANCH, true), eq(variables.IS_SRE_AGENT_BRANCH, true))))
         variables:
           HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
           HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
