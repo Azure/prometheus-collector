@@ -3401,7 +3401,10 @@ def verify_ingestion(host, outputs, started):
     if not token:
         raise RuntimeError("Azure CLI returned no AMW query token")
     marker = host.args.run_id
-    query = f'min(timestamp(myapp_temperature{{scenario_run="{marker}"}}))'
+    labels = f'scenario_run="{marker}"'
+    if host.created_network_probe_monitor:
+        labels += f',job="{host.network_probe_name}"'
+    query = f'min(timestamp(myapp_temperature{{{labels}}}))'
     script = 'IFS= read -r token; exec curl --fail-with-body --silent --show-error --max-time 60 -H "Authorization: Bearer $token" --get --data-urlencode "$1" "$2"'
     last_error = "No fresh run-specific sample"
     for attempt in range(30):
@@ -4486,6 +4489,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
         host.kube("apply", "-f", "-", data=yaml.safe_dump_all(
             mark_health_monitors(monitors, args.run_id)), private=True)
         restart_collectors(host)
+        health_started = time.time()
         outcome["suites"] = {}
         for suite in suites:
             outcome["suites"][suite] = run_suite(host, suite, args.evidence / "health" / suite,
@@ -4508,7 +4512,8 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
             network_probe_monitor(host, args.run_id)
         if "http-proxy" in scenario["clusterFeatures"] and not ampls_proxy:
             phase = "trusted-ca" if "custom-ca" in scenario["clusterFeatures"] else "default"
-            outcome["proxy"] = verify_proxy(host, outputs, probe_started, phase)
+            route_started = probe_started if phase == "trusted-ca" else health_started
+            outcome["proxy"] = verify_proxy(host, outputs, route_started, phase)
         outcome["ingestion"] = verify_ingestion(host, outputs, probe_started)
         if ampls:
             print("AMPLS_PRIVATE_INGESTION " + json.dumps(outcome["ingestion"]), flush=True)

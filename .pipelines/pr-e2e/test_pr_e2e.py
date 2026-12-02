@@ -1518,6 +1518,32 @@ def test_retained_ampls_fixture_is_not_reinitialized():
             "metrics.enabled=false" in call[-1] for call in calls)
 
 
+def test_ingestion_uses_network_probe_job_when_present():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    verify = runpy.run_path(str(script))["verify_ingestion"]
+    for has_probe in (True, False):
+        requests = []
+
+        def kube(*args, **kwargs):
+            requests.append(args)
+            if has_probe and 'job="scenario-network-probe-owned"' in str(args) and len(requests) == 1:
+                return {"status": "success", "data": {"resultType": "vector", "result": []}}
+            return {"status": "success", "data": {"resultType": "vector",
+                    "result": [{"value": [100, "100"]}]}}
+
+        host = SimpleNamespace(
+            commands=SimpleNamespace(run=lambda *args, **kwargs: "token", deadline=None),
+            args=SimpleNamespace(run_id="123e4567-e89b-12d3-a456-426614174000", evidence=Path("unused")),
+            kube=kube, created_network_probe_monitor=has_probe, network_probe_name="scenario-network-probe-owned",
+        )
+        with patch.dict(verify.__globals__, {"save": lambda *_: None}), \
+                patch("time.time", return_value=200), patch("time.sleep"), redirect_stdout(StringIO()):
+            result = verify(host, {"queryEndpoint": "https://example.test"}, 90)
+        assert ('job="scenario-network-probe-owned"' in result["query"]) == has_probe
+        assert len(requests) == (2 if has_probe else 1)
+        assert "query=" + result["query"] in requests[0]
+
+
 def test_reused_ampls_runs_private_and_me_proofs():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     execute = runpy.run_path(str(script))["execute"]
@@ -1546,6 +1572,8 @@ def test_reused_ampls_runs_private_and_me_proofs():
 
         def kube(self, *args, **_kwargs):
             actions.append(args)
+            if args[:2] == ("get", "secret/aad-msi-auth-token"):
+                return "secret/aad-msi-auth-token"
             return {"items": []} if args[:2] == ("get", "nodes") else ""
 
     args = SimpleNamespace(evidence=Path("unused"), run_id="123e4567-e89b-12d3-a456-426614174000",
@@ -1553,10 +1581,13 @@ def test_reused_ampls_runs_private_and_me_proofs():
     lifecycle = {"resetConfigMaps": [], "settingsConfigMap": "settings", "namespace": "kube-system"}
     commands = SimpleNamespace(deadline=None, run=lambda *_args, **_kwargs: None)
     noop = lambda *_args, **_kwargs: None
-    for features in (["ampls"], ["ampls", "http-proxy", "private-api"]):
+    for features in (["ampls"], ["ampls", "http-proxy", "private-api"], ["http-proxy", "private-api"],
+                     ["http-proxy", "private-api", "custom-ca"]):
         proof = Mock(return_value={"status": "verified"})
         me = Mock(return_value={"status": "PASS", "collectors": [{"pod": "old-collector"}]})
         proxy = Mock(return_value={"status": "PASS"})
+        ingestion = Mock(return_value={"status": "fresh"})
+        clock = [100]
         restore = Mock()
         scenario = {"id": "test", "clusterFeatures": features, "platforms": ["linux"], "settingsVariants": []}
         overrides = {name: noop for name in (
@@ -1574,22 +1605,29 @@ def test_reused_ampls_runs_private_and_me_proofs():
             "render_chart": lambda *_args, **_kwargs: Path("chart"), "enable_otlp_settings": lambda *_: "",
             "audit_images": lambda *_: [], "verify_ampls": proof, "verify_me_configuration": me,
             "verify_proxy": proxy, "restore": restore, "mark_health_monitors": lambda monitors, *_: monitors,
-            "run_suite": lambda *_: {"status": "passed"},
-            "verify_ingestion": lambda *_: {"status": "fresh"},
+            "run_suite": lambda *_: (clock.__setitem__(0, 200) or {"status": "passed"}),
+            "network_probe_monitor": lambda *_: clock.__setitem__(0, 300),
+            "verify_ingestion": ingestion,
+            "verify_ca_recovery": noop,
         })
         with patch.dict(execute.__globals__, overrides), \
                 patch.dict(os.environ, {"BUILD_SOURCEVERSION": "a" * 40, "BUILD_BUILDID": "123"}), \
+                patch("time.time", side_effect=lambda: clock[0]), \
                 redirect_stdout(StringIO()):
-            result = execute(args, scenario, {}, lifecycle, {"containerRoles": {}}, [], commands)
+            result = execute(args, scenario, {}, lifecycle, {"containerRoles": {}}, ["containerstatus"], commands)
         assert result["status"] == "PASS"
-        proof.assert_called_once()
-        assert result["ampls"] == proof.return_value
-        if "http-proxy" in features:
+        if "ampls" in features:
+            proof.assert_called_once()
+            assert result["ampls"] == proof.return_value
+        if "ampls" in features and "http-proxy" in features:
             assert me.call_count == 2 and me.call_args.args[2] > 0
             assert proxy.call_args.kwargs["ampls_proof"] == proof.return_value
             assert any(call[:2] == ("wait", "--for=delete") for call in actions)
             assert restore.call_args.kwargs == {
                 "preserve_settings": True, "settings_identity": ("ConfigMap", "settings", "kube-system")}
+        elif "http-proxy" in features:
+            assert proxy.call_args.args[2] == (200 if "custom-ca" in features else 100)
+            assert ingestion.call_args.args[2] == 200
 
 
 def test_network_probe_monitor_cleans_only_legacy_and_run_owned_resources():
@@ -2535,6 +2573,7 @@ if __name__ == "__main__":
         test_restart_collectors_waits_for_allocator,
         test_restart_collectors_aborts_if_allocator_unavailable,
         test_retained_ampls_fixture_is_not_reinitialized,
+        test_ingestion_uses_network_probe_job_when_present,
         test_reused_ampls_runs_private_and_me_proofs,
         test_network_probe_monitor_cleans_only_legacy_and_run_owned_resources,
         test_workflow_hold_and_unsettled_cleanup_fail_closed,
