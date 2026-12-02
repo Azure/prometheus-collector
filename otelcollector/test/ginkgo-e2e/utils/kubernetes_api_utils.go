@@ -333,11 +333,46 @@ func execCmdWithContext(parent context.Context, client *kubernetes.Clientset, co
 	}); err != nil {
 		if ctx.Err() != nil {
 			err = errors.Join(ctx.Err(), err)
+		} else if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			err = errors.Join(context.DeadlineExceeded, err)
 		}
 		return stdoutB.String(), stderrB.String(), fmt.Errorf("Error when running command %v in the container: %w. Stderr: %s", command, err, stderrB.String())
 	}
 
 	return stdoutB.String(), stderrB.String(), nil
+}
+
+func execLivenessCmd(ctx context.Context, client *kubernetes.Clientset, config *rest.Config, podName, containerName, namespace string, command []string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	type result struct {
+		stderr string
+		err    error
+	}
+	done := make(chan result, 1)
+	// ponytail: client-go may ignore cancellation; a timed-out test can leave this goroutine running.
+	go func() {
+		_, stderr, err := execCmdWithContext(ctx, client, config, podName, containerName, namespace, command)
+		done <- result{stderr, err}
+	}()
+	var r result
+	select {
+	case r = <-done:
+	case <-ctx.Done():
+		select {
+		case r = <-done:
+		default:
+			return "", ctx.Err()
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		if r.err == nil && r.stderr != "" {
+			r.err = fmt.Errorf("stderr: %s", r.stderr)
+		}
+		return r.stderr, errors.Join(err, r.err)
+	}
+	return r.stderr, r.err
 }
 
 // filteringWriter is a custom writer that filters out unwanted log messages
@@ -360,7 +395,7 @@ func (fw *filteringWriter) Write(data []byte) (int, error) {
  */
 func CheckLivenessProbeRestartForProcess(K8sClient *kubernetes.Clientset, Cfg *rest.Config, labelName, labelValue, namespace, containerName, terminatedMessage, processName string, restartCommand []string, timeout int64) error {
 	return checkLivenessProbeRestartForProcess(K8sClient, labelName, labelValue, namespace, containerName, terminatedMessage, timeout, func(ctx context.Context, pod corev1.Pod) error {
-		_, stderr, err := execCmdWithContext(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, restartCommand)
+		stderr, err := execLivenessCmd(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, restartCommand)
 		if err != nil {
 			return err
 		}
@@ -618,7 +653,7 @@ func GetAndUpdateTokenConfig(ctx context.Context, K8sClient *kubernetes.Clientse
 	}
 
 	for _, pod := range pods {
-		_, stderr, err := execCmdWithContext(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, updateCommand)
+		stderr, err := execLivenessCmd(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, updateCommand)
 		if err != nil {
 			return err
 		}

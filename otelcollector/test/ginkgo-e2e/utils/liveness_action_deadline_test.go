@@ -21,13 +21,31 @@ import (
 )
 
 func TestLivenessActionsHonorDeadline(t *testing.T) {
-	for _, stage := range []string{"config get", "config update", "token list", "token exec"} {
+	for _, stage := range []string{"config get", "config update", "token list", "token exec", "token exec fallback"} {
 		t.Run(stage, func(t *testing.T) {
 			t.Parallel()
 			var acted atomic.Bool
+			var fallbackStarted atomic.Bool
 			released := make(chan struct{})
+			releaseFallback := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				if stage == "token exec fallback" && strings.HasSuffix(r.URL.Path, "/exec") {
+					if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+						http.Error(w, "SPDY only", http.StatusBadRequest)
+						return
+					}
+					if !strings.EqualFold(r.Header.Get("Upgrade"), "SPDY/3.1") {
+						t.Error("expected SPDY fallback")
+						return
+					}
+					fallbackStarted.Store(true)
+					select {
+					case <-releaseFallback:
+					case <-time.After(4 * time.Second):
+					}
+					return
+				}
 				stall := (stage == "config get" && strings.Contains(r.URL.Path, "/configmaps/") && r.Method == "GET") ||
 					(stage == "config update" && strings.Contains(r.URL.Path, "/configmaps/") && r.Method == "PUT") ||
 					(stage == "token list" && strings.HasSuffix(r.URL.Path, "/pods") && acted.Load()) ||
@@ -64,7 +82,10 @@ func TestLivenessActionsHonorDeadline(t *testing.T) {
 					}
 				}
 			}))
-			defer server.Close()
+			defer func() {
+				close(releaseFallback)
+				server.Close()
+			}()
 			cfg := &rest.Config{Host: server.URL}
 			client, err := kubernetes.NewForConfig(cfg)
 			if err != nil {
@@ -80,6 +101,12 @@ func TestLivenessActionsHonorDeadline(t *testing.T) {
 			})
 			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
 				t.Fatalf("got error %v after %v; want deadline", err, time.Since(start))
+			}
+			if stage == "token exec fallback" {
+				if !fallbackStarted.Load() {
+					t.Fatal("SPDY fallback did not start")
+				}
+				return
 			}
 			select {
 			case <-released:
