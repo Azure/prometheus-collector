@@ -1,6 +1,7 @@
 const {execFileSync} = require('node:child_process');
 
-// CODEOWNERS' Azure/prometheus-collector-devs; update when team membership changes.
+// ponytail: snapshot of CODEOWNERS' Azure/prometheus-collector-devs (verified 2026-12-02 via
+// `gh api orgs/Azure/teams/prometheus-collector-devs/members`); GITHUB_TOKEN can't read org teams.
 const reviewers = [
   'bragi92', 'gracewehner', 'joby-thomas', 'mthompson83',
   'rashmichandrashekar', 'suyadav1', 'vishiy', 'zanejohnson-azure',

@@ -3,7 +3,9 @@
 The hourly `SRE hardening review` workflow handles same-repository `sre-agent/*`
 and `sre/*` PRs. Drafts and PRs without successful CI are not newly assigned.
 The reviewer roster in `sre-review.js` mirrors CODEOWNERS'
-`Azure/prometheus-collector-devs`; update it when team membership changes.
+`Azure/prometheus-collector-devs` (check with
+`gh api orgs/Azure/teams/prometheus-collector-devs/members --jq '.[].login'`);
+update it when team membership changes.
 GitHub's native round robin was not enabled because it affects all team reviews.
 
 One reviewer is requested in round-robin order after the last individual request
