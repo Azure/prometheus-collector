@@ -1359,8 +1359,7 @@ flush_state 7 9
 
 def set_private_api_rule(host, nsg, access, prefixes, *, emergency=False):
     name = "EmergencyPipelineDeny" if emergency else "ActivePipelineTunnel"
-    # 102 is the only slot ahead of NRMS-Rule-106's SSH deny; Azure policy owns 101 and 103-109.
-    priority = 100 if emergency else 102
+    priority = 100 if emergency else 110
     group = host.receipt["resourceGroup"]
     host.az("network", "nsg", "rule", "create", "--resource-group", group,
             "--nsg-name", nsg, "--name", name, "--priority", str(priority),
