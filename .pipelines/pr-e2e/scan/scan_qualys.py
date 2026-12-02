@@ -178,6 +178,8 @@ def scan(image, directory, volume, windows=False):
                 log.flush()
                 diagnostics = (Path(private_directory) / "scan.log").read_text(
                     encoding="utf-8", errors="replace")
+                inner_errors = sorted({int(code) for code in re.findall(
+                    r"(?i)\bQualys scan exit code:\s*(\d+)\b", diagnostics) if int(code) != 0})
                 signals = [code for code, pattern in (
                     ("authentication", r"(?i)unauthori[sz]ed|forbidden|invalid.{0,20}token|authentication.{0,20}fail"),
                     ("manifest-download", r"(?i)(?:manifest.{0,80}(?:fail|error)|(?:fail|error).{0,80}manifest)"),
@@ -191,16 +193,19 @@ def scan(image, directory, volume, windows=False):
                     "image": image, "scanner": scanner, "scannerDigests": digests or "unavailable",
                     "exitCode": result.returncode, "failureSignals": signals,
                 }
-                if result.returncode not in (0, 1):
+                if inner_errors or result.returncode not in (0, 1):
                     metadata.update({
-                        "failureSource": DOCKER_RUN_FAILURES.get(result.returncode, "scanner"),
+                        "failureSource": ("qualys-scan" if inner_errors
+                                          else DOCKER_RUN_FAILURES.get(result.returncode, "scanner")),
                         "outputLines": len(diagnostics.splitlines()),
                         "resultFiles": sorted(path.name for path in directory.iterdir()),
                         "redactedTail": redacted_tail(diagnostics, token),
                     })
                 (directory / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-                if result.returncode not in (0, 1):
+                if inner_errors or result.returncode not in (0, 1):
                     print("CoMET redacted output tail:\n  " + "\n  ".join(metadata["redactedTail"]), flush=True)
+                    if inner_errors:
+                        raise ValueError(f"Qualys scan failed with exit code(s): {', '.join(map(str, inner_errors))}")
                     raise ValueError(f"CoMET failed with exit code {result.returncode} "
                                      f"(source: {metadata['failureSource']}, {metadata['outputLines']} output lines); "
                                      f"signals: {', '.join(signals) or 'unclassified; see redacted tail'}")

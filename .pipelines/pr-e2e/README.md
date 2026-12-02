@@ -54,9 +54,9 @@ stage IDs and must match the runnable rows in `matrix.json`.
    fixed-name test monitor and the monitor created by that execution.
    Published scenario artifacts contain sanitized JSON/XML only; raw YAML,
    rendered manifests, command history, logs, and credential files are excluded.
-   Failed container-log assertions print the rejected timestamped line with
-   recognized credentials masked in the build log. Replica scrape-job and ACNS
-   failures include bounded expected/actual diagnostics in the published reports.
+   Failed container-log assertions report the pod, container, timestamp and an
+   allowlisted error category, not the rejected log line. Replica scrape-job and
+   ACNS failures include bounded expected/actual diagnostics in the published reports.
    Raw TestKube responses stay in a private temporary directory. Qualys wrapper
    logs are private, temporary and not published. CoMET failures retain only
    allowlisted diagnostic categories, never raw scanner text. Trivy retains vulnerability results

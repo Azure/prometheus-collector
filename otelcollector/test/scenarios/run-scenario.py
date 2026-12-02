@@ -57,6 +57,13 @@ def save(path, value):
     Path(path).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
 
 
+def remaining_time(commands, limit):
+    remaining = limit if commands.deadline is None else min(limit, commands.deadline - time.monotonic())
+    if remaining <= 0:
+        raise RuntimeError("Execution time budget exhausted; only cleanup may continue")
+    return remaining
+
+
 def private_evidence_root(evidence, root=None):
     root = root or evidence
     return root.with_name(root.name + "-private") / evidence.relative_to(root)
@@ -328,12 +335,12 @@ class Commands:
         self.stages = load(history) if history.exists() else []
         self.deadline = None
 
-    def run(self, args, *, cwd=None, env=None, data=None, json_output=False, private=False):
+    def run(self, args, *, cwd=None, env=None, data=None, json_output=False, private=False, timeout_seconds=7200):
         executable = shutil.which(str(args[0]))
         if not executable:
             raise RuntimeError(f"Required executable missing: {args[0]}")
         start = time.monotonic()
-        timeout = min(7200, self.deadline - start) if self.deadline is not None else 7200
+        timeout = min(timeout_seconds, self.deadline - start) if self.deadline is not None else timeout_seconds
         if timeout <= 0:
             raise RuntimeError("Execution time budget exhausted; only cleanup may continue")
         try:
@@ -373,6 +380,25 @@ class Commands:
                     completed.stderr)
                 if codes:
                     detail = "(private command; error codes: " + ", ".join(sorted(set(codes))) + ")"
+            elif private and len(args) > 1 and args[1] == "testkube":
+                output = completed.stdout + "\n" + completed.stderr
+                codes = [name for name, pattern in (
+                    ("connection refused", r"connection[^\r\n]{0,400}refused"),
+                    ("connection timeout", r"i/o timeout|connection timed out|context deadline exceeded|TLS handshake timeout"),
+                    ("DNS failure", r"no such host|temporary failure in name resolution"),
+                    ("TLS failure", r"x509:|certificate verify failed"),
+                    ("authentication failed", r"unauthorized|authentication failed"),
+                    ("authorization denied", r"forbidden|access denied"),
+                ) if re.search(pattern, output, re.IGNORECASE)]
+                if codes:
+                    detail = "(private command; error categories: " + ", ".join(codes) + ")"
+            elif private and args[0] == "bash" and "--run-existing" in args:
+                output = completed.stdout + "\n" + completed.stderr
+                markers = [message for message in (
+                    "TestKube status unavailable", "did not reach a terminal status before the deadline",
+                ) if message in output]
+                if markers:
+                    detail = "(private command; " + ", ".join(markers) + ")"
             raise RuntimeError(f"Command failed ({completed.returncode}): {args[0]} {args[1]}: {detail}")
         return json.loads(completed.stdout) if json_output else completed.stdout
 
@@ -802,7 +828,7 @@ class Host:
         save(self.args.evidence / "deletion-protection.json",
              {"status": "PASS", "id": observed["id"], "level": observed["level"]})
 
-    def persistent_state(self, env, expected_pools):
+    def persistent_state(self, env, expected_pools, supported_versions=None):
         if not expected_pools:
             raise ValueError("Persistent reuse requires the preflighted pool inventory")
         name, owner = persistent_identity(self.scenario["id"])
@@ -831,7 +857,9 @@ class Host:
             "secrets-watch-enforcement" in self.scenario["clusterFeatures"]
             and version_key(current_version) < version_key(requested_version))
         if current_version != requested_version and not upgradeable_secret_watch:
-            raise ValueError("Persistent AKS cluster does not match the retained deployment contract")
+            if ("secrets-watch-enforcement" in self.scenario["clusterFeatures"]
+                    or current_version not in (supported_versions or set())):
+                raise ValueError("Persistent AKS cluster does not match the retained deployment contract")
         self.current_kubernetes_version = current_version
         network = cluster.get("networkProfile") or {}
         advanced = network.get("advancedNetworking") or {}
@@ -1112,7 +1140,7 @@ while ($true) {
                     return
             if time.monotonic() >= deadline:
                 raise RuntimeError("Scoped administrator RBAC bootstrap not confirmed within 20 minutes")
-            time.sleep(30)
+            time.sleep(remaining_time(self.commands, 30))
 
     def assert_owned(self):
         if self.receipt is None:
@@ -1344,7 +1372,7 @@ def vm_script(host, name, script):
 
 
 def tunnel_lease(run_id, claim_until=None, root="/var/lib/scenario-tunnel"):
-    """VM-side lease serializing the shared tunnel key and NSG rule; the pipeline has no exclusive lock."""
+    """Serialize shared tunnel key and NSG rule operations on the VM."""
     run_id = str(uuid.UUID(run_id))
     # Keep error cursors open before writes; reopening for syncfs can miss earlier writeback errors.
     script = f"""exec 7<"$(dirname {root})"
@@ -1513,7 +1541,8 @@ def private_api(host, outputs):
     def admit_agent():
         # Agent NAT egress rotates across a few IPs per flow (133856 saw three); a lone /32 can miss SSH.
         for _ in range(4):
-            with build_opener(ProxyHandler({})).open("https://api.ipify.org", timeout=30) as response:
+            with build_opener(ProxyHandler({})).open(
+                    "https://api.ipify.org", timeout=remaining_time(host.commands, 30)) as response:
                 prefix = agent_prefix(response.read(128).decode("ascii"))
             if prefix not in prefixes:
                 prefixes.append(prefix)
@@ -1572,6 +1601,7 @@ printf 'SCENARIO_RESULT={{"completed":true}}\\n'
   fi
 fi
 printf '%s\\n' 'Match User scenario-tunnel' '    AuthenticationMethods publickey' '    AllowTcpForwarding local' '    ClientAliveInterval 15' '    ClientAliveCountMax 3' 'Match all' > /etc/ssh/sshd_config.d/00-scenario-tunnel.conf
+systemctl start ssh
 sshd -t
 test "$(sshd -T -C user=scenario-tunnel,host=localhost,addr=127.0.0.1 | awk '$1 == "allowtcpforwarding" {{print $2}}')" = local
 test "$(sshd -T -C user=scenario-tunnel,host=localhost,addr=127.0.0.1 | awk '$1 == "clientaliveinterval" {{print $2}}')" = 15
@@ -1632,7 +1662,7 @@ printf 'SCENARIO_RESULT={{"privateIp":"%s","hostKey":"%s"}}\\n' "$IP" "$KEY"
                     except RuntimeError:
                         if time.monotonic() >= deadline:
                             raise
-                        time.sleep(5)
+                        time.sleep(remaining_time(host.commands, 5))
                 evidence = {"status": "PASS", "privateFqdn": fqdn, "privateIp": str(private_ip),
                             "orchestrator": vm, "agentPrefixes": prefixes, "authentication": "ephemeral SSH key",
                             "hostKeySource": "authenticated Azure VM run-command", "readyz": "ok"}
@@ -1775,6 +1805,8 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
                 if not label_filter.strip():
                     raise ValueError("label override cannot be empty")
                 options.extend(["--label-filter", label_filter])
+            if suite == "./querymetrics" and "--fail-fast" not in options:
+                options.append("--fail-fast")
             options.extend(["--fail-on-empty", "--json-report=/data/reports/ginkgo.json",
                             "--junit-report=/data/reports/junit.xml", "."])
             lines[index] = (
@@ -1856,7 +1888,7 @@ def terminal_execution(result, execution_id, workflow):
             and isinstance(result.get("result"), dict)
             and result.get("id") == execution_id and result["workflow"].get("name") == workflow
             and result["result"].get("status") in
-            ("passed", "failed", "aborted", "timeout", "canceled", "cancelled", "skipped"))
+            ("passed", "failed", "aborted", "canceled"))
 
 
 def public_testkube_result(result):
@@ -2063,21 +2095,16 @@ def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=Non
                     message if isinstance(message, str) else "")
                 if match:
                     container, pod, timestamp, line = match.groups()
-                    line = re.sub(r"[\x00-\x1f\x7f]", "", line)
-                    line = re.sub(r"(?i)##(?=vso\[|\[)", "# #", line)
-                    for key, value in os.environ.items():
-                        if len(value) >= 4 and re.search(r"(?i)token|password|secret|credential|api.?key", key):
-                            line = line.replace(value, "[REDACTED]")
-                    line = re.sub(r"(?i)\b(bearer|basic)\s+[^\s,;]+", r"\1 [REDACTED]", line)
-                    line = re.sub(
-                        r"""(?i)(\b(?:authorization|password|passwd|(?:access|refresh)[_-]?token|token|"""
-                        r"""(?:client[_-]?)?secret|(?:api|account|access)[_-]?key|sig)"""
-                        r"""["']?\s*[:=]\s*["']?)[^\s,;}"']+""",
-                        r"\1[REDACTED]", line)
-                    line = re.sub(r"(https?://)[^/@\s]+@", r"\1[REDACTED]@", line)
-                    line = re.sub(r"(?i)(https?://[^\s?]+)\?[^\s]+", r"\1?[REDACTED]", line)
+                    category = next((name for name, pattern in (
+                        ("metrics-send", r"\berror sending metrics\b"),
+                        ("connection-refused", r"\bconnection refused\b"),
+                        ("connection-timeout", r"\b(?:i/o timeout|connection timed out)\b"),
+                        ("authentication", r"\b(?:unauthorized|authentication failed)\b"),
+                        ("tls", r"\b(?:x509|certificate verify failed)\b"),
+                    ) if re.search(pattern, line, re.IGNORECASE)), "other")
                     scenario_diagnostics.append(
-                        f"Rejected container log: pod={pod} container={container} timestamp={timestamp} {line}")
+                        f"Rejected container log: pod={pod} container={container} "
+                        f"timestamp={timestamp} category={category}")
                 else:
                     scenario_diagnostics.append("Rejected container log details unavailable in TestKube report")
             if (actual == "failed" and failure_location
@@ -2101,6 +2128,15 @@ def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=Non
                     public_diagnostic = f"Managed ACNS: expected={match[1]} actual={match[2]}"
                     if match[3] is not None:
                         public_diagnostic += f" metric={match[3]} job={match[4]} samples={match[5]} baseline={match[6]}"
+            if (workflow == "querymetrics" and actual == "failed" and failure_location
+                    and failure_location["FileName"].endswith("/querymetrics/query_metrics_test.go")):
+                message = failure.get("Message", "")
+                match = re.search(r"\bMetric ([A-Za-z_:][A-Za-z0-9_:.]*) is missing\b",
+                                  message if isinstance(message, str) else "")
+                if match:
+                    source = (REPO / failure_location["FileName"]).read_text(encoding="utf-8")
+                    if re.search(r'"' + re.escape(match[1]) + r'"', source):
+                        public_diagnostic = f"Missing metric: {match[1]}"
             if public_diagnostic:
                 safe_spec["Failure"]["Message"] = public_diagnostic
                 scenario_diagnostics.append(public_diagnostic)
@@ -2323,34 +2359,71 @@ def settle_workflow(host, destination, workflow, env):
             except (OSError, ValueError) as failure:
                 print(f"Invalid execution status for {execution_id}: {failure}; attempting abort", flush=True)
         deadline = host.commands.deadline
-        host.commands.deadline = time.monotonic() + 90
+        settlement_deadline = time.monotonic() + 90
         try:
-            try:
-                host.commands.run([host.args.kubectl, "testkube", "abort", "testworkflowexecution", execution_id],
-                                  env=env, private=True)
-            except RuntimeError as failure:
-                print(f"Unable to abort {execution_id}: {failure}; checking terminal status", flush=True)
             last_failure = None
             for attempt in range(13):
+                if time.monotonic() >= settlement_deadline:
+                    break
+                if attempt % 4 == 0:
+                    host.commands.deadline = min(settlement_deadline, time.monotonic() + 15)
+                    try:
+                        host.commands.run([host.args.kubectl, "testkube", "abort",
+                                           "testworkflowexecution", execution_id], env=env, private=True)
+                    except RuntimeError as failure:
+                        print(f"Unable to abort {execution_id}: {failure}; checking terminal status", flush=True)
+                if time.monotonic() >= settlement_deadline:
+                    break
+                host.commands.deadline = min(settlement_deadline, time.monotonic() + 15)
                 try:
                     result = host.commands.run([host.args.kubectl, "testkube", "get", "testworkflowexecution",
                                                 execution_id, "--output", "json"], env=env, json_output=True,
                                                private=True)
+                    last_failure = None
                     if terminal_execution(result, execution_id, workflow):
                         save(execution_file, result)
                         return True
                 except (RuntimeError, ValueError, KeyError) as failure:
                     last_failure = failure
-                if attempt < 12:
-                    time.sleep(5)
+                remaining = settlement_deadline - time.monotonic()
+                if attempt < 12 and remaining > 0:
+                    time.sleep(min(5, remaining))
             if last_failure:
                 print(f"Unable to confirm {execution_id} stopped: {last_failure}", flush=True)
+                host.commands.deadline = time.monotonic() + 10
+                try:
+                    ready = host.kube("get", "--raw=/readyz", "--request-timeout=8s", private=True).strip()
+                    print("Kubernetes API during settlement: " + ("ready" if ready == "ok" else "unexpected response"),
+                          flush=True)
+                except RuntimeError:
+                    print("Kubernetes API during settlement: readiness not confirmed", flush=True)
         finally:
             host.commands.deadline = deadline
     except (OSError, ValueError, KeyError, TypeError) as failure:
         print(f"Invalid execution evidence for {workflow}: {failure}", flush=True)
     print(f"TestKube execution for {workflow} is not confirmed terminal; refusing fixture restoration", flush=True)
     return False
+
+
+def cleanup_acns_probes(host):
+    selector = (f"ama-metrics.azure.com/scenario-run={uuid.UUID(host.args.run_id)},"
+                "ama-metrics.azure.com/acns-probe=dns")
+    deadline = host.commands.deadline
+    host.commands.deadline = time.monotonic() + 180
+    try:
+        host.kube("delete", "jobs", "-l", selector, "-n", "testkube", "--ignore-not-found",
+                  "--cascade=foreground", "--wait=true", "--timeout=2m")
+        for kind in ("jobs", "pods"):
+            while True:
+                if time.monotonic() >= host.commands.deadline:
+                    raise RuntimeError(f"ACNS probe {kind} termination not confirmed")
+                remaining = host.kube("get", kind, "-l", selector, "-n", "testkube",
+                                      "-o", "json", json_output=True, private=True)
+                if not remaining["items"]:
+                    break
+                time.sleep(min(5, max(0, host.commands.deadline - time.monotonic())))
+    finally:
+        host.commands.deadline = deadline
 
 
 def run_suite(host, suite, destination, expression, template="testkube-test-crs.yaml", workflow=None,
@@ -2380,6 +2453,7 @@ def run_suite(host, suite, destination, expression, template="testkube-test-crs.
         raise ValueError("Refusing to overwrite an existing generated workflow")
     host.workflow_unsettled = True
     published = False
+    suite_error = None
     try:
         if (not re.fullmatch(r"[a-z0-9][a-z0-9-]*", workflow)
                 or not re.fullmatch(r"[A-Za-z0-9_-]+\.yaml", template)
@@ -2427,23 +2501,37 @@ def run_suite(host, suite, destination, expression, template="testkube-test-crs.
         execution_root.mkdir(parents=True, exist_ok=True)
         runner = test_dir / "testkube" / "run-testkube-workflow.sh"
         host.commands.run(["bash", str(runner), "--run-existing", f"./testkube/{target}", str(execution_root)],
-                          cwd=cwd, env=env, private=True)
+                          cwd=cwd, env=env, private=True, timeout_seconds=12600)
         publish_testkube_evidence(destination, workflow, evidence_root=host.args.evidence)
         published = True
         result = workflow_result(destination, workflow, source_sha, runner_image)
         print("TestKube execution evidence: " + json.dumps(result), flush=True)
         return result
     except (RuntimeError, ValueError) as failure:
-        raise RuntimeError(
+        suite_error = (
             f"TestKube suite failed: suite={suite}, workflow={workflow}, evidence={destination}: {failure}"
-        ) from failure
+        )
+        raise RuntimeError(suite_error) from failure
     finally:
         try:
-            host.workflow_unsettled = not settle_workflow(host, destination, workflow, env)
-            if host.workflow_unsettled:
-                raise RuntimeError(f"TestKube execution or setup mutation for {workflow} is not confirmed stopped")
+            if not settle_workflow(host, destination, workflow, env):
+                message = f"TestKube execution or setup mutation for {workflow} is not confirmed stopped"
+                raise RuntimeError(f"{suite_error}; {message}" if suite_error else message)
+            if (workflow == "querymetrics" and "managed-acns" in host.scenario.get("clusterFeatures", [])
+                    and (destination / "testkube-submission-started").exists()):
+                try:
+                    cleanup_acns_probes(host)
+                except (RuntimeError, ValueError, OSError, KeyError) as failure:
+                    message = f"ACNS probe cleanup: {failure}"
+                    raise RuntimeError(f"{suite_error}; {message}" if suite_error else message) from failure
+            host.workflow_unsettled = False
             if not published and (destination / "testkube-submission-started").exists():
-                publish_testkube_evidence(destination, workflow, host, env)
+                try:
+                    publish_testkube_evidence(destination, workflow, host, env)
+                except (RuntimeError, ValueError, OSError, KeyError) as failure:
+                    if suite_error:
+                        raise RuntimeError(f"{suite_error}; TestKube evidence: {failure}") from failure
+                    raise
         finally:
             if generated.exists():
                 generated.unlink()
@@ -2516,8 +2604,64 @@ def restore(host, originals, preserve_settings=False, settings_identity=None):
 
 
 def restart_collectors(host):
-    resources = ["deployment/ama-metrics", "daemonset/ama-metrics-node",
-                 "deployment/ama-metrics-operator-targets"]
+    allocator = "deployment/ama-metrics-operator-targets"
+    host.kube("rollout", "restart", allocator, "-n", "kube-system")
+    host.kube("rollout", "status", allocator, "-n", "kube-system", "--timeout=15m")
+    # /health-ta consumes a certificate-change marker; check the listener without calling it.
+    health = (
+        "curl -sS --noproxy '*' --max-time 5 http://127.0.0.1:8081/ >/dev/null && "
+        "curl -fsS --noproxy '*' --max-time 5 http://127.0.0.1:8080/metrics >/dev/null && "
+        "test ! -s /opt/inotifyoutput.txt && "
+        "test ! -s /opt/inotifyoutput-server-cert-secret.txt && "
+        "test ! -s /opt/inotifyoutput-ca-cert-secret.txt && "
+        "test ! -s /opt/inotifyoutput-ta-server-cert-secret.txt"
+    )
+    service = (
+        'if [ "$OPERATOR_TARGETS_HTTPS_ENABLED" = "true" ]; then '
+        "curl -fsS --noproxy '*' --max-time 5 "
+        "--cacert /etc/operator-targets/client/certs/ca.crt "
+        "--cert /etc/operator-targets/client/certs/client.crt "
+        "--key /etc/operator-targets/client/certs/client.key "
+        "https://ama-metrics-operator-targets.kube-system.svc.cluster.local:443/scrape_configs >/dev/null; "
+        "else curl -fsS --noproxy '*' --max-time 5 "
+        "http://ama-metrics-operator-targets.kube-system.svc.cluster.local:80/scrape_configs >/dev/null; fi"
+    )
+    run_deadline = host.commands.deadline
+    deadline = time.monotonic() + 300
+    if run_deadline is not None:
+        deadline = min(deadline, run_deadline)
+    host.commands.deadline = deadline
+    try:
+        while True:
+            try:
+                host.kube("exec", allocator, "-n", "kube-system", "-c", "config-reader",
+                          "--pod-running-timeout=15s", "--request-timeout=30s", "--", "sh", "-c", health)
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Readiness deadline expired")
+                pods = host.kube("get", "pods", "-n", "kube-system", "-l", "rsName=ama-metrics",
+                                 "-o", "json", json_output=True, private=True)["items"]
+                collectors = [pod["metadata"]["name"] for pod in pods
+                              if not pod["metadata"].get("deletionTimestamp")]
+                if not collectors:
+                    raise RuntimeError("No collector pods available to check the allocator service")
+                for pod in collectors:
+                    host.kube("exec", pod, "-n", "kube-system", "-c", "prometheus-collector",
+                              "--pod-running-timeout=15s", "--request-timeout=30s", "--", "sh", "-c", service)
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("Readiness deadline expired")
+                break
+            except RuntimeError as failure:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(
+                        f"Target allocator health or service was not ready within 5 minutes: {failure}"
+                    ) from failure
+                print("Waiting for target allocator health and collector service access", flush=True)
+                time.sleep(min(5, remaining))
+    finally:
+        host.commands.deadline = run_deadline
+
+    resources = ["deployment/ama-metrics", "daemonset/ama-metrics-node"]
     if "windows" in host.scenario["platforms"]:
         resources.append("daemonset/ama-metrics-win-node")
     for resource in resources:
@@ -2525,6 +2669,63 @@ def restart_collectors(host):
     for resource in resources:
         timeout = "20m" if resource == "daemonset/ama-metrics-win-node" else "15m"
         host.kube("rollout", "status", resource, "-n", "kube-system", f"--timeout={timeout}")
+
+
+def configure_istio_deployment(host, name, original, enabled):
+    deployment = host.kube("get", "deployment", name, "-n", "kube-system", "-o", "json",
+                           json_output=True, private=True)
+    spec = deployment["spec"]["template"]["spec"]
+    original_spec = original["spec"]["template"]["spec"]
+    token = "mcp-metrics-ama-metrics-token"
+    mount_path = "/var/run/secrets/ama-metrics"
+    endpoint = "https://fake-istiod.example.com"
+    changes = [
+        (spec, original_spec, "volumes", "name", token, {
+            "name": token,
+            "projected": {"defaultMode": 420, "sources": [{"serviceAccountToken": {
+                "path": "token", "expirationSeconds": 3600, "audience": endpoint + ":443",
+            }}]},
+        }),
+    ]
+    containers = {item["name"]: item for item in spec["containers"]}
+    original_containers = {item["name"]: item for item in original_spec["containers"]}
+    for container_name in (("prometheus-collector",) if name == "ama-metrics"
+                           else ("targetallocator", "config-reader")):
+        container = containers[container_name]
+        original_container = original_containers[container_name]
+        changes.append((container, original_container, "volumeMounts", "mountPath", mount_path,
+                        {"name": token, "mountPath": mount_path, "readOnly": True}))
+        if container_name != "targetallocator":
+            changes.append((container, original_container, "env", "name", "MESH_MEMBER_METRICS_FQDN",
+                            {"name": "MESH_MEMBER_METRICS_FQDN", "value": endpoint}))
+
+    changed = False
+    for current, baseline, field, key, value, injected in changes:
+        items = current.get(field, [])
+        before = [item for item in baseline.get(field, []) if item.get(key) == value]
+        matches = [index for index, item in enumerate(items) if item.get(key) == value]
+        if len(before) > 1 or len(matches) > 1:
+            raise RuntimeError(f"Ambiguous Istio fixture {field} in deployment/{name}")
+        old = before[0] if before else None
+        actual = items[matches[0]] if matches else None
+        if actual != old and actual != injected:
+            raise RuntimeError(f"Istio fixture {field} changed unexpectedly in deployment/{name}")
+        desired = injected if enabled else old
+        if actual == desired:
+            continue
+        changed = True
+        if matches:
+            if desired is None:
+                del items[matches[0]]
+                if not items and field not in baseline:
+                    current.pop(field, None)
+            else:
+                items[matches[0]] = copy.deepcopy(desired)
+        else:
+            current.setdefault(field, []).append(copy.deepcopy(desired))
+    if changed:
+        host.kube("replace", "-f", "-", data=json.dumps(deployment), private=True)
+    return changed
 
 
 def settings_slot(host, variant, lifecycle):
@@ -2551,6 +2752,7 @@ def settings_slot(host, variant, lifecycle):
                             "-o", "json", json_output=True, private=True)
         document["metadata"]["resourceVersion"] = current["metadata"]["resourceVersion"]
         host.kube("replace", "-f", "-", data=json.dumps(document), private=True)
+
     documents = [doc for text in sources.values() for doc in yaml.safe_load_all(text) if doc]
     save(host.args.evidence / variant["id"] / "applied-resources.json", [
         {"source": str(path), "appliedTextSha256": hashlib.sha256(text.encode()).hexdigest()}
@@ -2571,6 +2773,11 @@ def settings_slot(host, variant, lifecycle):
             raise RuntimeError(f"Fixture namespace {name} already exists; refusing to reuse it")
     if preserve_settings and originals[settings_identity] is None:
         raise RuntimeError("AMPLS-proxy settings baseline is missing; refusing settings transition")
+    istio_deployments = {}
+    if variant["id"] == "controlplane-istio":
+        for name in ("ama-metrics-operator-targets", "ama-metrics"):
+            istio_deployments[name] = host.kube("get", "deployment", name, "-n", "kube-system", "-o", "json",
+                                                json_output=True, private=True)
     # Set before the first mutation so an interrupt anywhere below cannot release the hold.
     host.cleanup_failed = True
     error = None
@@ -2588,6 +2795,8 @@ def settings_slot(host, variant, lifecycle):
                         resources.remove(doc)
             if resources:
                 host.kube("apply", "-f", "-", data=yaml.safe_dump_all(resources, sort_keys=False), private=True)
+        for name, original in istio_deployments.items():
+            configure_istio_deployment(host, name, original, True)
         restart_collectors(host)
         result = run_suite(host, "configprocessing",
                            host.args.evidence / variant["id"] / "configprocessing",
@@ -2631,10 +2840,15 @@ def settings_slot(host, variant, lifecycle):
                 except (RuntimeError, ValueError, OSError, KeyError) as failure:
                     cleanup_failures.append(f"Monitor cleanup failed: {failure}")
             try:
-                restore(host, originals, preserve_settings,
-                        ("ConfigMap", lifecycle["settingsConfigMap"], lifecycle["namespace"]))
+                restore(host, originals, preserve_settings, settings_identity)
             except (RuntimeError, ValueError, OSError, KeyError) as failure:
                 cleanup_failures.append(f"Restoration failed: {failure}")
+            for name, original in reversed(list(istio_deployments.items())):
+                try:
+                    if configure_istio_deployment(host, name, original, False):
+                        host.kube("rollout", "status", f"deployment/{name}", "-n", "kube-system", "--timeout=5m")
+                except (RuntimeError, ValueError, OSError, KeyError) as failure:
+                    cleanup_failures.append(f"Istio fixture restoration failed: {failure}")
             if cleanup_failures:
                 raise RuntimeError("; ".join(cleanup_failures))
             host.cleanup_failed = False
@@ -2890,7 +3104,7 @@ fi
             if not starting and not waiting_for_configuration:
                 break
             if attempt < 59:
-                time.sleep(5)
+                time.sleep(remaining_time(host.commands, 5))
         if len(lines) != 3 or lines[:2] != ["true", "mdsd=0 me=1 localControl=0"]:
             detail = (f"otlpEnabled={lines[0]} mdsd={mode[1]} me={mode[2]} localControl={mode[3]}"
                       if mode else f"malformed proof output lines={len(lines)}")
@@ -2995,7 +3209,7 @@ def verify_proxy(host, outputs, started, phase="default", ampls_proof=None):
                 if not str(error).startswith("Command failed (137):") or attempt == 2:
                     raise
                 print("Retrying interrupted direct-egress denial probe after exec exit 137 in 5s", flush=True)
-                time.sleep(5)
+                time.sleep(remaining_time(host.commands, 5))
     require_post = phase in {"trusted-ca", "recovered-ca"}
     forbid_post = phase == "untrusted-ca"
     script = ("python3 - <<'PY'\nimport json, time\nfrom pathlib import Path\n"
@@ -3074,7 +3288,7 @@ def audit_images(host, images, image_config):
         if pending:
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"Missing, unready or wrong build imageID: {pending}")
-            time.sleep(2)
+            time.sleep(remaining_time(host.commands, 2))
             continue
         for node, info in node_info.items():
             system = info["operatingSystem"].lower()
@@ -3536,16 +3750,17 @@ def verify_ca_recovery(host, outputs):
             "trustBundle": trust_bundle, "collectors": ca_probes,
         }), flush=True)
         network_probe_monitor(host, marker)
-        time.sleep(90)
+        time.sleep(remaining_time(host.commands, 90))
         observations = []
         for attempt in range(3):
-            with urlopen(Request(query, headers={"Authorization": "Bearer " + token}), timeout=60) as response:
+            with urlopen(Request(query, headers={"Authorization": "Bearer " + token}),
+                         timeout=remaining_time(host.commands, 60)) as response:
                 result = json.load(response)
             if result.get("status") != "success" or result.get("data", {}).get("resultType") != "vector":
                 raise RuntimeError("Independent AMW query did not succeed during CA distrust")
             observations.append({"time": time.time(), "result": result["data"]["result"]})
             if attempt < 2:
-                time.sleep(35)
+                time.sleep(remaining_time(host.commands, 35))
         proxy_negative = verify_proxy(host, outputs, started, phase="untrusted-ca")
         pods = host.kube("get", "pods", "-n", "kube-system", "-o", "json",
                          json_output=True, private=True)["items"]
@@ -3601,7 +3816,8 @@ def verify_ca_recovery(host, outputs):
 
 
 def compiled_parameters(args, scenario, commands, version):
-    env = deployment_env(args, version, proxy="private-api" in scenario["clusterFeatures"])
+    env = deployment_env(args, version, proxy="private-api" in scenario["clusterFeatures"],
+                         deadline=commands.deadline)
     envelope = commands.run(["az", "bicep", "build-params", "--file", str(ROOT / scenario["cluster"]),
                              "--stdout"], env=env, json_output=True, private=True)
     template = (json.loads(envelope["templateJson"]) if envelope.get("templateJson") else
@@ -3673,10 +3889,18 @@ def preflight(args, scenario, commands):
     if "secrets-watch-enforcement" in scenario["clusterFeatures"]:
         print(f"Resolved latest regional AKS version for {args.location}: Kubernetes {version}", flush=True)
     parameters = compiled_parameters(args, scenario, commands, version)
-    verify_pool_parameters(parameters, scenario, version)
+    supported_versions = set()
+    for row in versions.get("values", versions.get("orchestrators", [])):
+        if (row.get("isPreview") or "KubernetesOfficial" not in row.get("capabilities", {}).get(
+                "supportPlan", ["KubernetesOfficial"])):
+            continue
+        patches = row.get("patchVersions") or {row.get("orchestratorVersion", ""): {}}
+        supported_versions.update(patch for patch, details in patches.items()
+                                  if re.fullmatch(r"\d+\.\d+\.\d+", patch)
+                                  and not (details or {}).get("isPreview"))
     retained = Host(args, scenario, commands)
     existing = bool(retained.persistent_state(
-        {"SCENARIO_KUBERNETES_VERSION": version}, parameters["nodePools"]))
+        {"SCENARIO_KUBERNETES_VERSION": version}, parameters["nodePools"], supported_versions))
     if "secrets-watch-enforcement" in scenario["clusterFeatures"] and not existing:
         raise ValueError("The retained secret-watch cluster is missing; refusing to recreate it")
     upgrade_plan = None
@@ -3684,6 +3908,9 @@ def preflight(args, scenario, commands):
             and retained.current_kubernetes_version != version):
         upgrade_plan = {"action": "aks-upgrade-in-place", "from": retained.current_kubernetes_version,
                         "to": version}
+    elif existing:
+        version = retained.current_kubernetes_version
+    verify_pool_parameters(parameters, scenario, version)
     result = {"scenario": scenario["id"], "subscription": args.subscription, "location": args.location,
               "kubernetesVersion": version, "upgradeChannel": "stable", "expectedPools": parameters["nodePools"],
               "existing": existing}
@@ -3693,7 +3920,7 @@ def preflight(args, scenario, commands):
     return result
 
 
-def deployment_env(args, version, proxy=False):
+def deployment_env(args, version, proxy=False, deadline=None):
     env = dict(os.environ, SCENARIO_RUN_NAME=args.run_id, SCENARIO_LOCATION=args.location,
                SCENARIO_KUBERNETES_VERSION=version, SCENARIO_OWNER="ama-metrics-e2e",
                SCENARIO_WINDOWS_PASSWORD=secrets.token_urlsafe(32) + "!aA1")
@@ -3703,14 +3930,17 @@ def deployment_env(args, version, proxy=False):
             raise RuntimeError("ssh-keygen is required to mint an owned private/proxy VM public key")
         with tempfile.TemporaryDirectory(prefix="ama-proxy-key-") as directory:
             key = Path(directory) / "key"
+            timeout = 60 if deadline is None else min(60, deadline - time.monotonic())
+            if timeout <= 0:
+                raise RuntimeError("Execution time budget exhausted before proxy key generation")
             subprocess.run([executable, "-q", "-t", "rsa", "-b", "3072", "-N", "", "-C", "ama-metrics-e2e",
-                            "-f", str(key)], capture_output=True, check=True, timeout=60)
+                            "-f", str(key)], capture_output=True, check=True, timeout=timeout)
             env["SCENARIO_PROXY_SSH_PUBLIC_KEY"] = key.with_suffix(".pub").read_text().strip()
     return env
 
 
 def compile_profiles(args, commands):
-    env = deployment_env(args, "1.36.5", proxy=True)
+    env = deployment_env(args, "1.36.5", proxy=True, deadline=commands.deadline)
     checks = []
     for pattern, operation in (("*.bicep", "build"), ("*.bicepparam", "build-params")):
         for path in sorted((ROOT / "clusters").glob(pattern)):
@@ -3884,6 +4114,9 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type, expect
                       *(["--values", "-"] if workflow_values is not None else []),
                       # Match the cluster's .svc/.cluster.local bypasses without replacing proxy environment.
                       "--set-string", "testkube-api.storage.endpoint=testkube-minio-service-testkube.testkube.svc.cluster.local:9000",
+                      "--set-string", "testkube-api.minio.image.registry=ciosstestimageacrmirror.azurecr.io",
+                      "--set-string", "testkube-api.minio.image.repository=thirdparty/testkube/minio",
+                      "--set-string", "testkube-api.minio.image.digest=sha256:a0a65125d2fca907e213ec2381f43d7ad792f166a2d44050571850f87f0f24fd",
                       "--set", "testkube-api.minio.podSecurityContext.fsGroup=1001",
                       "--set", "mongodb.nodeAffinityPreset.type=hard",
                       "--set-string", "mongodb.nodeAffinityPreset.key=kubernetes.azure.com/agentpool",
@@ -3943,7 +4176,7 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type, expect
     return cluster
 
 
-def resolve_build_images(args, image_config):
+def resolve_build_images(args, image_config, deadline=None):
     images = []
     for source in image_config["tagSources"]:
         component = source["component"]
@@ -3951,7 +4184,7 @@ def resolve_build_images(args, image_config):
         digest = os.environ.get(variable, "")
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
             raise ValueError(f"{variable} must be the immutable producer manifest digest")
-        resolved = resolve_tag(component, digest)
+        resolved = resolve_tag(component, digest, deadline) if deadline is not None else resolve_tag(component, digest)
         if any(image.get("indexRef", "").rsplit("@", 1)[-1] != digest for image in resolved):
             raise ValueError(f"{variable} resolved a different producer manifest")
         images.extend(resolved)
@@ -4022,6 +4255,8 @@ def install_windows_exporter(host):
 
 
 def execute(args, scenario, variants, lifecycle, image_config, suites, commands):
+    if commands.deadline is None:
+        commands.deadline = time.monotonic() + args.max_run_seconds
     features = set(scenario["clusterFeatures"])
     ampls = "ampls" in features
     ampls_proxy = ampls and "http-proxy" in features
@@ -4031,7 +4266,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
     secret_watch = "secrets-watch-enforcement" in features
     args.source_sha = os.environ["BUILD_SOURCEVERSION"]
     source = args.source_sha
-    build_images = resolve_build_images(args, image_config)
+    build_images = resolve_build_images(args, image_config, commands.deadline)
     selected_settings = scenario_settings(scenario, variants)
     for name in selected_settings:
         variant = variants[name]
@@ -4054,7 +4289,8 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
             ],
         } for name in selected_settings
     })
-    env = deployment_env(args, resolved["kubernetesVersion"], proxy="private-api" in scenario["clusterFeatures"])
+    env = deployment_env(args, resolved["kubernetesVersion"], proxy="private-api" in scenario["clusterFeatures"],
+                         deadline=commands.deadline)
     host = Host(args, scenario, commands)
     transport = ExitStack()
     outcome = {"scenario": scenario["id"], "runId": args.run_id, "buildId": os.environ["BUILD_BUILDID"],
@@ -4064,7 +4300,6 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
     baseline = None
     hold_acquired = False
     cleanup_completed = False
-    commands.deadline = time.monotonic() + args.max_run_seconds
     try:
         outputs = host.provision(env, testkube[1], testkube[2], resolved["expectedPools"])
         resolved["existing"] = host.reused
@@ -4160,7 +4395,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
                     break
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Managed addon workloads remain; refusing competing Helm ownership")
-                time.sleep(10)
+                time.sleep(remaining_time(commands, 10))
         if "private-api" in scenario["clusterFeatures"] or ampls:
             host.protect_private_host()
         baseline = snapshot(host, [("ConfigMap", name, lifecycle["namespace"])
@@ -4279,6 +4514,8 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
             cleanup_completed = not getattr(host, "cleanup_failed", False)
         except (RuntimeError, ValueError, OSError, KeyError) as failure:
             outcome.update(status="FAIL", fixtureCleanupError=str(failure))
+            if outcome.get("error"):
+                raise RuntimeError(f"{outcome['error']}; fixture cleanup: {failure}") from failure
             raise
         finally:
             try:
@@ -4491,6 +4728,8 @@ def main(argv=None):
     if args.max_run_seconds <= 0:
         raise ValueError("max-run-seconds must be positive")
     commands = Commands(args.evidence)
+    if args.action == "run":
+        commands.deadline = time.monotonic() + args.max_run_seconds
     if args.action in {"preflight", "run", "cleanup", "revoke-bootstrap"} or (
             args.action == "close-private-api" and (args.evidence / "ownership.json").exists()):
         args.subscription = active_subscription(commands, args.subscription)

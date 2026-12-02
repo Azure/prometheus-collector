@@ -37,6 +37,8 @@ type TokenResponse struct {
 	AccessToken  string `json:"access_token"`
 }
 
+const queryScope = "https://prometheus.monitor.azure.com/.default"
+
 // GetAzureCredential returns an Azure credential, preferring federated identity when available.
 func GetAzureCredential() (azcore.TokenCredential, error) {
 	cred, err := newFederatedCredential()
@@ -130,12 +132,15 @@ func GetQueryAccessToken() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("failed to create identity credential: %w", err)
 	}
+	return getQueryAccessToken(context.Background(), cred)
+}
 
+func getQueryAccessToken(ctx context.Context, cred azcore.TokenCredential) (string, error) {
 	opts := policy.TokenRequestOptions{
-		Scopes: []string{"https://prometheus.monitor.azure.com/.default"},
+		Scopes: []string{queryScope},
 	}
 
-	accessToken, err := cred.GetToken(context.Background(), opts)
+	accessToken, err := cred.GetToken(ctx, opts)
 	if err != nil {
 		return "", fmt.Errorf("failed to get access token: %w", err)
 	}
@@ -147,36 +152,41 @@ func GetQueryAccessToken() (string, error) {
 	return accessToken.Token, nil
 }
 
-/*
- * The custom Prometheus API transport with the bearer token.
- */
 type transport struct {
 	underlyingTransport http.RoundTripper
-	apiToken            string
+	credential          azcore.TokenCredential
 }
 
-/*
- * The custom RoundTrip with the bearer token added to the request header.
- */
 func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req.Header.Add("Authorization", fmt.Sprintf("Bearer %s", t.apiToken))
-	return t.underlyingTransport.RoundTrip(req)
+	token, err := getQueryAccessToken(req.Context(), t.credential)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get query access token: %w", err)
+	}
+	authenticated := req.Clone(req.Context())
+	authenticated.Header.Set("Authorization", "Bearer "+token)
+	return t.underlyingTransport.RoundTrip(authenticated)
 }
 
 /*
  * Create a Prometheus API client to use with the Managed Prometheus AMW Query API.
  */
 func CreatePrometheusAPIClient(amwQueryEndpoint string) (v1.API, error) {
-	token, err := GetQueryAccessToken()
+	credential, err := GetAzureCredential()
 	if err != nil {
-		return nil, fmt.Errorf("failed to get query access token: %w", err)
+		return nil, fmt.Errorf("failed to create identity credential: %w", err)
 	}
-	if token == "" {
-		return nil, fmt.Errorf("Failed to get query access token: token is empty")
+	return createPrometheusAPIClient(amwQueryEndpoint, credential)
+}
+
+func createPrometheusAPIClient(amwQueryEndpoint string, credential azcore.TokenCredential) (v1.API, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := getQueryAccessToken(ctx, credential); err != nil {
+		return nil, fmt.Errorf("failed to get query access token: %w", err)
 	}
 	config := api.Config{
 		Address:      amwQueryEndpoint,
-		RoundTripper: &transport{underlyingTransport: http.DefaultTransport, apiToken: token},
+		RoundTripper: &transport{underlyingTransport: http.DefaultTransport, credential: credential},
 	}
 	prometheusAPIClient, err := api.NewClient(config)
 	if err != nil {
@@ -189,7 +199,9 @@ func CreatePrometheusAPIClient(amwQueryEndpoint string) (v1.API, error) {
  * Example parsing of the instant query response.
  */
 func InstantQuery(api v1.API, query string) (v1.Warnings, interface{}, error) {
-	result, warnings, _, err := api.Query(context.Background(), query, time.Now())
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, warnings, _, err := api.Query(ctx, query, time.Now())
 	if err != nil {
 		return warnings, nil, fmt.Errorf("Failed to run query: %s", err.Error())
 	}
@@ -294,8 +306,11 @@ func ProbeOTLP(client *http.Client, endpoint string, queryClient v1.API, cluster
 		return err
 	}
 	samples, ok := result.(model.Vector)
-	if len(warnings) != 0 || !ok || len(samples) == 0 {
+	if len(warnings) != 0 || !ok {
 		return fmt.Errorf("no fresh run-specific OTLP samples: warnings=%v", warnings)
+	}
+	if len(samples) == 0 {
+		return fmt.Errorf("Metric otlpapp.intgauge is missing")
 	}
 	return nil
 }

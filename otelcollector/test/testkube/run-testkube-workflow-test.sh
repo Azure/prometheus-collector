@@ -112,15 +112,26 @@ kubectl() {
             printf '{"id":"execution-%s"}\n' "$4"
             ;;
         "testkube watch")
+            [[ "$MOCK_CASE" != watch-stuck ]] || /usr/bin/sleep 10
             [[ "$MOCK_CASE" != watch-failure ]]
             ;;
         "testkube get")
             status=passed
+            [[ "$MOCK_CASE" != status-unavailable ]] || return 1
             [[ "$MOCK_CASE" != execution-failure ]] || status=failed
-            if [[ "$MOCK_CASE" == running-then-passed ]]; then
+            if [[ "$MOCK_CASE" == running-then-passed || "$MOCK_CASE" == status-timeout-then-passed || "$MOCK_CASE" == running-long || "$MOCK_CASE" == intermediate-states ]]; then
                 count=$(( $(cat "$MOCK_DIR/get-count" 2>/dev/null || echo 0) + 1 ))
                 echo "$count" > "$MOCK_DIR/get-count"
-                [[ "$count" -ne 1 ]] || status=running
+                if [[ "$MOCK_CASE" == status-timeout-then-passed && "$count" -eq 1 ]]; then
+                    return 124
+                fi
+                if [[ "$count" -eq 1 || ( "$MOCK_CASE" == running-long && "$count" -le 14 ) ]]; then
+                    status=running
+                fi
+                if [[ "$MOCK_CASE" == intermediate-states ]]; then
+                    states=(assigned starting scheduling pausing paused resuming stopping passed)
+                    status="${states[$((count - 1))]}"
+                fi
             fi
             printf '{"id":"%s","workflow":{"name":"%s"},"result":{"status":"%s"}}\n' "$4" "${4#execution-}" "$status"
             ;;
@@ -133,26 +144,47 @@ kubectl() {
 }
 export -f kubectl
 
-for scenario in explicit-workflow running-then-passed execution-failure watch-failure artifact-failure; do
+timeout() {
+    duration="$1"
+    shift
+    if [[ "$1" == kubectl ]]; then
+        kubectl "${@:2}"
+    else
+        command timeout "$duration" "$@"
+    fi
+}
+export -f timeout
+
+for scenario in explicit-workflow running-then-passed execution-failure watch-failure artifact-failure watch-stuck status-timeout-then-passed status-unavailable running-long intermediate-states; do
     export MOCK_CASE="$scenario"
     export MOCK_DIR="$test_dir/$scenario"
     mkdir -p "$MOCK_DIR"
     printf 'kind: TestWorkflow\nmetadata:\n  name: renderedcustom\n' > "$MOCK_DIR/generated.yaml"
     case_dir="$MOCK_DIR/executions/execution-renderedcustom"
     status=0
-    bash "$workflow_script" --run-existing "$MOCK_DIR/generated.yaml" "$MOCK_DIR/executions" \
+    limit=3s
+    [[ "$scenario" != running-long && "$scenario" != intermediate-states ]] || limit=15s
+    timeout "$limit" bash "$workflow_script" --run-existing "$MOCK_DIR/generated.yaml" "$MOCK_DIR/executions" \
         > "$MOCK_DIR/output" 2>&1 || status=$?
     expected=passed
     [[ "$scenario" != execution-failure ]] || expected=failed
     if [[ "$scenario" == artifact-failure ]]; then
         ok=$([[ "$status" -ne 0 && -f "$case_dir/execution.json" ]] && echo yes || true)
+    elif [[ "$scenario" == status-unavailable ]]; then
+        ok=$([[ "$status" -ne 0 && "$status" -ne 124 && -f "$case_dir/submission.json" ]] && echo yes || true)
     else
         ok=$([[ "$status" -eq 0 && -f "$case_dir/artifacts/artifact" ]] \
             && jq -e '.id == "execution-renderedcustom"' "$case_dir/submission.json" > /dev/null \
             && jq -e --arg s "$expected" '.result.status == $s' "$case_dir/execution.json" > /dev/null \
             && [[ $(grep -c '^testkube run ' "$MOCK_DIR/commands") -eq 1 ]] && echo yes || true)
     fi
-    if [[ "$scenario" == running-then-passed && "$(cat "$MOCK_DIR/get-count")" -ne 2 ]]; then
+    if [[ ( "$scenario" == running-then-passed || "$scenario" == status-timeout-then-passed ) && "$(cat "$MOCK_DIR/get-count")" -ne 2 ]]; then
+        ok=""
+    fi
+    if [[ "$scenario" == running-long && "$(cat "$MOCK_DIR/get-count")" -ne 15 ]]; then
+        ok=""
+    fi
+    if [[ "$scenario" == intermediate-states && "$(cat "$MOCK_DIR/get-count")" -ne 8 ]]; then
         ok=""
     fi
     if [[ "$ok" != yes ]]; then

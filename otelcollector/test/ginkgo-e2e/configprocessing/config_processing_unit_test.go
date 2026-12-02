@@ -28,6 +28,37 @@ func TestMonitorAccessAssertions(t *testing.T) {
 	}
 }
 
+func TestAnnotationControlReadiness(t *testing.T) {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "control", Namespace: "fixture"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodRunning, PodIP: "10.0.0.1",
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	if err := validateAnnotationControl(pod, false); err != nil {
+		t.Fatal(err)
+	}
+	pod.Annotations = map[string]string{
+		"prometheus.io/scrape": "true", "prometheus.io/port": "2112", "prometheus.io/path": "/metrics",
+	}
+	if err := validateAnnotationControl(pod, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateAnnotationControl(pod, false); err == nil {
+		t.Fatal("an annotated unannotated control was accepted")
+	}
+	pod.Status.Conditions[0].Status = corev1.ConditionFalse
+	if err := validateAnnotationControl(pod, true); err == nil {
+		t.Fatal("an unready annotation control was accepted")
+	}
+	pod.Status.Conditions[0].Status = corev1.ConditionTrue
+	delete(pod.Annotations, "prometheus.io/port")
+	if err := validateAnnotationControl(pod, true); err == nil {
+		t.Fatal("an annotated control with the wrong endpoint was accepted")
+	}
+}
+
 func TestSettingsTransitionGuards(t *testing.T) {
 	now := time.Now()
 	pod := corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{

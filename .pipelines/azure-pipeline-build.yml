@@ -1946,11 +1946,13 @@ extends:
             $pushExitCode = $LASTEXITCODE
             $pushOutput | ForEach-Object { Write-Host $_ }
             if ($pushExitCode -ne 0) { exit $pushExitCode }
-            $imageDigest = $pushOutput | ForEach-Object {
-              if ("$_" -match 'digest:\s*(sha256:[0-9a-f]{64})') { $Matches[1] }
-            } | Select-Object -Last 1
-            if (-not $imageDigest) { throw "Windows 2019 image push did not return an immutable digest" }
-            Write-Host "##vso[task.setvariable variable=imageDigest;isOutput=true]$imageDigest"
+            if ("$(IS_SRE_BRANCH)" -eq "True") {
+              $imageDigest = $pushOutput | ForEach-Object {
+                if ("$_" -match 'digest:\s*(sha256:[0-9a-f]{64})') { $Matches[1] }
+              } | Select-Object -Last 1
+              if (-not $imageDigest) { throw "Windows 2019 image push did not return an immutable digest" }
+              Write-Host "##vso[task.setvariable variable=imageDigest;isOutput=true]$imageDigest"
+            }
           displayName: "Build: push image to dev ACR"
           name: pushWindows2019
       - job: Windows2022_Prometheus_Collector
@@ -2137,11 +2139,13 @@ extends:
             $pushExitCode = $LASTEXITCODE
             $pushOutput | ForEach-Object { Write-Host $_ }
             if ($pushExitCode -ne 0) { exit $pushExitCode }
-            $imageDigest = $pushOutput | ForEach-Object {
-              if ("$_" -match 'digest:\s*(sha256:[0-9a-f]{64})') { $Matches[1] }
-            } | Select-Object -Last 1
-            if (-not $imageDigest) { throw "Windows 2022 image push did not return an immutable digest" }
-            Write-Host "##vso[task.setvariable variable=imageDigest;isOutput=true]$imageDigest"
+            if ("$(IS_SRE_BRANCH)" -eq "True") {
+              $imageDigest = $pushOutput | ForEach-Object {
+                if ("$_" -match 'digest:\s*(sha256:[0-9a-f]{64})') { $Matches[1] }
+              } | Select-Object -Last 1
+              if (-not $imageDigest) { throw "Windows 2022 image push did not return an immutable digest" }
+              Write-Host "##vso[task.setvariable variable=imageDigest;isOutput=true]$imageDigest"
+            }
           displayName: "Build: push image to dev ACR"
           name: pushWindows2022
       - job: WindowsMultiArch_Prometheus_Collector

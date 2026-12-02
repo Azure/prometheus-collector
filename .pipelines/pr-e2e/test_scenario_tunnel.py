@@ -229,6 +229,73 @@ def test_refused_claim_does_not_close_existing_tunnel():
         shutil.rmtree(root)
 
 
+def test_private_api_starts_socket_activated_ssh_before_validation():
+    root = Path(".scenario-tunnel-" + uuid.uuid4().hex)
+    root.mkdir()
+    try:
+        (root / "tunnel").mkdir()
+        (root / "sshd-config").mkdir()
+        (root / "host.pub").write_text("ssh-ed25519 AAAA\n")
+        kubeconfig = root / "kubeconfig"
+        kubeconfig.write_text("clusters:\n- cluster:\n    server: https://fixture.azmk8s.io\n")
+        cluster = {"apiServerAccessProfile": {
+            "enablePrivateCluster": True, "enablePrivateClusterPublicFqdn": False,
+        }, "privateFqdn": "fixture.azmk8s.io"}
+
+        def generate_key(command, **_):
+            Path(command[-1] + ".pub").write_text("ssh-ed25519 fake\n")
+
+        host = SimpleNamespace(
+            args=SimpleNamespace(run_id=str(uuid.uuid4()), max_run_seconds=300, evidence=root),
+            scenario={"clusterFeatures": ["private-api"]}, kubeconfig=kubeconfig,
+            receipt={"resourceGroup": "group"}, az=lambda *_, **__: cluster,
+            commands=SimpleNamespace(run=generate_key, deadline=None),
+        )
+        setup = []
+        private_api = load_runner()["private_api"]
+        overrides = {
+            "tempfile": SimpleNamespace(TemporaryDirectory=lambda **_: nullcontext(str(root))),
+            "vm_script": lambda _host, _vm, script: setup.append(script) or {
+                "leaseOwner": "unsettled", "leaseUntil": 0,
+            },
+        }
+        with patch("shutil.which", return_value="ssh"), patch.dict(private_api.__wrapped__.__globals__, overrides):
+            with pytest.raises(RuntimeError, match="unsettled"):
+                with private_api(host, {
+                    "clusterName": "cluster", "orchestratorVmName": "vm",
+                    "orchestratorNsgName": "nsg", "orchestratorPublicIp": "192.0.2.1",
+                }):
+                    pass
+        runtime = root / "run" / "sshd"
+        service = root / "ssh-active"
+        script = setup[0].replace("/run/sshd", runtime.as_posix())
+        script = script.replace("/etc/ssh/sshd_config.d", (root / "sshd-config").as_posix())
+        script = script.replace("/etc/ssh/ssh_host_ed25519_key.pub", (root / "host.pub").as_posix())
+        prelude = """
+systemctl() {
+  case "$1" in
+    start) mkdir -p '@RUNTIME@'; touch '@SERVICE@';;
+    reload) test -f '@SERVICE@';;
+    *) return 1;;
+  esac
+}
+sshd() {
+  test -d '@RUNTIME@' || { echo 'Missing privilege separation directory' >&2; return 1; }
+  if [ "$1" = -T ]; then
+    printf 'allowtcpforwarding local\\nclientaliveinterval 15\\nclientalivecountmax 3\\n'
+  fi
+}
+getent() { echo '10.0.0.4 STREAM fixture'; }
+chown() { :; }
+""".replace("@RUNTIME@", runtime.as_posix()).replace("@SERVICE@", service.as_posix())
+        assert not runtime.exists()
+        result = shell_result(prelude + script, root, 1)
+        assert result["privateIp"] == "10.0.0.4"
+        assert service.exists()
+    finally:
+        shutil.rmtree(root)
+
+
 @pytest.mark.parametrize(("getent_status", "released"), [(2, True), (1, False)])
 def test_failed_account_creation_releases_only_after_proving_absence(getent_status, released):
     root = Path(".scenario-tunnel-" + uuid.uuid4().hex)

@@ -43,18 +43,27 @@ python otelcollector\test\scenarios\run-scenario.py preflight --scenario default
 `validate` and `plan` are offline; `preflight` reads Azure but creates nothing.
 Preflight and run use the scenario's matrix location unless `--location` overrides it.
 The [pipeline stages](../../../.pipelines/pr-e2e/README.md) require Build success
-and serialize access per fixture while different fixtures run in parallel. Cluster
-runs require the `Prometheus-Collector-<scenario>` deployment environment with
-an exclusive lock check. The runner resolves the Build
+and allow concurrent builds; per-fixture environment locks serialize access to
+each cluster. Cluster runs require the `Prometheus-Collector-<scenario>` deployment
+environment with an exclusive lock check. The runner resolves the Build
 image digests, reuses or creates the scenario's resource group, and runs the selected tests.
 TestKube clones the pipeline commit to run those tests.
 The pipeline supplies the pinned TestKube runner as `TEST_RUNNER_IMAGE`; the
 runner passes `SCENARIO_RUN_ID` to the tests for run-scoped monitor cleanup.
+TestKube's MinIO image is pinned to the approved ACR mirror; each scenario
+cluster's kubelet requires pull access to that registry.
 The Linux reference fixture starts its Python container first as a restartable
 init sidecar, preventing it from racing the Go container for port 2114. This
 requires Kubernetes 1.29+ with the SidecarContainers feature enabled. The runner
 waits for the reference deployment to become ready before starting tests.
-The evidence directory gets logs, JUnit/Ginkgo results and `result.json`.
+It restarts the target allocator first and checks its metrics and service access
+from the collector pods before restarting collectors. Configuration changes can
+still trigger independent kubelet restarts.
+The control-plane Istio variant temporarily adds the test endpoint and projected
+token mounts, then restores the affected deployment fields.
+Querymetrics stops scheduling tests after a failure; evidence identifies missing
+metrics from the checked-in querymetrics source. The evidence directory gets
+logs, JUnit/Ginkgo results and `result.json`.
 
 Clusters are kept between runs and reused only after ownership checks; the runner
 never deletes them. Each AMPLS run verifies its private-link configuration;
@@ -62,8 +71,10 @@ AMPLS-proxy also checks fresh ME configuration after restarting collectors.
 Settings fixture namespaces and runner RBAC are unique to each
 run. Each settings slot snapshots and restores its resources and refuses to reuse
 an existing run-scoped namespace. Only one run may use a cluster at a time
-(`kube-system/ama-e2e-workflow-hold`). If a run is interrupted, check that its
-TestKube execution has finished and settings were restored before clearing the hold.
+(`kube-system/ama-e2e-workflow-hold`). The runner does not restore fixtures until
+TestKube termination is confirmed. If a run is cancelled, stop any leftover
+execution before clearing its stale hold and letting the next run reset test
+resources. Never clear an active run's hold.
 
 ## Add a scenario
 

@@ -19,7 +19,9 @@ if [[ "${1:-}" == "--run-existing" ]]; then
     fi
     manifest="$2"
     evidence_directory="$3"
-    terminal='^(passed|failed|aborted|timeout|canceled|cancelled|skipped)$'
+    terminal='^(passed|failed|aborted|canceled)$'
+    # Leave time before the parent timeout to save terminal status and download artifacts.
+    deadline=$((SECONDS + 12500))
 
     [[ -f "$manifest" ]] || { echo "Error: Rendered TestWorkflow manifest does not exist: $manifest" >&2; exit 1; }
     resources=$(kubectl get -f "$manifest" -o json) || {
@@ -43,30 +45,37 @@ if [[ "${1:-}" == "--run-existing" ]]; then
             && printf '%s\n' "$submission" > "$case_directory/submission.json" || {
             echo "Error: Could not save TestKube submission evidence for $execution_id" >&2; exit 1; }
 
-        kubectl testkube watch testworkflowexecution "$execution_id" || \
-            echo "Warning: TestKube watch failed; checking execution $execution_id directly" >&2
-        execution="" status=""
-        for attempt in {1..13}; do
-            if execution=$(kubectl testkube get testworkflowexecution "$execution_id" --output json); then
+        execution="" status="" failures=0
+        while (( SECONDS < deadline )); do
+            if execution=$(timeout 15s kubectl testkube get testworkflowexecution "$execution_id" --output json); then
+                failures=0
                 jq -e --arg id "$execution_id" --arg workflow "$workflow" \
                     'type == "object" and .id == $id and .workflow.name == $workflow and
                      (.result.status | type == "string")' <<< "$execution" > /dev/null || {
                     echo "Error: TestKube returned mismatched execution evidence for $execution_id" >&2; exit 1; }
                 status=$(jq -r '.result.status' <<< "$execution")
                 [[ "$status" =~ $terminal ]] && break
-                [[ "$status" =~ ^(queued|running)$ ]] || {
+                [[ "$status" =~ ^(queued|assigned|starting|scheduling|running|pausing|paused|resuming|stopping)$ ]] || {
                     echo "Error: Unknown TestKube execution status '$status' for $execution_id" >&2; exit 1; }
             else
                 status=""
+                ((failures += 1))
+                (( failures < 13 )) || break
             fi
-            [[ "$attempt" -lt 13 ]] && sleep 5
+            sleep 5
         done
         if [[ -n "$execution" ]]; then
             printf '%s\n' "$execution" > "$case_directory/execution.json" || {
                 echo "Error: Could not save TestKube execution evidence for $execution_id" >&2; exit 1; }
         fi
         [[ "$status" =~ $terminal ]] || {
-            echo "Error: TestWorkflow $workflow did not reach a terminal status" >&2; exit 1; }
+            if (( failures >= 13 )); then
+                echo "Error: TestKube status unavailable for $execution_id" >&2
+            else
+                echo "Error: TestWorkflow $workflow did not reach a terminal status before the deadline" >&2
+            fi
+            exit 1
+        }
         mkdir "$case_directory/artifacts" && kubectl testkube download artifacts "$execution_id" \
             --download-dir "$case_directory/artifacts" --format folder || {
             echo "Error: Could not download TestKube artifacts for $execution_id" >&2; exit 1; }

@@ -1,6 +1,7 @@
 package configprocessing
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -11,6 +12,8 @@ import (
 	. "github.com/onsi/gomega"
 	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/prometheus/config"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"prometheus-collector/otelcollector/test/utils"
 )
 
@@ -148,8 +151,42 @@ func expectAuthRecovered(api promv1.API, cluster string, jobs, metrics []string,
 	}
 }
 
+func validateAnnotationControl(pod *corev1.Pod, annotated bool) error {
+	ready := false
+	for _, condition := range pod.Status.Conditions {
+		ready = ready || (condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue)
+	}
+	if pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" || !ready {
+		return fmt.Errorf("annotation control %s/%s is not ready", pod.Namespace, pod.Name)
+	}
+	scrape, exists := pod.Annotations["prometheus.io/scrape"]
+	if (!annotated && exists) || (annotated && (scrape != "true" ||
+		pod.Annotations["prometheus.io/port"] != "2112" || pod.Annotations["prometheus.io/path"] != "/metrics")) {
+		return fmt.Errorf("annotation control %s/%s has unexpected scrape annotations", pod.Namespace, pod.Name)
+	}
+	return nil
+}
+
 func expectAnnotationNamespaces(api promv1.API, cluster string, expected annotationExpectation, after time.Time) {
 	checkTargets := func() error {
+		for _, control := range []struct {
+			namespace, name string
+			annotated       bool
+		}{
+			{"ama-settings-included", "unannotated-target", false},
+			{"ama-settings-included-similar", "annotation-target", true},
+		} {
+			namespace := utils.ScenarioNamespace(control.namespace)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			pod, err := K8sClient.CoreV1().Pods(namespace).Get(ctx, control.name, metav1.GetOptions{})
+			cancel()
+			if err != nil {
+				return fmt.Errorf("annotation control %s/%s: %w", namespace, control.name, err)
+			}
+			if err := validateAnnotationControl(pod, control.annotated); err != nil {
+				return err
+			}
+		}
 		responses, err := utils.QueryCollectorPromUI("/api/v1/status/config")
 		if err != nil {
 			return err

@@ -23,7 +23,7 @@ LINUX_ARCHITECTURE_POLICY = (
 )
 
 
-def registry_json(kind, reference):
+def registry_json(kind, reference, timeout=60):
     headers = {"Accept": ", ".join((
         "application/vnd.oci.image.index.v1+json",
         "application/vnd.oci.image.manifest.v1+json",
@@ -32,7 +32,7 @@ def registry_json(kind, reference):
     ))}
     request = Request(f"https://{REPOSITORY.split('/', 1)[0]}/v2/"
                       f"{REPOSITORY.split('/', 1)[1]}/{kind}/{reference}", headers=headers)
-    with urlopen(request, timeout=60) as response:
+    with urlopen(request, timeout=timeout) as response:
         raw = response.read()
     actual = "sha256:" + hashlib.sha256(raw).hexdigest()
     if reference.startswith("sha256:") and actual != reference:
@@ -40,12 +40,21 @@ def registry_json(kind, reference):
     return json.loads(raw), actual
 
 
-def resolve_tag(name, tag):
+def resolve_tag(name, tag, deadline=None):
     if not re.fullmatch(r"(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}|sha256:[0-9a-f]{64})", tag):
         raise ValueError("Expected a published image tag or manifest digest")
+
+    def read(kind, reference):
+        if deadline is None:
+            return registry_json(kind, reference)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("Execution time budget exhausted during image lookup")
+        return registry_json(kind, reference, timeout=min(60, remaining))
+
     for attempt in range(12):
         try:
-            root, digest = registry_json("manifests", tag)
+            root, digest = read("manifests", tag)
             index_ref = REPOSITORY + "@" + digest
             images = []
             for child in root.get("manifests", [{"digest": digest}]):
@@ -55,8 +64,8 @@ def resolve_tag(name, tag):
                     continue
                 if not re.fullmatch(r"sha256:[0-9a-f]{64}", child["digest"]):
                     raise ValueError("Expected immutable child manifest digest")
-                manifest = root if child["digest"] == digest else registry_json("manifests", child["digest"])[0]
-                config, _ = registry_json("blobs", manifest["config"]["digest"])
+                manifest = root if child["digest"] == digest else read("manifests", child["digest"])[0]
+                config, _ = read("blobs", manifest["config"]["digest"])
                 for key in ("os", "architecture"):
                     if key in descriptor and descriptor[key] != config[key]:
                         raise ValueError("Index platform does not match child configuration")
@@ -72,7 +81,8 @@ def resolve_tag(name, tag):
             if error.code not in (404, 429, 502, 503, 504) or attempt == 11:
                 raise
             print(f"MCR publication unavailable ({error.code}); retrying image lookup", file=sys.stderr, flush=True)
-            time.sleep(15)
+            delay = 15 if deadline is None else min(15, max(0, deadline - time.monotonic()))
+            time.sleep(delay)
 
 
 def utc(value):

@@ -24,6 +24,42 @@ def load_runner():
         return runpy.run_path(str(RUNNER))
 
 
+def test_testkube_bootstrap_uses_available_minio_mirror(tmp_path):
+    runner = load_runner()
+    helm_calls = []
+
+    def az(*args, **_):
+        if args[:2] == ("identity", "create"):
+            return {"principalId": "p", "name": "tests", "clientId": "c"}
+        if args[:3] == ("role", "assignment", "list"):
+            return [{"scope": "ws", "principalId": args[4],
+                     "roleDefinitionId": runner["RBAC_MONITORING_DATA_READER"]}]
+        if args[:2] == ("aks", "show"):
+            return {"kubernetesVersion": "1.36.5", "autoUpgradeProfile": {"upgradeChannel": "stable"},
+                    "oidcIssuerProfile": {"issuerUrl": "https://issuer"},
+                    "securityProfile": {"workloadIdentity": {"enabled": True}}}
+        return {}
+
+    def kube(*args, **_):
+        if args[:2] == ("get", "deployments"):
+            return {"items": [{"metadata": {"name": "testkube-api-server"}}]}
+        return "testworkflows\n" if args[0] == "api-resources" else ""
+
+    host = SimpleNamespace(receipt={"resourceGroup": "rg"}, scenario={"clusterFeatures": []},
+                           args=SimpleNamespace(evidence=tmp_path), kubeconfig=tmp_path / "kubeconfig",
+                           az=az, kube=kube,
+                           commands=SimpleNamespace(run=lambda args, **_: helm_calls.append(args)))
+    runner["bootstrap_testkube"](
+        host, {"workspaceId": "ws", "clusterName": "aks", "queryEndpoint": "endpoint"},
+        "chart.tgz", "u", "User")
+    helm = helm_calls[0]
+    values = dict(helm[i + 1].split("=", 1) for i, value in enumerate(helm[:-1]) if value == "--set-string")
+    assert values["testkube-api.minio.image.registry"] == "ciosstestimageacrmirror.azurecr.io"
+    assert values["testkube-api.minio.image.repository"] == "thirdparty/testkube/minio"
+    assert values["testkube-api.minio.image.digest"] == \
+        "sha256:a0a65125d2fca907e213ec2381f43d7ad792f166a2d44050571850f87f0f24fd"
+
+
 def write_report_pair(path, status, secret, *, complete=True, missing=None):
     path.mkdir(parents=True, exist_ok=True)
     failure = (f'<failure message="{secret}">{secret}</failure>' if status == "failed"
@@ -81,7 +117,7 @@ def test_operator_hardening_specs_must_run(tmp_path, workflow, second_state, pas
                 public(reports, tmp_path / "published", workflow=workflow)
 
 
-def test_container_log_failure_is_reported_with_timestamp_and_redacted_secrets(tmp_path, capsys, monkeypatch):
+def test_container_log_failure_reports_only_allowlisted_details(tmp_path, capsys, monkeypatch):
     reports = tmp_path / "private"
     reports.mkdir()
     monkeypatch.setenv("SCENARIO_TEST_TOKEN", "environment-secret")
@@ -89,7 +125,8 @@ def test_container_log_failure_is_reported_with_timestamp_and_redacted_secrets(t
         "Expected an error not to occur:\n"
         "Logs for container prometheus-collector in pod ama-metrics-123 contain errors:\n "
         "2026-12-01T20:05:44.123456789Z Error sending metrics: Authorization=Bearer secret-token "
-        'api_key="key-value" environment-secret https://user:pass@example.com/path?sig=signed-value '
+        'api_key="key-value" credentials=SyntheticCredentialValue123 environment-secret '
+        'https://user:pass@example.com/path?sig=signed-value '
         '##vso[task.setvariable variable=test]injected\n'
     )
     (reports / "ginkgo.json").write_text(json.dumps([{
@@ -109,8 +146,9 @@ def test_container_log_failure_is_reported_with_timestamp_and_redacted_secrets(t
     assert not public(reports, tmp_path / "published", workflow="containerstatus")
     output = capsys.readouterr().out
     assert "pod=ama-metrics-123" in output and "container=prometheus-collector" in output
-    assert "2026-12-01T20:05:44.123456789Z" in output and "Error sending metrics" in output
-    for secret in ("secret-token", "key-value", "environment-secret", "user:pass", "signed-value"):
+    assert "2026-12-01T20:05:44.123456789Z" in output and "category=metrics-send" in output
+    for secret in ("secret-token", "key-value", "SyntheticCredentialValue123", "environment-secret",
+                   "user:pass", "signed-value"):
         assert secret not in output
     assert "##vso[" not in output
 
@@ -181,6 +219,45 @@ def test_acns_failure_reports_only_controlled_expected_actual_diagnostic(tmp_pat
         published = path.read_text()
         assert "expected=reference_service_ready actual=connection_refused" in published
         assert "unrelated private failure text" not in published
+
+
+@pytest.mark.parametrize(("metric", "allowed"), [
+    ("request_processing_seconds_count", True),
+    ("networkobservability_forward_bytes", True),
+    ("node_network_receive_bytes_total", True),
+    ("windows_cpu_time_total", True),
+    ("up", True),
+    ("otlpapp.intgauge", True),
+    ("otlpapp.intcounter.total", True),
+    ("unpublished_secret_value", False),
+])
+def test_missing_metric_diagnostic_only_publishes_known_metric(tmp_path, capsys, metric, allowed):
+    reports = tmp_path / "private"
+    reports.mkdir()
+    (reports / "ginkgo.json").write_text(json.dumps([{
+        "SuiteDescription": "Query Metrics Test Suite", "SuiteSucceeded": False,
+        "SpecReports": [{
+            "ContainerHierarchyTexts": ["Query Metrics Test Suite"],
+            "LeafNodeType": "It", "LeafNodeText": "prometheus-reference-app",
+            "State": "failed", "Failure": {
+                "Location": {"FileName": "otelcollector/test/ginkgo-e2e/querymetrics/query_metrics_test.go",
+                             "LineNumber": 592},
+                "Message": f"Metric {metric} is missing"
+                           f"{' for node node-2' if metric == 'windows_cpu_time_total' else ''}"
+                           "\nunrelated private failure text",
+            },
+        }],
+    }]))
+    (reports / "junit.xml").write_text("<testsuite><testcase><failure/></testcase></testsuite>")
+    public = load_runner()["public_testkube_reports"]
+    assert not public(reports, tmp_path / "published", workflow="querymetrics")
+    output = capsys.readouterr().out
+    for path in (tmp_path / "published" / "ginkgo.json", tmp_path / "published" / "junit.xml"):
+        published = path.read_text()
+        assert ("Missing metric: " + metric in published) is allowed
+        assert "unrelated private failure text" not in published
+    assert ("Missing metric: " + metric in output) is allowed
+    assert "unpublished_secret_value" not in output
 
 
 def test_image_audit_keeps_derived_evidence_without_logging_pod_environment():
@@ -266,6 +343,7 @@ def test_image_audit_waits_for_terminating_collector():
     class Host:
         def __init__(self, retained=False):
             self.reads, self.retained = 0, retained
+            self.commands = SimpleNamespace(deadline=None)
 
         def kube(self, *args, **_kwargs):
             if args[1] == "nodes":

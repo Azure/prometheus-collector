@@ -17,8 +17,11 @@ func FreshMetricQuery(selector string, notBefore time.Time) string {
 }
 
 func ValidateMetricSamples(samples model.Vector, metric, job, cluster string, now time.Time, requireUp bool) error {
-	if cluster == "" || len(samples) == 0 {
-		return fmt.Errorf("expected cluster and nonempty samples for %s/%s", job, metric)
+	if cluster == "" {
+		return fmt.Errorf("expected cluster for %s/%s", job, metric)
+	}
+	if len(samples) == 0 {
+		return fmt.Errorf("Metric %s is missing", metric)
 	}
 	for _, sample := range samples {
 		if sample == nil {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -55,6 +56,17 @@ func TestLabelMetricQuery(t *testing.T) {
 		if got := labelMetricQuery("up", test.job, test.runID); got != test.want {
 			t.Errorf("query = %q, want %q", got, test.want)
 		}
+	}
+}
+
+func TestValidateMetricSamplesNamesMissing(t *testing.T) {
+	err := utils.ValidateMetricSamples(nil, "networkobservability_forward_bytes", "networkobservability-retina", "cluster", time.Now(), false)
+	if err == nil || err.Error() != "Metric networkobservability_forward_bytes is missing" {
+		t.Fatalf("unexpected missing-metric error: %v", err)
+	}
+	err = utils.ValidateMetricSamples(model.Vector{nil}, "up", "node", "", time.Now(), false)
+	if err == nil || strings.Contains(err.Error(), "is missing") {
+		t.Fatalf("empty cluster reported as a missing metric: %v", err)
 	}
 }
 
@@ -137,6 +149,37 @@ func freshNodeSamples(g Gomega, client v1.API, metric, job, cluster string, star
 	return samples
 }
 
+func expectFreshNodeCoverage(g Gomega, samples model.Vector, pods []corev1.Pod, metric string) {
+	for _, pod := range pods {
+		g.Expect(pod.Spec.NodeName).NotTo(BeEmpty())
+		found := false
+		for _, sample := range samples {
+			found = found || string(sample.Metric["instance"]) == pod.Spec.NodeName
+		}
+		g.Expect(found).To(BeTrue(), "Metric %s is missing for node %s", metric, pod.Spec.NodeName)
+	}
+}
+
+func TestFreshNodeCoverageReportsMissingMetric(t *testing.T) {
+	pods := []corev1.Pod{
+		{Spec: corev1.PodSpec{NodeName: "node-1"}},
+		{Spec: corev1.PodSpec{NodeName: "node-2"}},
+	}
+	samples := model.Vector{&model.Sample{Metric: model.Metric{"instance": "node-1"}}}
+	message := ""
+	g := NewGomega(func(text string, _ ...int) { message = text })
+	expectFreshNodeCoverage(g, samples, pods, "windows_cpu_time_total")
+	if !strings.Contains(message, "Metric windows_cpu_time_total is missing for node node-2") {
+		t.Fatalf("missing node metric not named: %s", message)
+	}
+	samples = append(samples, &model.Sample{Metric: model.Metric{"instance": "node-2"}})
+	message = ""
+	expectFreshNodeCoverage(g, samples, pods, "windows_cpu_time_total")
+	if message != "" {
+		t.Fatalf("complete node coverage failed: %s", message)
+	}
+}
+
 func TestFreshNodeSamples(t *testing.T) {
 	for _, test := range []struct {
 		metric, job string
@@ -164,10 +207,19 @@ func TestFreshNodeSamples(t *testing.T) {
 				t.Fatal(err)
 			}
 			failed := false
-			g := NewGomega(func(string, ...int) { failed = true })
+			message := ""
+			g := NewGomega(func(text string, _ ...int) {
+				if !failed {
+					message = text
+				}
+				failed = true
+			})
 			freshNodeSamples(g, v1.NewAPI(client), test.metric, test.job, "cluster", started, test.requireUp)
 			if !failed {
 				t.Fatal("a sample scraped before the test was accepted")
+			}
+			if !strings.Contains(message, "Metric "+test.metric+" is missing") {
+				t.Fatalf("missing metric was not named: %s", message)
 			}
 			sourceTime = started.Add(time.Second)
 			failed = false
@@ -270,13 +322,7 @@ var _ = Describe("Scenario cluster metrics", func() {
 		for _, metric := range []string{"windows_cpu_time_total", "windows_memory_available_bytes", "windows_container_cpu_usage_seconds_total"} {
 			Eventually(func(g Gomega) {
 				samples := freshNodeSamples(g, PrometheusQueryClient, metric, "windows-exporter", expectedCluster, started, false)
-				for _, pod := range pods {
-					found := false
-					for _, sample := range samples {
-						found = found || string(sample.Metric["instance"]) == pod.Spec.NodeName
-					}
-					g.Expect(found).To(BeTrue(), "node %s has no fresh %s sample", pod.Spec.NodeName, metric)
-				}
+				expectFreshNodeCoverage(g, samples, pods, metric)
 			}, 8*time.Minute, 15*time.Second).Should(Succeed())
 		}
 	})
@@ -287,10 +333,12 @@ var _ = Describe("Scenario cluster metrics", func() {
 		Expect(nodePods).NotTo(BeEmpty(), "ACNS basic metrics require Linux collector nodes")
 		podName, podNamespace := os.Getenv("SCENARIO_POD_NAME"), os.Getenv("SCENARIO_POD_NAMESPACE")
 		podUID, probeImage := os.Getenv("SCENARIO_POD_UID"), os.Getenv("SCENARIO_PROBE_IMAGE")
+		runID := os.Getenv("SCENARIO_RUN_ID")
 		Expect(podName).NotTo(BeEmpty(), "workflow pod name is required for ACNS attribution")
-		Expect(podNamespace).NotTo(BeEmpty(), "workflow pod namespace is required for ACNS attribution")
+		Expect(podNamespace).To(Equal("testkube"), "ACNS probe cleanup requires the TestKube namespace")
 		Expect(podUID).NotTo(BeEmpty(), "workflow pod UID is required for ACNS probe cleanup")
 		Expect(probeImage).NotTo(BeEmpty(), "workflow runner image is required for ACNS probing")
+		Expect(runID).To(MatchRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`))
 
 		client := &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{Proxy: nil}}
 		nodeJob, nodeMetric := "networkobservability-retina", "networkobservability_forward_bytes"
@@ -315,7 +363,7 @@ var _ = Describe("Scenario cluster metrics", func() {
 						notBefore = baselineStarted
 					}
 					samples := utils.FreshSamples(g, PrometheusQueryClient, query, notBefore)
-					g.Expect(samples).NotTo(BeEmpty())
+					g.Expect(samples).NotTo(BeEmpty(), "Metric %s is missing", target.metric)
 					baseline = acnsCounterSnapshot(samples, "")
 				}, 8*time.Minute, 15*time.Second).Should(Succeed())
 				started = time.Now()
@@ -335,9 +383,15 @@ var _ = Describe("Scenario cluster metrics", func() {
 				Expect(before).To(BeEmpty(), "new ACNS DNS probe must not have existing metrics")
 
 				zero, deadline, ttl, automount := int32(0), int64(1200), int32(900), false
+				probeLabels := map[string]string{
+					"ama-metrics.azure.com/scenario-run": runID,
+					"ama-metrics.azure.com/acns-probe":   "dns",
+				}
+				podLabels := maps.Clone(probeLabels)
+				podLabels["azure.workload.identity/use"] = "true"
 				job := &batchv1.Job{
 					ObjectMeta: metav1.ObjectMeta{
-						Name: probeJob, Namespace: podNamespace,
+						Name: probeJob, Namespace: podNamespace, Labels: probeLabels,
 						OwnerReferences: []metav1.OwnerReference{{
 							APIVersion: "v1", Kind: "Pod", Name: podName, UID: types.UID(podUID),
 						}},
@@ -345,7 +399,7 @@ var _ = Describe("Scenario cluster metrics", func() {
 					Spec: batchv1.JobSpec{
 						BackoffLimit: &zero, ActiveDeadlineSeconds: &deadline, TTLSecondsAfterFinished: &ttl,
 						Template: corev1.PodTemplateSpec{
-							ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"azure.workload.identity/use": "true"}},
+							ObjectMeta: metav1.ObjectMeta{Labels: podLabels},
 							Spec: corev1.PodSpec{
 								ServiceAccountName: "testkube-api-server-tests-job", AutomountServiceAccountToken: &automount,
 								RestartPolicy: corev1.RestartPolicyNever,
@@ -377,22 +431,11 @@ func main() {
 					},
 				}
 				started = time.Now()
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				created, err := K8sClient.BatchV1().Jobs(podNamespace).Create(ctx, job, metav1.CreateOptions{})
-				cancel()
-				Expect(err).NotTo(HaveOccurred())
 				var probePod string
-				Eventually(func(g Gomega) {
-					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-					defer cancel()
-					pods, err := K8sClient.CoreV1().Pods(podNamespace).List(ctx, metav1.ListOptions{
-						LabelSelector: "batch.kubernetes.io/controller-uid=" + string(created.UID),
-					})
-					g.Expect(err).NotTo(HaveOccurred())
-					g.Expect(pods.Items).To(HaveLen(1), "ACNS DNS job must own one probe pod")
-					probePod = pods.Items[0].Name
-				}, 8*time.Minute, 5*time.Second).Should(Succeed())
 				DeferCleanup(func() {
+					if probePod == "" {
+						return
+					}
 					_, stderr, err := utils.ExecCmd(K8sClient, Cfg, probePod, "dns", podNamespace,
 						[]string{"/bin/sh", "-c", ": > /tmp/acns-stop"})
 					Expect(err).NotTo(HaveOccurred(), "failed to stop ACNS DNS probe: %s", stderr)
@@ -404,6 +447,20 @@ func main() {
 						g.Expect(pod.Status.Phase).To(Equal(corev1.PodSucceeded), "ACNS DNS probe did not stop cleanly")
 					}, 2*time.Minute, 5*time.Second).Should(Succeed())
 				})
+				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				created, err := K8sClient.BatchV1().Jobs(podNamespace).Create(ctx, job, metav1.CreateOptions{})
+				cancel()
+				Expect(err).NotTo(HaveOccurred())
+				Eventually(func(g Gomega) {
+					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+					defer cancel()
+					pods, err := K8sClient.CoreV1().Pods(podNamespace).List(ctx, metav1.ListOptions{
+						LabelSelector: "batch.kubernetes.io/controller-uid=" + string(created.UID),
+					})
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(pods.Items).To(HaveLen(1), "ACNS DNS job must own one probe pod")
+					probePod = pods.Items[0].Name
+				}, 8*time.Minute, 5*time.Second).Should(Succeed())
 				Eventually(func(g Gomega) {
 					ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 					defer cancel()
@@ -458,14 +515,7 @@ func main() {
 					"SCENARIO_ACNS expected=fresh_metric_samples actual=empty metric=%s job=%s samples=%d baseline=%d",
 					target.metric, target.job, len(samples), len(baseline))
 				if target.job == nodeJob {
-					for _, pod := range nodePods {
-						g.Expect(pod.Spec.NodeName).NotTo(BeEmpty())
-						found := false
-						for _, sample := range samples {
-							found = found || string(sample.Metric["instance"]) == pod.Spec.NodeName
-						}
-						g.Expect(found).To(BeTrue(), "node %s has no fresh managed %s sample", pod.Spec.NodeName, nodeJob)
-					}
+					expectFreshNodeCoverage(g, samples, nodePods, target.metric)
 				}
 				observedTraffic := false
 				for fingerprint, value := range acnsCounterSnapshot(samples, source) {
@@ -493,7 +543,7 @@ func main() {
 			Expect(warnings).To(BeEmpty())
 			samples, ok := result.(model.Vector)
 			Expect(ok).To(BeTrue())
-			Expect(samples).NotTo(BeEmpty())
+			Expect(samples).NotTo(BeEmpty(), "Metric %s is missing", metric)
 			baselines[metric] = map[string]model.SampleValue{}
 			for _, sample := range samples {
 				key := string(sample.Metric["instance"]) + "/" + string(sample.Metric["device"])
@@ -542,14 +592,7 @@ func main() {
 			started := time.Now()
 			Eventually(func(g Gomega) {
 				samples := freshNodeSamples(g, PrometheusQueryClient, "up", "kubelet", expectedCluster, started, true)
-				for _, pod := range pods {
-					g.Expect(pod.Spec.NodeName).NotTo(BeEmpty())
-					found := false
-					for _, sample := range samples {
-						found = found || string(sample.Metric["instance"]) == pod.Spec.NodeName
-					}
-					g.Expect(found).To(BeTrue(), "node %s has no fresh kubelet sample", pod.Spec.NodeName)
-				}
+				expectFreshNodeCoverage(g, samples, pods, "up")
 			}, 8*time.Minute, 15*time.Second).Should(Succeed())
 		},
 		Entry("Linux", "ama-metrics-node"),

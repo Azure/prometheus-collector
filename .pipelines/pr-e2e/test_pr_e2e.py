@@ -436,6 +436,36 @@ def test_qualys_failure_retains_only_safe_diagnostic_categories(tmp_path):
     assert list(evidence.iterdir()) == [evidence / "metadata.json"]
 
 
+def test_qualys_distinguishes_findings_from_inner_scan_failure(tmp_path):
+    token = "private-oidc-token"
+    for name, windows, outer, inner, expected_failure in (
+            ("findings", False, 1, 0, False),
+            ("linux-error", False, 1, 2, True),
+            ("windows-error", True, 0, 3, True)):
+        def fake_run(command, **kwargs):
+            if command[:2] == ["docker", "run"]:
+                kwargs["stdout"].write(f"Qualys scan exit code: {inner}\n")
+                return SimpleNamespace(returncode=outer)
+            return SimpleNamespace(returncode=0, stdout="windows/amd64" if windows else "linux/amd64")
+
+        evidence = tmp_path / name
+        with patch("scan_qualys.oidc_token", return_value=token), \
+                patch("scan_qualys.subprocess.run", side_effect=fake_run), \
+                patch("scan_qualys.report") as report:
+            failure = None
+            try:
+                scan_qualys.scan("repo@sha256:" + "a" * 64, evidence, "volume", windows=windows)
+            except ValueError as error:
+                failure = error
+            assert (failure is not None) == expected_failure
+            if expected_failure:
+                assert "Qualys scan" in str(failure) and str(inner) in str(failure)
+                report.assert_not_called()
+            else:
+                report.assert_called_once_with(evidence)
+        assert token not in (evidence / "metadata.json").read_text()
+
+
 def test_unmatched_qualys_failure_keeps_only_allowlisted_words(tmp_path):
     token = "eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl"
     leaks = ["eyJhbGciOi", "https://qualys.example/api?sig=AbC123", "/comet/private", "HfQkZrTbWx", "hunter", "ACMEPASS"]
@@ -710,6 +740,217 @@ def test_scenario_resolves_only_the_producer_manifest(tmp_path):
                 raise AssertionError("A different resolved producer manifest was accepted")
 
 
+def test_scenario_budget_starts_before_image_resolution():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    execute = runpy.run_path(str(script))["execute"]
+    for existing, expected in ((None, 220), (190, 190)):
+        commands = SimpleNamespace(deadline=existing)
+
+        def resolve(*_):
+            assert commands.deadline == expected
+            raise ValueError("startup checked")
+
+        with patch.dict(execute.__globals__, {"resolve_build_images": resolve}), \
+                patch.dict(os.environ, {"BUILD_SOURCEVERSION": "a" * 40}), \
+                patch("time.monotonic", return_value=100):
+            try:
+                execute(SimpleNamespace(max_run_seconds=120), {"clusterFeatures": []}, {}, {}, {}, [], commands)
+            except ValueError as error:
+                assert str(error) == "startup checked"
+            else:
+                raise AssertionError("The startup check did not run")
+
+
+def test_scenario_budget_starts_before_subscription_lookup(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    main = runpy.run_path(str(script))["main"]
+    commands = SimpleNamespace(deadline=None)
+
+    def subscription(*_):
+        assert commands.deadline == 220
+        raise RuntimeError("startup checked")
+
+    with patch.dict(main.__globals__, {"Commands": lambda _: commands, "active_subscription": subscription}), \
+            patch.dict(os.environ, {"ENVIRONMENT_NAME": "Prometheus-Collector-default"}), \
+            patch("time.monotonic", return_value=100):
+        try:
+            main(["run", "--scenario", "default", "--evidence", str(tmp_path), "--max-run-seconds", "120"])
+        except RuntimeError as error:
+            assert str(error) == "startup checked"
+        else:
+            raise AssertionError("The startup check did not run")
+
+
+def test_ca_distrust_wait_and_query_respect_scenario_budget(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    verify = runpy.run_path(str(script))["verify_ca_recovery"]
+    mounts = [{"name": name, "mountPath": "/" + name}
+              for name in ("scenario-proxy-ca", "anchors-mariner", "anchors-ubuntu")]
+    pod = {"metadata": {"name": "collector", "ownerReferences": [{"kind": "ReplicaSet"}]},
+           "spec": {"containers": [{"name": "prometheus-collector"}]}}
+
+    for deadline, expected_sleeps, expected_timeouts in ((105, [5], []), (200, [90, 10], [10])):
+        clock, sleeps, timeouts, restores = [100], [], [], []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            clock[0] += seconds
+            assert clock[0] <= deadline, "CA observation wait exceeded scenario deadline"
+
+        def query(_request, *, timeout):
+            timeouts.append(timeout)
+            assert timeout <= deadline - clock[0], "CA observation query exceeded scenario deadline"
+            return nullcontext(StringIO('{"status":"success","data":{"resultType":"vector","result":[]}}'))
+
+        def kube(*args, **_):
+            if args[:2] == ("get", "pods"):
+                return {"items": [pod]}
+            if args[0] == "get":
+                return {"spec": {"template": {"spec": {"containers": [
+                    {"name": "prometheus-collector", "volumeMounts": copy.deepcopy(mounts)}
+                ]}}}}
+            if args[0] == "patch":
+                patch_data = json.loads(args[args.index("-p") + 1])
+                if patch_data[0]["value"] == mounts:
+                    restores.append(args[1])
+            if args[0] == "exec" and "cat" in args:
+                return json.dumps({"validateCertificates": 2})
+            if args[0] == "exec" and "scenario-ca-probe" in args:
+                return "certificate verify failed\nCURL_EXIT_CODE=60"
+            return ""
+
+        host = SimpleNamespace(
+            args=SimpleNamespace(run_id="123e4567-e89b-12d3-a456-426614174000", evidence=tmp_path),
+            commands=SimpleNamespace(deadline=deadline, run=lambda *_args, **_kwargs: "token"), kube=kube,
+        )
+        outputs = {"queryEndpoint": "https://query.example", "proxyEndpoint": "http://proxy",
+                   "dceMetricsIngestionEndpoint": "https://ingest.example"}
+        with patch.dict(verify.__globals__, {"network_probe_monitor": lambda *_: None, "urlopen": query}), \
+                patch("time.monotonic", side_effect=lambda: clock[0]), patch("time.sleep", side_effect=sleep):
+            try:
+                verify(host, outputs)
+            except RuntimeError as error:
+                assert "time budget exhausted" in str(error)
+            else:
+                raise AssertionError("CA observations continued after the scenario deadline")
+        assert sleeps == expected_sleeps
+        assert timeouts == expected_timeouts
+        assert len(restores) == 2
+        assert host.commands.deadline == deadline
+
+
+def test_registry_retries_respect_scenario_budget():
+    clock = [100]
+    timeouts = []
+    sleeps = []
+
+    def unavailable(_kind, _reference, *, timeout):
+        timeouts.append(timeout)
+        raise scan_trivy.HTTPError("https://example.invalid", 503, "unavailable", None, None)
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        clock[0] += seconds
+
+    with patch("scan_trivy.registry_json", side_effect=unavailable), \
+            patch("time.monotonic", side_effect=lambda: clock[0]), patch("time.sleep", side_effect=sleep):
+        try:
+            scan_trivy.resolve_tag("collector", "sha256:" + "a" * 64, deadline=112)
+        except RuntimeError as error:
+            assert "budget exhausted" in str(error)
+        else:
+            raise AssertionError("Image lookup exceeded the scenario budget")
+    assert timeouts == [12]
+    assert sleeps == [12]
+
+
+def test_retained_supported_aks_patch_is_reused(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    module = runpy.run_path(str(script))
+    host = module["Host"].__new__(module["Host"])
+    host.args = SimpleNamespace(subscription="subscription", location="westcentralus", evidence=tmp_path)
+    host.scenario = {"id": "default", "clusterFeatures": [], "platforms": ["linux"]}
+    host.assert_owned = lambda: {"location": "westcentralus"}
+    host.verify_deployment = lambda *_: None
+    cluster = {
+        "id": "/cluster", "location": "westcentralus", "kubernetesVersion": "1.36.2",
+        "provisioningState": "Succeeded", "powerState": {"code": "Running"},
+        "nodeResourceGroup": "nodes", "identity": {"type": "SystemAssigned"},
+        "networkProfile": {"networkPlugin": "azure", "networkPluginMode": "overlay"},
+        "agentPoolProfiles": [],
+    }
+    outputs = {"clusterName": "cluster", "clusterId": "/cluster", "nodeResourceGroupName": "nodes",
+               "identityType": "SystemAssigned", "amwManagedResourceGroupName": "managed"}
+
+    def az(*args, **_):
+        if args[:2] == ("group", "exists"):
+            return "true"
+        if args[:2] == ("aks", "list"):
+            return [{"id": "/cluster"}]
+        if args[:3] == ("deployment", "group", "show"):
+            return {"properties": {"outputs": {key: {"value": value} for key, value in outputs.items()}}}
+        if args[:2] == ("aks", "show"):
+            return cluster
+        raise AssertionError(args)
+
+    host.az = az
+    supported = {"1.36.2", "1.36.5"}
+    with patch.dict(module["Host"].persistent_state.__globals__, {"verify_pool_configuration": lambda *_: None}):
+        assert host.persistent_state({"SCENARIO_KUBERNETES_VERSION": "1.36.5"}, [{}], supported) == outputs
+        cluster["kubernetesVersion"] = "1.36.1"
+        try:
+            host.persistent_state({"SCENARIO_KUBERNETES_VERSION": "1.36.5"}, [{}], supported)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("An unsupported retained patch was accepted")
+
+    versions = {"values": [
+        {"isDefault": True, "patchVersions": {"1.36.2": {}, "1.36.5": {}}},
+        {"isPreview": True, "patchVersions": {"1.37.1": {}}},
+    ]}
+    class Retained:
+        def __init__(self, *_):
+            self.current_kubernetes_version = "1.36.2"
+
+        def persistent_state(self, _env, _pools, eligible):
+            assert eligible == supported
+            return outputs
+
+    preflight = module["preflight"]
+    checks = []
+    with patch.dict(preflight.__globals__, {
+        "Host": Retained, "compiled_parameters": lambda *_: {"nodePools": [{}]},
+        "verify_pool_parameters": lambda _parameters, _scenario, version: checks.append(version),
+        "save": lambda *_: None,
+    }):
+        result = preflight(host.args, host.scenario, SimpleNamespace(run=lambda *_args, **_kwargs: versions))
+    assert result["kubernetesVersion"] == "1.36.2"
+    assert checks == ["1.36.2"]
+
+
+def test_annotation_negative_controls_expose_metrics():
+    fixture = (Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" /
+               "settings" / "shared" / "annotation-targets.yaml")
+    documents = [document for document in yaml.safe_load_all(fixture.read_text()) if document]
+    namespaces = {doc["metadata"]["name"] for doc in documents if doc["kind"] == "Namespace"}
+    pods = {(doc["metadata"]["namespace"], doc["metadata"]["name"]): doc
+            for doc in documents if doc["kind"] == "Pod"}
+    assert "ama-settings-included-similar" in namespaces
+    for namespace, name, annotated in (
+        ("ama-settings-included", "unannotated-target", False),
+        ("ama-settings-included-similar", "annotation-target", True),
+    ):
+        pod = pods[(namespace, name)]
+        annotations = pod["metadata"].get("annotations", {})
+        assert ("prometheus.io/scrape" in annotations) is annotated
+        if annotated:
+            assert annotations["prometheus.io/scrape"] == "true"
+        container = pod["spec"]["containers"][0]
+        assert container["readinessProbe"]["httpGet"] == {"path": "/metrics", "port": "metrics"}
+        assert "weather_temperature" in " ".join(container["args"])
+
+
 def test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_path):
     baseline = "mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:" + "a" * 64
     candidate = "mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images@sha256:" + "b" * 64
@@ -961,9 +1202,11 @@ def test_candidate_workflow_rendering():
     assert {"name": "GOTOOLCHAIN", "value": "local"} in step["container"]["env"]
     assert 'GOTOOLCHAIN="$(go env GOVERSION)"' not in step["shell"]
     assert "selected" in step["shell"] and "--junit-report=/data/reports/junit.xml" in step["shell"]
+    assert "--fail-fast" not in step["shell"]
     assert spec["steps"][-1]["condition"] == "always" and "artifacts" in spec["steps"][-1]
     query_source = (testkube / "testkube-test-crs.yaml").read_text(encoding="utf-8")
     query = render(query_source, "querymetrics", sha, image, "managed-acns", {"EXPECTED_CLUSTER": "cluster"})
+    assert "--fail-fast" in query["spec"]["steps"][0]["shell"]
     query_env = query["spec"]["steps"][0]["container"]["env"]
     for name, field in (("SCENARIO_POD_NAME", "metadata.name"), ("SCENARIO_POD_NAMESPACE", "metadata.namespace"),
                         ("SCENARIO_POD_UID", "metadata.uid")):
@@ -982,6 +1225,114 @@ def test_mip_false_settings_selects_configprocessing_workflow():
     select = runpy.run_path(str(script))["settings_workflow"]
     template = "testkube-config-test-mip-false-crs.yaml"
     assert select({"id": "mip-false", "workflow": template}) == (template, "configprocessingmipfalse")
+
+
+def test_controlplane_istio_fixture_is_scoped_and_restored(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    slot = runpy.run_path(str(script))["settings_slot"]
+    token = "mcp-metrics-ama-metrics-token"
+    mount = "/var/run/secrets/ama-metrics"
+    endpoint = "MESH_MEMBER_METRICS_FQDN"
+    initial = {
+        "ama-metrics": {
+            "metadata": {"name": "ama-metrics", "resourceVersion": "1"},
+            "spec": {"template": {"spec": {
+                "volumes": [{"name": token, "secret": {"secretName": "existing"}}],
+                "containers": [{"name": "prometheus-collector",
+                                "env": [{"name": endpoint, "value": "https://existing.invalid"}],
+                                "volumeMounts": [{"name": token, "mountPath": mount}]}],
+            }}},
+        },
+        "ama-metrics-operator-targets": {
+            "metadata": {"name": "ama-metrics-operator-targets", "resourceVersion": "1"},
+            "spec": {"template": {"spec": {
+                "volumes": [],
+                "containers": [{"name": "targetallocator", "volumeMounts": []},
+                               {"name": "config-reader", "env": [], "volumeMounts": []}],
+            }}},
+        },
+    }
+    variant = {"id": "controlplane-istio", "addonParams": {}, "configmaps": [], "customResources": [],
+               "ginkgoLabels": ["config-processing-controlplane-istio-enabled"]}
+    lifecycle = {"resetConfigMaps": [], "settingsConfigMap": "settings", "namespace": "kube-system"}
+
+    for mode in ("success", "workflow-fails", "setup-fails", "unsettled", "external-change"):
+        deployments = copy.deepcopy(initial)
+        calls = []
+        failed_setup = False
+
+        def kube(*args, **kwargs):
+            nonlocal failed_setup
+            calls.append(args)
+            if args[:2] == ("get", "deployment"):
+                return copy.deepcopy(deployments[args[2]])
+            if args[:3] == ("replace", "-f", "-"):
+                document = json.loads(kwargs["data"])
+                name = document["metadata"]["name"]
+                if mode == "setup-fails" and name == "ama-metrics" and not failed_setup:
+                    failed_setup = True
+                    raise RuntimeError("simulated deployment update failure")
+                deployments[name] = document
+                return ""
+            if args[:2] == ("rollout", "status"):
+                return ""
+            raise AssertionError(f"Unexpected Kubernetes operation: {args}")
+
+        host = SimpleNamespace(
+            args=SimpleNamespace(run_id="123e4567-e89b-12d3-a456-426614174000", evidence=tmp_path),
+            scenario={"clusterFeatures": [], "platforms": ["linux", "windows"]},
+            commands=SimpleNamespace(deadline=None), kube=kube,
+        )
+
+        def run_suite(*args, **kwargs):
+            rs = deployments["ama-metrics"]["spec"]["template"]["spec"]
+            ta = deployments["ama-metrics-operator-targets"]["spec"]["template"]["spec"]
+            assert all(any(v["name"] == token and "projected" in v for v in spec["volumes"]) for spec in (rs, ta))
+            for spec, names in ((rs, ("prometheus-collector",)), (ta, ("targetallocator", "config-reader"))):
+                for container in spec["containers"]:
+                    if container["name"] in names:
+                        assert any(v["mountPath"] == mount and v["name"] == token for v in container["volumeMounts"])
+                    if container["name"] in ("prometheus-collector", "config-reader"):
+                        assert any(v["name"] == endpoint and v["value"] == "https://fake-istiod.example.com"
+                                   for v in container["env"])
+            rs["containers"][0]["env"].append({"name": "UNRELATED", "value": "keep"})
+            if mode == "unsettled":
+                host.workflow_unsettled = True
+                raise RuntimeError("simulated unsettled workflow")
+            if mode == "workflow-fails":
+                raise RuntimeError("simulated workflow failure")
+            if mode == "external-change":
+                next(v for v in rs["containers"][0]["env"] if v["name"] == endpoint)["value"] = \
+                    "https://controller-updated.invalid"
+            return {"status": "passed"}
+
+        overrides = {"save": lambda *_: None, "settings_workflow": lambda _: ("file", "workflow"),
+                     "label_filter": lambda *_: "selected", "snapshot": lambda *_: {},
+                     "restore": lambda *_: None, "restart_collectors": lambda *_: None, "run_suite": run_suite}
+        with patch.dict(slot.__globals__, overrides):
+            try:
+                slot(host, variant, lifecycle)
+            except RuntimeError as error:
+                assert mode != "success", str(error)
+                expected = {
+                    "workflow-fails": "simulated workflow failure",
+                    "setup-fails": "simulated deployment update failure",
+                    "unsettled": "execution not confirmed stopped",
+                    "external-change": "changed unexpectedly",
+                }
+                assert expected[mode] in str(error)
+            else:
+                assert mode == "success"
+        if mode in ("unsettled", "external-change"):
+            assert host.cleanup_failed is True
+            assert deployments["ama-metrics"] != initial["ama-metrics"]
+        else:
+            if mode != "setup-fails":
+                env = deployments["ama-metrics"]["spec"]["template"]["spec"]["containers"][0]["env"]
+                assert env.pop() == {"name": "UNRELATED", "value": "keep"}
+            assert deployments == initial
+            assert host.cleanup_failed is False
+            assert any(call[:2] == ("rollout", "status") for call in calls)
 
 
 def test_health_monitor_target_marker_preserves_reference_rules_and_ingestion():
@@ -1048,6 +1399,85 @@ def test_reference_app_starts_python_before_go():
     assert documents == expected
 
 
+def test_restart_collectors_waits_for_allocator():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    restart = runpy.run_path(str(script))["restart_collectors"]
+    calls = []
+    probes = []
+    allocator = "deployment/ama-metrics-operator-targets"
+    commands = SimpleNamespace(deadline=None)
+
+    def kube(*args, **kwargs):
+        calls.append(args)
+        if args[:2] == ("rollout", "restart") and args[2] != allocator:
+            assert probes == [allocator, "collector-a", "collector-b",
+                              allocator, "collector-a", "collector-b"]
+        if args[:2] == ("get", "pods"):
+            return {"items": [
+                {"metadata": {"name": "collector-a"}},
+                {"metadata": {"name": "collector-b"}},
+                {"metadata": {"name": "old-collector", "deletionTimestamp": "now"}},
+            ]}
+        if args[0] == "exec":
+            assert calls[:2] == [
+                ("rollout", "restart", allocator, "-n", "kube-system"),
+                ("rollout", "status", allocator, "-n", "kube-system", "--timeout=15m"),
+            ]
+            assert commands.deadline is not None
+            probes.append(args[1])
+            if args[1] == allocator:
+                assert ":8080/metrics" in args[-1] and "/health-ta" not in args[-1]
+                assert "inotifyoutput" in args[-1]
+            else:
+                assert "/scrape_configs" in args[-1]
+                assert "/etc/operator-targets/client/certs/client.crt" in args[-1]
+                if args[1] == "collector-b" and probes.count("collector-b") == 1:
+                    raise RuntimeError("Collector has stale credentials")
+
+    with patch("time.sleep"):
+        restart(SimpleNamespace(kube=kube, commands=commands, scenario={"platforms": ["linux", "windows"]}))
+    assert commands.deadline is None
+    assert {call[2] for call in calls if call[:2] == ("rollout", "restart")} == {
+        allocator, "deployment/ama-metrics", "daemonset/ama-metrics-node",
+        "daemonset/ama-metrics-win-node",
+    }
+
+
+def test_restart_collectors_aborts_if_allocator_unavailable():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    restart = runpy.run_path(str(script))["restart_collectors"]
+    for mode, outer_deadline in (("unavailable", 1000), ("late-allocator", 1000),
+                                 ("late-collector", 1000), ("no-collectors", 1000),
+                                 ("unavailable", 7)):
+        calls = []
+        clock = [0]
+        commands = SimpleNamespace(deadline=outer_deadline)
+
+        def kube(*args, **kwargs):
+            calls.append(args)
+            if args[0] == "exec":
+                assert commands.deadline == min(300, outer_deadline)
+                if (mode == "late-allocator" and args[1].startswith("deployment/")) or (
+                        mode == "late-collector" and args[1] == "collector"):
+                    clock[0] = 301
+                elif mode == "unavailable":
+                    raise RuntimeError("Allocator not ready")
+            if args[:2] == ("get", "pods"):
+                return {"items": [] if mode == "no-collectors" else [{"metadata": {"name": "collector"}}]}
+
+        with patch("time.sleep", side_effect=lambda _: clock.__setitem__(0, 301)), \
+                patch("time.monotonic", side_effect=lambda: clock[0]):
+            try:
+                restart(SimpleNamespace(kube=kube, commands=commands, scenario={"platforms": ["linux"]}))
+            except RuntimeError as error:
+                assert "allocator" in str(error).lower()
+            else:
+                raise AssertionError("An unavailable or late allocator was accepted")
+        assert commands.deadline == outer_deadline
+        assert not any(call[:2] == ("rollout", "restart") and
+                       call[2] != "deployment/ama-metrics-operator-targets" for call in calls)
+
+
 def test_retained_ampls_fixture_is_not_reinitialized():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     initialize = runpy.run_path(str(script))["initialize_ampls"]
@@ -1101,10 +1531,11 @@ def test_reused_ampls_runs_private_and_me_proofs():
         proof = Mock(return_value={"status": "verified"})
         me = Mock(return_value={"status": "PASS", "collectors": [{"pod": "old-collector"}]})
         proxy = Mock(return_value={"status": "PASS"})
+        restore = Mock()
         scenario = {"id": "test", "clusterFeatures": features, "platforms": ["linux"], "settingsVariants": []}
         overrides = {name: noop for name in (
             "save", "acquire_workflow_hold", "release_workflow_hold", "configure_ampls_cluster_proxy",
-            "verify_secret_watch_version", "restore", "cleanup_reference_apps", "apply_reference_app",
+            "verify_secret_watch_version", "cleanup_reference_apps", "apply_reference_app",
             "restart_collectors", "network_probe_monitor")}
         overrides.update({
             "Host": FakeHost, "resolve_build_images": lambda *_: [], "scenario_settings": lambda *_: [],
@@ -1116,7 +1547,7 @@ def test_reused_ampls_runs_private_and_me_proofs():
             "verify_pool_inventory": lambda *_: [], "snapshot": lambda *_: {},
             "render_chart": lambda *_args, **_kwargs: Path("chart"), "enable_otlp_settings": lambda *_: "",
             "audit_images": lambda *_: [], "verify_ampls": proof, "verify_me_configuration": me,
-            "verify_proxy": proxy, "mark_health_monitors": lambda monitors, *_: monitors,
+            "verify_proxy": proxy, "restore": restore, "mark_health_monitors": lambda monitors, *_: monitors,
             "run_suite": lambda *_: {"status": "passed"},
             "verify_ingestion": lambda *_: {"status": "fresh"},
         })
@@ -1131,6 +1562,8 @@ def test_reused_ampls_runs_private_and_me_proofs():
             assert me.call_count == 2 and me.call_args.args[2] > 0
             assert proxy.call_args.kwargs["ampls_proof"] == proof.return_value
             assert any(call[:2] == ("wait", "--for=delete") for call in actions)
+            assert restore.call_args.kwargs == {
+                "preserve_settings": True, "settings_identity": ("ConfigMap", "settings", "kube-system")}
 
 
 def test_network_probe_monitor_cleans_only_legacy_and_run_owned_resources():
@@ -1309,6 +1742,66 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ama-settings-ru
         assert len(set(observed)) == 2
 
 
+def test_settings_restored_after_terminal_workflow_or_failed_write(tmp_path):
+    module = runpy.run_path(str(Path(__file__).resolve().parents[2] /
+                                "otelcollector" / "test" / "scenarios" / "run-scenario.py"))
+    identity = ("ConfigMap", "settings", "kube-system")
+    original = {"apiVersion": "v1", "kind": identity[0],
+                "metadata": {"name": identity[1], "namespace": identity[2],
+                             "uid": "original", "resourceVersion": "1"},
+                "data": {"config": "original"}}
+    fixture = tmp_path / "settings.yaml"
+    fixture.write_text(yaml.safe_dump({**original, "data": {"config": "fixture"}}))
+    lifecycle = {"resetConfigMaps": [identity[1]], "settingsConfigMap": identity[1], "namespace": identity[2]}
+    variant = {"id": "transition", "addonParams": {}, "configmaps": [fixture], "customResources": [],
+               "ginkgoLabels": []}
+
+    class FakeHost:
+        def __init__(self):
+            self.current = copy.deepcopy(original)
+            self.args = SimpleNamespace(run_id="123e4567-e89b-12d3-a456-426614174000", evidence=tmp_path)
+            self.scenario = {"clusterFeatures": [], "platforms": ["linux"]}
+            self.commands = SimpleNamespace(deadline=None)
+
+        def kube(self, *args, data=None, json_output=False, **_):
+            if args[0] == "get":
+                return copy.deepcopy(self.current) if json_output else json.dumps(self.current) if self.current else ""
+            if args[0] == "delete":
+                self.current = None
+                return ""
+            if args[0] in ("apply", "create", "replace"):
+                self.current = yaml.safe_load(data)
+                self.current["metadata"].update(uid="current", resourceVersion="2")
+                if mode == "write-response-lost" and args[0] in ("apply", "create"):
+                    raise RuntimeError("fixture write response lost")
+                return copy.deepcopy(self.current) if json_output else json.dumps(self.current)
+            raise AssertionError(f"Unexpected Kubernetes operation: {args}")
+
+    def run_suite(host, *_args, **_kwargs):
+        host.current["data"]["config"] = "workflow-updated"
+        host.current["metadata"]["resourceVersion"] = "3"
+        return {"status": "passed"}
+
+    slot = module["settings_slot"]
+    with patch.dict(slot.__globals__, {
+        "save": lambda *_: None, "settings_workflow": lambda _: ("file", "workflow"),
+        "label_filter": lambda *_: "selected", "restart_collectors": lambda *_: None, "run_suite": run_suite,
+    }):
+        for mode in ("workflow-mutation", "write-response-lost"):
+            host = FakeHost()
+            if mode == "write-response-lost":
+                try:
+                    slot(host, variant, lifecycle)
+                except RuntimeError as failure:
+                    assert "fixture write response lost" in str(failure)
+                else:
+                    raise AssertionError("A failed fixture write was accepted")
+            else:
+                assert slot(host, variant, lifecycle)["status"] == "passed"
+            assert module["clean_resource"](host.current) == module["clean_resource"](original)
+            assert host.cleanup_failed is False
+
+
 def test_workflow_hold_and_unsettled_cleanup_fail_closed():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     module = runpy.run_path(str(script))
@@ -1392,7 +1885,7 @@ def test_workflow_hold_and_unsettled_cleanup_fail_closed():
             raise AssertionError("An unsettled workflow was treated as safe to restore")
     assert host.cleanup_failed is True
     assert host.commands.deadline == 77
-    assert sum(call[:3] == ("delete", "configmap", "settings") for call in calls) == 1
+    assert [call[:3] for call in calls if call[0] == "delete"] == [("delete", "configmap", "settings")]
 
 
 def test_run_suite_failed_settlement_remains_unsettled():
@@ -1411,6 +1904,7 @@ def test_run_suite_failed_settlement_remains_unsettled():
 
         def fail_launcher(command, **kwargs):
             assert command[0] == "bash" and "--run-existing" in command
+            assert kwargs.get("timeout_seconds", 7200) > 3 * 3600
             raise RuntimeError("simulated launcher failure")
 
         host = SimpleNamespace(
@@ -1420,20 +1914,173 @@ def test_run_suite_failed_settlement_remains_unsettled():
             query_client_id="client", cluster_name="cluster", kubeconfig=root / "kubeconfig",
             commands=SimpleNamespace(run=fail_launcher, deadline=None), kube=kube,
         )
-        overrides = {"REPO": root, "resource_path": lambda *_: source,
-                     "render_workflow": lambda *_: {"kind": "TestWorkflow"},
-                     "settle_workflow": lambda *_: False, "publish_testkube_evidence": lambda *_args, **_kwargs: None}
-        with patch.dict(suite.__globals__, overrides), \
-                patch.dict(os.environ, {"TEST_RUNNER_IMAGE": "example/runner@sha256:" + "b" * 64}):
-            try:
-                suite(host, "querymetrics", evidence / "case", "selected")
-            except RuntimeError as error:
-                assert "not confirmed stopped" in str(error), f"Settlement failure was lost: {error}"
-                assert "simulated launcher failure" in str(error.__context__)
-            else:
-                raise AssertionError("A failed settlement was accepted")
-        assert host.workflow_unsettled is True
+        def fail_publication(*args, **kwargs):
+            raise RuntimeError("simulated publication failure")
+
+        for settled in (False, True):
+            overrides = {"REPO": root, "resource_path": lambda *_: source,
+                         "render_workflow": lambda *_: {"kind": "TestWorkflow"},
+                         "settle_workflow": lambda *_: settled, "publish_testkube_evidence": fail_publication}
+            with patch.dict(suite.__globals__, overrides), \
+                    patch.dict(os.environ, {"TEST_RUNNER_IMAGE": "example/runner@sha256:" + "b" * 64}):
+                try:
+                    suite(host, "querymetrics", evidence / f"case-{settled}", "selected")
+                except RuntimeError as error:
+                    secondary = "simulated publication failure" if settled else "not confirmed stopped"
+                    assert secondary in str(error), f"Cleanup failure was lost: {error}"
+                    assert "simulated launcher failure" in str(error), f"Original failure was lost: {error}"
+                else:
+                    raise AssertionError("A failed workflow was accepted")
+            assert host.workflow_unsettled is not settled
         assert not list(workflow_dir.glob("scenario-*.yaml"))
+
+
+def test_acns_probe_cleanup_is_required_before_restoration():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    module = runpy.run_path(str(script))
+    run_id = "123e4567-e89b-12d3-a456-426614174000"
+    for state in ("absent", "terminating", "lingering"):
+        calls = []
+        pod_checks = 0
+        clock = [0.0]
+
+        def kube(*args, **kwargs):
+            nonlocal pod_checks
+            calls.append(args)
+            if args[0] == "delete":
+                assert "--cascade=foreground" in args and "--wait=true" in args
+                assert f"ama-metrics.azure.com/scenario-run={run_id},ama-metrics.azure.com/acns-probe=dns" in args
+                return ""
+            if args[:2] == ("get", "jobs"):
+                return {"items": []}
+            if args[:2] == ("get", "pods"):
+                pod_checks += 1
+                return {"items": [{}] if state == "lingering" or
+                        (state == "terminating" and pod_checks == 1) else []}
+            raise AssertionError(args)
+
+        host = SimpleNamespace(args=SimpleNamespace(run_id=run_id), kube=kube,
+                               commands=SimpleNamespace(deadline=123))
+        with patch("time.monotonic", side_effect=lambda: clock[0]), \
+                patch("time.sleep", side_effect=lambda seconds: clock.__setitem__(0, clock[0] + seconds)):
+            try:
+                module["cleanup_acns_probes"](host)
+            except RuntimeError as error:
+                assert state == "lingering" and "not confirmed" in str(error)
+            else:
+                assert state != "lingering"
+        if state == "terminating":
+            assert pod_checks >= 2
+        assert host.commands.deadline == 123
+        assert calls[0][0:2] == ("delete", "jobs")
+
+    suite = module["run_suite"]
+    source = script.parent.parent / "testkube" / "testkube-test-crs.yaml"
+    with TemporaryDirectory() as directory:
+        root = Path(directory).resolve()
+        (root / "otelcollector" / "test" / "testkube").mkdir(parents=True)
+        evidence = root / "evidence"
+        host = SimpleNamespace(
+            args=SimpleNamespace(evidence=evidence, source_sha="a" * 40, kubectl="kubectl", run_id=run_id),
+            scenario={"platforms": ["linux"], "clusterFeatures": ["managed-acns"]},
+            query_endpoint="https://example.invalid", query_client_id="client", cluster_name="cluster",
+            kubeconfig=root / "kubeconfig", kube=lambda *_args, **_kwargs: "",
+            commands=SimpleNamespace(run=Mock(side_effect=RuntimeError("launcher failed")), deadline=None),
+        )
+        for index, failure in enumerate((RuntimeError("probe termination not confirmed"), KeyboardInterrupt())):
+            cleanup = Mock(side_effect=failure)
+            with patch.dict(suite.__globals__, {
+                "REPO": root, "resource_path": lambda *_: source,
+                "render_workflow": lambda *_: {"kind": "TestWorkflow"},
+                "settle_workflow": lambda *_: True, "cleanup_acns_probes": cleanup,
+            }), patch.dict(os.environ, {"TEST_RUNNER_IMAGE": "example/runner@sha256:" + "b" * 64}):
+                try:
+                    suite(host, "querymetrics", evidence / f"case-{index}", "selected")
+                except RuntimeError as error:
+                    assert isinstance(failure, RuntimeError)
+                    assert "launcher failed" in str(error) and "probe termination not confirmed" in str(error)
+                except KeyboardInterrupt:
+                    assert isinstance(failure, KeyboardInterrupt)
+                else:
+                    raise AssertionError("Unconfirmed ACNS cleanup was accepted")
+            cleanup.assert_called_once_with(host)
+            assert host.workflow_unsettled is True
+
+
+def test_long_workflow_budget_respects_scenario_deadline(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    commands = runpy.run_path(str(script))["Commands"](tmp_path)
+    response = SimpleNamespace(returncode=0, stdout="", stderr="")
+    with patch("shutil.which", return_value="bash"), patch("time.monotonic", return_value=0), \
+            patch("subprocess.run", return_value=response) as run:
+        commands.run(["bash", "runner"], private=True, timeout_seconds=12600)
+        assert run.call_args.kwargs["timeout"] > 3 * 3600
+        commands.deadline = 300
+        commands.run(["bash", "runner"], private=True, timeout_seconds=12600)
+        assert run.call_args.kwargs["timeout"] == 300
+
+
+def test_settlement_retries_abort_until_execution_is_terminal():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    module = runpy.run_path(str(script))
+    for final_status, eventually_terminal in (("aborted", True), ("running", False),
+                                               ("skipped", False), ("timeout", False)):
+        with TemporaryDirectory() as directory:
+            evidence = Path(directory).resolve() / "evidence"
+            destination = evidence / "case"
+            destination.mkdir(parents=True)
+            (destination / "testkube-submission-started").touch()
+            case = module["private_evidence_root"](destination, evidence) / "testkube-executions" / \
+                "ConfigTests" / "querymetrics" / "execution-id"
+            case.mkdir(parents=True)
+            (case / "submission.json").write_text(json.dumps({"id": "execution-id"}))
+            commands = SimpleNamespace(deadline=1000000000)
+            aborts = []
+
+            def run(command, **kwargs):
+                assert kwargs["private"] is True and commands.deadline == 15
+                if "abort" in command:
+                    aborts.append(command)
+                    if len(aborts) == 1:
+                        raise RuntimeError("connection refused")
+                    return ""
+                return {"id": "execution-id", "workflow": {"name": "querymetrics"},
+                        "result": {"status": final_status if len(aborts) > 1 else "running"}}
+
+            commands.run = run
+            host = SimpleNamespace(args=SimpleNamespace(evidence=evidence, kubectl="kubectl"), commands=commands)
+            with patch("time.sleep"), patch("time.monotonic", return_value=0):
+                assert module["settle_workflow"](host, destination, "querymetrics", {}) is eventually_terminal
+            assert len(aborts) >= 2
+            assert commands.deadline == 1000000000
+            assert (case / "execution.json").exists() is eventually_terminal
+
+
+def test_testkube_private_failure_reports_only_safe_connection_reason(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    commands = runpy.run_path(str(script))["Commands"](tmp_path)
+    secret = "unpublished-secret-value"
+    for diagnostic, expected in (("The connection to the server was refused", "connection refused"),
+                                 ("x509: certificate signed by unknown authority", "TLS failure"),
+                                 ("unrecognized error", "output redacted")):
+        response = SimpleNamespace(returncode=1, stdout="", stderr=f"{diagnostic}: {secret}")
+        with patch("shutil.which", return_value="kubectl"), patch("subprocess.run", return_value=response):
+            try:
+                commands.run(["kubectl", "testkube", "get", "execution"], private=True)
+            except RuntimeError as error:
+                assert expected in str(error)
+                assert secret not in str(error)
+            else:
+                raise AssertionError("A failed private command was accepted")
+    response = SimpleNamespace(returncode=1, stdout="", stderr=f"TestKube status unavailable: {secret}")
+    with patch("shutil.which", return_value="bash"), patch("subprocess.run", return_value=response):
+        try:
+            commands.run(["bash", "runner", "--run-existing"], private=True)
+        except RuntimeError as error:
+            assert "TestKube status unavailable" in str(error) and secret not in str(error)
+        else:
+            raise AssertionError("An unavailable TestKube status was accepted")
+    assert secret not in (tmp_path / "commands.json").read_text()
 
 
 def test_execute_unsettled_workflow_keeps_hold_and_skips_restoration():
@@ -1521,7 +2168,7 @@ def test_execute_unsettled_workflow_keeps_hold_and_skips_restoration():
             execute(args, scenario, {}, lifecycle, {"containerRoles": {}}, ["querymetrics"], commands)
         except RuntimeError as error:
             assert "execution not confirmed stopped" in str(error), f"Unsettled execution guard was bypassed: {error}"
-            assert "simulated health workflow failure" in str(error.__context__)
+            assert "simulated health workflow failure" in str(error), f"Original failure was lost: {error}"
         else:
             raise AssertionError("An unsettled health workflow was accepted")
     assert hold["active"], "Unsettled execution released its fixture hold"
@@ -1555,7 +2202,7 @@ def test_windows_push_and_manifest_recovery(tmp_path):
         'echo %* >> "%DOCKER_LOG%"\n'
         'if "%1"=="push" (\n'
         '  echo transient-warning 1>&2\n'
-        f'  echo image: digest: {digest} size: 1\n'
+        f'  if not "%DOCKER_NO_DIGEST%"=="1" echo image: digest: {digest} size: 1\n'
         '  exit /b %DOCKER_EXIT_CODE%\n'
         ')\n'
         f'if "%1 %2"=="manifest push" echo {digest}\n'
@@ -1572,12 +2219,12 @@ def test_windows_push_and_manifest_recovery(tmp_path):
         "WINDOWS_2022_BASE_IMAGE_VERSION": "ltsc2022",
     }
 
-    def run(script, values, exit_code=0):
+    def run(script, values, exit_code=0, no_digest=False):
         for key, value in {**variables, **values}.items():
             script = script.replace(f"$({key})", value)
         return subprocess.run(
             [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
-            env={**env, "DOCKER_EXIT_CODE": str(exit_code)},
+            env={**env, "DOCKER_EXIT_CODE": str(exit_code), "DOCKER_NO_DIGEST": str(int(no_digest))},
             capture_output=True, text=True, timeout=30,
         )
 
@@ -1585,9 +2232,11 @@ def test_windows_push_and_manifest_recovery(tmp_path):
         job = next(item for item in build["jobs"] if item.get("job") == f"Windows{version}_Prometheus_Collector")
         script = next(step["powershell"] for step in job["steps"] if step.get("name") == f"pushWindows{version}")
         for code in (0, 1):
-            result = run(script, {}, code)
+            result = run(script, {"IS_SRE_BRANCH": "True"}, code)
             assert result.returncode == code, result.stdout + result.stderr
             assert ("variable=imageDigest" in result.stdout) == (code == 0)
+        assert run(script, {"IS_SRE_BRANCH": "False"}, no_digest=True).returncode == 0
+        assert run(script, {"IS_SRE_BRANCH": "True"}, no_digest=True).returncode != 0
 
     job = next(item for item in build["jobs"] if item.get("job") == "WindowsMultiArch_Prometheus_Collector")
     script = next(step["powershell"] for step in job["steps"] if step.get("name") == "sreWindowsManifest")
@@ -1823,10 +2472,14 @@ if __name__ == "__main__":
         test_comparison_cli_reports_findings_and_blocks_incomplete_evidence,
         test_qualys_passes_token_over_stdin,
         test_qualys_failure_retains_only_safe_diagnostic_categories,
+        test_qualys_distinguishes_findings_from_inner_scan_failure,
         test_unmatched_qualys_failure_keeps_only_allowlisted_words,
+        test_long_workflow_budget_respects_scenario_deadline,
+        test_testkube_private_failure_reports_only_safe_connection_reason,
         test_aggregate_blocks_missing_coverage_source_images_and_scans,
         test_aggregate_uses_only_authoritative_attempts,
         test_scenario_resolves_only_the_producer_manifest,
+        test_retained_supported_aks_patch_is_reused,
         test_linux_qualys_removes_containers_holding_scan_volume_after_failure,
         test_linux_qualys_rejects_non_amd64_producer,
         test_windows_qualys_scanner_uses_process_isolation_without_capturing_output,
@@ -1836,21 +2489,32 @@ if __name__ == "__main__":
         test_windows_qualys_cli_reports_findings_and_blocks_errors,
         test_comparison_logging_uses_public_fields,
         test_run_scoped_namespaces_preserve_unowned_fixtures,
+        test_settings_restored_after_terminal_workflow_or_failed_write,
         test_scenario_run_requires_its_own_environment,
+        test_scenario_budget_starts_before_subscription_lookup,
+        test_ca_distrust_wait_and_query_respect_scenario_budget,
+        test_controlplane_istio_fixture_is_scoped_and_restored,
     ):
         with TemporaryDirectory() as directory:
             test(Path(directory))
     for test in (
+        test_scenario_budget_starts_before_image_resolution,
+        test_registry_retries_respect_scenario_budget,
+        test_annotation_negative_controls_expose_metrics,
         test_compare_reports_open_new_and_absent_findings,
         test_candidate_workflow_rendering,
         test_mip_false_settings_selects_configprocessing_workflow,
         test_health_monitor_target_marker_preserves_reference_rules_and_ingestion,
         test_reference_app_starts_python_before_go,
+        test_restart_collectors_waits_for_allocator,
+        test_restart_collectors_aborts_if_allocator_unavailable,
         test_retained_ampls_fixture_is_not_reinitialized,
         test_reused_ampls_runs_private_and_me_proofs,
         test_network_probe_monitor_cleans_only_legacy_and_run_owned_resources,
         test_workflow_hold_and_unsettled_cleanup_fail_closed,
         test_run_suite_failed_settlement_remains_unsettled,
+        test_acns_probe_cleanup_is_required_before_restoration,
+        test_settlement_retries_abort_until_execution_is_terminal,
         test_execute_unsettled_workflow_keeps_hold_and_skips_restoration,
         test_scenario_package_feed_auth_precedes_pip_install,
         test_pipeline_evidence_jobs_use_build_jobs,
