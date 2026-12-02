@@ -28,6 +28,8 @@ test('round robin wraps, uses latest request, and excludes the author', () => {
     requested_reviewer: {login: reviewers[3]}}, request], 'agent'), reviewers[1]);
   assert.equal(chooseReviewer([{...request, id: 1},
     {...request, id: 2, requested_reviewer: {login: reviewers[3]}}], 'agent'), reviewers[4]);
+  assert.equal(chooseReviewer([request, {...request, created_at: '2026-12-02T00:00:00Z',
+    requested_reviewer: {login: 'Copilot'}}], 'agent'), reviewers[1]);
 });
 
 test('SLA uses assignment time and ignores drafts, prior reviews, bots, and authors', () => {

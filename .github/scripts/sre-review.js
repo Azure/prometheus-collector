@@ -1,6 +1,7 @@
 const {execFileSync} = require('node:child_process');
 
-// Rotation order. The next reviewer follows whoever was last requested on any agent PR,
+// Rotation order. The next reviewer follows the roster member last requested on any agent PR
+// (non-roster requests like Copilot are ignored),
 // so the Action and the SRE agent (via --assign) share one rotation without stored state.
 const reviewers = ['gracewehner', 'bragi92', 'rashmichandrashekar', 'suyadav1', 'zanejohnson-azure'];
 const notifiedLabel = 'sre-review-sla-notified';

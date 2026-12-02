@@ -5,8 +5,9 @@ and `sre/*` PRs. Drafts and PRs without successful CI are not newly assigned.
 The rotation order is the `reviewers` list in `sre-review.js`.
 GitHub's native round robin was not enabled because it affects all team reviews.
 
-Each agent PR gets one reviewer: the roster entry after whoever was most recently
-requested on any agent PR (wrapping, skipping the PR author). GitHub's review
+Each agent PR gets one reviewer: the roster entry after the roster member most
+recently requested on any agent PR (wrapping, skipping the PR author). Requests to
+anyone outside the roster (e.g. Copilot, teams) don't move the rotation. GitHub's review
 requests are the only rotation state, so any assigner that follows this rule
 advances the same rotation. Existing SME requests are preserved.
 
