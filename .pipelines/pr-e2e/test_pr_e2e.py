@@ -15,6 +15,8 @@ from tempfile import TemporaryDirectory
 from unittest import SkipTest
 from unittest.mock import Mock, patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent / "scan"))
+
 import yaml
 import scan_qualys
 import scan_trivy
@@ -2147,6 +2149,24 @@ def test_testkube_private_failure_reports_only_safe_connection_reason(tmp_path):
     assert secret not in (tmp_path / "commands.json").read_text()
 
 
+def test_az_account_failure_reports_safe_auth_code(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    commands = runpy.run_path(str(script))["Commands"](tmp_path)
+    secret = "unpublished-secret-value"
+    for diagnostic, expected in (("AADSTS700024", "AADSTS700024"),
+                                 ("other failure", "output redacted")):
+        response = SimpleNamespace(returncode=1, stdout="", stderr=f"{diagnostic}: {secret}")
+        with patch("shutil.which", return_value="az"), patch("subprocess.run", return_value=response):
+            try:
+                commands.run(["az", "account", "get-access-token"], private=True)
+            except RuntimeError as error:
+                assert expected in str(error)
+                assert secret not in str(error)
+            else:
+                raise AssertionError("A failed private command was accepted")
+    assert secret not in (tmp_path / "commands.json").read_text()
+
+
 def test_execute_unsettled_workflow_keeps_hold_and_skips_restoration():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     execute = runpy.run_path(str(script))["execute"]
@@ -2540,6 +2560,7 @@ if __name__ == "__main__":
         test_unmatched_qualys_failure_keeps_only_allowlisted_words,
         test_long_workflow_budget_respects_scenario_deadline,
         test_testkube_private_failure_reports_only_safe_connection_reason,
+        test_az_account_failure_reports_safe_auth_code,
         test_aggregate_blocks_missing_coverage_source_images_and_scans,
         test_aggregate_uses_only_authoritative_attempts,
         test_scenario_resolves_only_the_producer_manifest,

@@ -380,6 +380,8 @@ class Commands:
                     completed.stderr)
                 if codes:
                     detail = "(private command; error codes: " + ", ".join(sorted(set(codes))) + ")"
+            elif private and list(args[:2]) == ["az", "account"] and "AADSTS700024" in completed.stderr:
+                detail = "(private command; error code: AADSTS700024)"
             elif private and len(args) > 1 and args[1] == "testkube":
                 output = completed.stdout + "\n" + completed.stderr
                 codes = [name for name, pattern in (
