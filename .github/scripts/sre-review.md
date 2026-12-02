@@ -1,7 +1,9 @@
 # SRE hardening review
 
 The hourly `SRE hardening review` workflow handles same-repository `sre-agent/*`
-and `sre/*` PRs. Drafts and PRs without successful CI are not newly assigned.
+and `sre/*` PRs. Drafts aren't assigned, and neither are PRs until the
+`Azure.prometheus-collector` Azure Pipelines run (build plus deploy/validate tests)
+succeeds on the head commit. Skipped, neutral, pending or missing runs don't count.
 The rotation order is the `reviewers` list in `sre-review.js`.
 GitHub's native round robin was not enabled because it affects all team reviews.
 

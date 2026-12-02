@@ -18,6 +18,9 @@ const review = {
   state: 'COMMENTED', user: {login: reviewers[0], type: 'User'},
   submitted_at: '2026-12-02T19:00:00Z',
 };
+const ci = {name: 'Azure.prometheus-collector', app: {slug: 'azure-pipelines'}, conclusion: 'success'};
+const release = {name: 'prometheus-collector-release', app: {slug: 'azure-pipelines'},
+  conclusion: 'neutral'};
 
 test('round robin wraps, uses latest request, and excludes the author', () => {
   assert.equal(chooseReviewer([], reviewers[0]), reviewers[1]);
@@ -50,15 +53,21 @@ test('SLA uses assignment time and ignores drafts, prior reviews, bots, and auth
   assert.ok(message(pr, [reviewers[0]]).includes(pr.html_url));
 });
 
-test('agent assign shares the rotation and keeps an existing SME', async () => {
+test('agent assign shares the rotation, keeps an existing SME, and waits for CI', async () => {
   const writes = [];
+  let checks = [ci, release];
   const prs = [pr, {...pr, number: 43, requested_reviewers: []}];
-  const api = async (method, path, body) => method === 'GET'
-    ? (path.startsWith('/pulls?') ? prs : path.includes('/issues/42/') ? [request] : [])
-    : (writes.push(body), {});
+  const api = async (method, path, body) => method !== 'GET' ? (writes.push(body), {})
+    : path.startsWith('/pulls?') ? prs : path.includes('/issues/42/') ? [request]
+      : path.includes('/check-runs?') ? checks : path.endsWith('/status') ? {statuses: []} : [];
   const log = () => {};
   assert.equal(await assign({api, number: 43, dryRun: false, log}), reviewers[1]);
   assert.deepEqual(writes, [{reviewers: [reviewers[1]]}]);
+  checks = [{...ci, conclusion: 'skipped'}, release];
+  await assert.rejects(assign({api, number: 43, dryRun: false, log}),
+    /waiting for successful build and test checks/);
+  assert.equal(writes.length, 1);
+  checks = [ci, release];
   assert.equal(await assign({api, number: 42, dryRun: false, log}), reviewers[0]);
   assert.equal(writes.length, 1);
   await assert.rejects(assign({api, number: 99, dryRun: true, log}), /not a same-repo/);
@@ -66,7 +75,7 @@ test('agent assign shares the rotation and keeps an existing SME', async () => {
 
 test('sweep is read-only in dry run; assignments wait for CI; notifications deduplicate', async () => {
   const writes = [], logs = [], notifications = [];
-  let checks = [{conclusion: 'success'}], reviews = [], prs = [pr], delivered = true;
+  let checks = [ci], reviews = [], prs = [pr], delivered = true;
   const api = async (method, path, body) => {
     if (method !== 'GET') {
       writes.push({path, body});
@@ -100,10 +109,13 @@ test('sweep is read-only in dry run; assignments wait for CI; notifications dedu
   checks = [{conclusion: 'failure'}];
   await run({...options, dryRun: false});
   assert.deepEqual(writes, []);
-  checks = [];
-  await run({...options, dryRun: false});
-  assert.deepEqual(writes, []);
-  checks = [{conclusion: 'success'}];
+  for (checks of [[], [release], [{...ci, conclusion: 'skipped'}, release],
+    [{...ci, conclusion: 'neutral'}], [{...ci, conclusion: null}], [ci, {...release, conclusion: null}],
+    [{...ci, app: {slug: 'github-actions'}}]]) {
+    await run({...options, dryRun: false});
+    assert.deepEqual(writes, [], JSON.stringify(checks));
+  }
+  checks = [ci, release];
   prs.push(...[43, 44, 45].map(number =>
     ({...prs[0], number, head: {...pr.head, ref: 'sre/hardening'}})));
   await run({...options, dryRun: false});

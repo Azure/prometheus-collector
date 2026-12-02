@@ -46,6 +46,17 @@ async function load(api) {
   return {prs, history, timelines};
 }
 
+// The build pipeline run (Build + Deploy/Validate test stages) must succeed on the exact head SHA;
+// neutral/skipped runs (e.g. [skip ci], release pipelines) never count as passing.
+async function ciPassed(api, sha) {
+  const checks = await api('GET', `/commits/${sha}/check-runs?per_page=100`);
+  const status = await api('GET', `/commits/${sha}/status`);
+  return checks.some(check => check.name === 'Azure.prometheus-collector'
+      && check.app?.slug === 'azure-pipelines' && check.conclusion === 'success')
+    && checks.every(check => ['success', 'neutral', 'skipped'].includes(check.conclusion))
+    && (!status.statuses.length || status.state === 'success');
+}
+
 // Agent entry point: request the next reviewer on one agent PR unless an SME is already requested.
 async function assign({api, number, dryRun, log = console.log}) {
   const {prs, history} = await load(api);
@@ -53,6 +64,9 @@ async function assign({api, number, dryRun, log = console.log}) {
   if (!pr) throw new Error(`#${number} is not a same-repo sre-agent/* or sre/* PR`);
   const existing = pr.requested_reviewers.find(user => reviewers.includes(user.login));
   if (existing) return log(`#${number}: already assigned @${existing.login}`), existing.login;
+  if (!await ciPassed(api, pr.head.sha)) {
+    throw new Error(`#${number}: waiting for successful build and test checks on ${pr.head.sha}`);
+  }
   const reviewer = chooseReviewer(history, pr.user.login);
   log(`#${number}: ${dryRun ? 'would request' : 'requesting'} review from @${reviewer}`);
   if (!dryRun) await api('POST', `/pulls/${number}/requested_reviewers`, {reviewers: [reviewer]});
@@ -70,12 +84,8 @@ async function run({api, notify, dryRun, now = Date.now(), log = console.log}) {
       continue;
     }
     if (!pr.requested_reviewers.some(user => reviewers.includes(user.login))) {
-      const checks = await api('GET', `/commits/${pr.head.sha}/check-runs?per_page=100`);
-      const status = await api('GET', `/commits/${pr.head.sha}/status`);
-      if ((!checks.length && !status.statuses.length)
-        || checks.some(check => !['success', 'neutral', 'skipped'].includes(check.conclusion))
-        || (status.statuses.length && status.state !== 'success')) {
-        log(`#${pr.number}: waiting for successful checks`);
+      if (!await ciPassed(api, pr.head.sha)) {
+        log(`#${pr.number}: waiting for successful build and test checks`);
         continue;
       }
       const reviewer = chooseReviewer(history, pr.user.login);
