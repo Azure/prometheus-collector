@@ -1141,9 +1141,9 @@ while ($true) {
   }
   if ($nodeScope -and $amwScope) { break }
   $deployments = @(Read-Az -arguments @('deployment','group','list','--resource-group',$parent))
-  $deployment = @($deployments | Where-Object { $_.name -ceq 'scenario' })
-  if ($deployment.Count -gt 1) { throw 'Ambiguous scenario deployment' }
-  if ($deployment.Count -and !$deployment[0].properties.timestamp) { throw 'Scenario deployment timestamp is missing' }
+  $deployment = @($deployments | Where-Object { $_.name -cmatch '^scenario(-[0-9a-f]{32})?$' })
+  if (@($deployment | Where-Object { !$_.properties.timestamp }).Count) { throw 'Scenario deployment timestamp is missing' }
+  $deployment = @($deployment | Sort-Object { [DateTimeOffset]::Parse($_.properties.timestamp) } -Descending | Select-Object -First 1)
   if ($deployment.Count -and
       [DateTimeOffset]::Parse($deployment[0].properties.timestamp) -ge $started -and
       $deployment[0].properties.provisioningState -in @('Succeeded','Failed','Canceled')) {

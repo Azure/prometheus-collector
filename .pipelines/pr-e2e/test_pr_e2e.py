@@ -973,6 +973,49 @@ def test_deployment_polls_its_own_operation():
     assert len(starts) == 1 and len(polls) == 2
 
 
+def test_rbac_bootstrap_tracks_latest_scenario_deployment():
+    powershell = shutil.which("pwsh") or shutil.which("powershell")
+    if not powershell:
+        raise SkipTest("PowerShell is required to exercise the bootstrap script")
+    script = (Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" /
+              "run-scenario.py").read_text(encoding="utf-8")
+    start = script.index("  $deployments = @(Read-Az")
+    probe = script[start:script.index("  Start-Sleep -Seconds 10", start)]
+
+    def deployment(name, timestamp, state):
+        return {"name": name, "properties": {"timestamp": timestamp, "provisioningState": state}}
+
+    def check(history):
+        payload = json.dumps(history).replace("'", "''")
+        command = f"""
+$ErrorActionPreference = 'Stop'
+$parent = 'test'
+$started = [DateTimeOffset]::Parse('2026-01-02T00:00:00Z')
+$waitingForDeploymentUntil = [DateTimeOffset]::UtcNow.AddSeconds(-1)
+function Read-Az([string[]] $arguments) {{ return (ConvertFrom-Json '{payload}') }}
+try {{
+{probe}
+  Write-Output 'running'
+}} catch {{
+  Write-Output $_.Exception.Message
+  exit 1
+}}
+"""
+        result = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", command],
+                                capture_output=True, text=True, timeout=30)
+        return result.returncode, result.stdout.strip()
+
+    older = deployment("scenario", "2026-01-01T00:00:00Z", "Succeeded")
+    failed_retry = deployment("scenario-" + "a" * 32, "2026-01-02T01:00:00Z", "Failed")
+    current = deployment("scenario-" + "b" * 32, "2026-01-02T02:00:00Z", "Running")
+    bootstrap = deployment("scenario-proxy-bootstrap-" + "c" * 32, "2026-01-02T03:00:00Z", "Succeeded")
+    assert check([current, bootstrap, older, failed_retry]) == (0, "running")
+    current["properties"]["provisioningState"] = "Failed"
+    assert check([older, current, failed_retry]) == (
+        1, "Scenario deployment ended before both sibling grants were confirmed")
+    assert check([older, bootstrap]) == (1, "Scenario deployment did not start after bootstrap")
+
+
 def test_aks_upgrade_waits_for_requested_version():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     upgrade = runpy.run_path(str(script))["upgrade_retained_secret_watch"]
@@ -3180,6 +3223,8 @@ if __name__ == "__main__":
         test_scenario_publication_uses_private_evidence_boundary,
     ):
         test()
+    if shutil.which("pwsh") or shutil.which("powershell"):
+        test_rbac_bootstrap_tracks_latest_scenario_deployment()
     if os.name == "nt":
         with TemporaryDirectory() as directory:
             test_windows_push_and_manifest_recovery(Path(directory))
