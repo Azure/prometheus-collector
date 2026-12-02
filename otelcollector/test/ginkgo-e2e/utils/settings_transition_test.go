@@ -83,6 +83,10 @@ func TestQueryCollectorPromUIUsesOnePodList(t *testing.T) {
 					return
 				}
 				pod = strings.TrimSuffix(pod, "/exec")
+				if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+					http.Error(w, "SPDY only", http.StatusBadRequest) // exercises the SPDY fallback
+					return
+				}
 				if _, err := httpstream.Handshake(r, w, remotecommand.SupportedStreamingProtocols); err != nil {
 					t.Error(err)
 					return

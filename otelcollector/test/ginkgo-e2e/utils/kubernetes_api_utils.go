@@ -14,6 +14,7 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -140,7 +141,11 @@ func CheckMinimalIngestionProfileFalse(clientset *kubernetes.Clientset, namespac
  * Returns all pods in the given namespace with the given label.
  */
 func GetPodsWithLabel(clientset *kubernetes.Clientset, namespace string, labelKey string, labelValue string) ([]corev1.Pod, error) {
-	podList, err := clientset.CoreV1().Pods(namespace).List(context.TODO(), metav1.ListOptions{
+	return getPodsWithLabel(context.Background(), clientset, namespace, labelKey, labelValue)
+}
+
+func getPodsWithLabel(ctx context.Context, clientset *kubernetes.Clientset, namespace string, labelKey string, labelValue string) ([]corev1.Pod, error) {
+	podList, err := clientset.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
 		LabelSelector: labelKey + "=" + labelValue,
 	})
 	if err != nil {
@@ -245,6 +250,10 @@ func CheckAllWindowsProcessesRunning(K8sClient *kubernetes.Clientset, Cfg *rest.
  * Executes the given command in the specified container of the pod and returns the stdout and stderr.
  */
 func ExecCmd(client *kubernetes.Clientset, config *rest.Config, podName string, containerName string, namespace string, command []string) (stdout string, stderr string, err error) {
+	return execCmdWithContext(context.Background(), client, config, podName, containerName, namespace, command)
+}
+
+func execCmdWithContext(parent context.Context, client *kubernetes.Clientset, config *rest.Config, podName string, containerName string, namespace string, command []string) (stdout string, stderr string, err error) {
 	req := client.CoreV1().RESTClient().Post().
 		Resource("pods").
 		Name(podName).
@@ -265,11 +274,23 @@ func ExecCmd(client *kubernetes.Clientset, config *rest.Config, podName string, 
 		TTY:       false,
 	}, parameterCodec)
 
-	exec, err := remotecommand.NewSPDYExecutor(config, "POST", req.URL())
+	// Like kubectl: WebSocket honors ctx during the upgrade, unlike SPDY; fall back only on upgrade failure.
+	spdyExec, err := remotecommand.NewSPDYExecutor(config, "POST", req.URL())
 	if err != nil {
 		return "", "", fmt.Errorf("Error while creating command executor: %v", err)
 	}
-	ctx, _ := context.WithTimeout(context.Background(), 60*time.Second)
+	wsExec, err := remotecommand.NewWebSocketExecutor(config, "GET", req.URL().String())
+	if err != nil {
+		return "", "", fmt.Errorf("Error while creating command executor: %v", err)
+	}
+	exec, err := remotecommand.NewFallbackExecutor(wsExec, spdyExec, func(err error) bool {
+		return httpstream.IsUpgradeFailure(err) || httpstream.IsHTTPSProxyError(err)
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("Error while creating command executor: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
+	defer cancel()
 
 	// Create filtered buffers for both stdout and stderr
 	var stdoutB bytes.Buffer
@@ -310,7 +331,10 @@ func ExecCmd(client *kubernetes.Clientset, config *rest.Config, podName string, 
 		Stdout: stdoutWriter,
 		Stderr: stderrWriter,
 	}); err != nil {
-		return stdoutB.String(), stderrB.String(), fmt.Errorf("Error when running command %v in the container: %v. Stderr: %s", command, err, stderrB.String())
+		if ctx.Err() != nil {
+			err = errors.Join(ctx.Err(), err)
+		}
+		return stdoutB.String(), stderrB.String(), fmt.Errorf("Error when running command %v in the container: %w. Stderr: %s", command, err, stderrB.String())
 	}
 
 	return stdoutB.String(), stderrB.String(), nil
@@ -335,22 +359,33 @@ func (fw *filteringWriter) Write(data []byte) (int, error) {
  * For a specified container name in pods with a given label and a process name, this checks that the liveness probe restarts the container when the process is terminated.
  */
 func CheckLivenessProbeRestartForProcess(K8sClient *kubernetes.Clientset, Cfg *rest.Config, labelName, labelValue, namespace, containerName, terminatedMessage, processName string, restartCommand []string, timeout int64) error {
-	pods, err := GetPodsWithLabel(K8sClient, namespace, labelName, labelValue)
+	return checkLivenessProbeRestartForProcess(K8sClient, labelName, labelValue, namespace, containerName, terminatedMessage, timeout, func(ctx context.Context, pod corev1.Pod) error {
+		_, stderr, err := execCmdWithContext(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, restartCommand)
+		if err != nil {
+			return err
+		}
+		if stderr != "" {
+			return fmt.Errorf("stderr: %s", stderr)
+		}
+		return nil
+	})
+}
+
+func checkLivenessProbeRestartForProcess(K8sClient *kubernetes.Clientset, labelName, labelValue, namespace, containerName, terminatedMessage string, timeout int64, action func(context.Context, corev1.Pod) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	pods, err := getPodsWithLabel(ctx, K8sClient, namespace, labelName, labelValue)
+	cancel()
 	if err != nil {
 		return err
 	}
 
 	for _, pod := range pods {
-		_, stderr, err := ExecCmd(K8sClient, Cfg, pod.Name, containerName, namespace, restartCommand)
-		if err != nil {
-			return err
+		if pod.UID == "" {
+			return fmt.Errorf("pod %s has no UID", pod.Name)
 		}
-
-		if stderr != "" {
-			return fmt.Errorf("stderr: %s", stderr)
-		}
-
-		err = WatchForPodRestart(K8sClient, namespace, labelName, labelValue, timeout, containerName, terminatedMessage)
+		err = watchForPodRestart(K8sClient, namespace, labelName, labelValue, timeout, containerName, terminatedMessage, string(pod.UID), func(ctx context.Context) error {
+			return action(ctx, pod)
+		})
 		if err != nil {
 			return err
 		}
@@ -360,13 +395,45 @@ func CheckLivenessProbeRestartForProcess(K8sClient *kubernetes.Clientset, Cfg *r
 }
 
 /*
- * Waits for the container in the pod to restart and checks that the terminated message contains the specified message.
+ * Runs action and waits for a new container restart with the specified termination message.
  * Errors if the container does not restart before the timeout.
  */
-func WatchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, labelValue string, timeout int64, containerName, terminatedMessage string) error {
-	watcher, err := K8sClient.CoreV1().Pods(namespace).Watch(context.Background(), metav1.ListOptions{
-		LabelSelector:  fmt.Sprintf("%s=%s", labelName, labelValue),
-		TimeoutSeconds: &timeout,
+func WatchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, labelValue string, timeout int64, containerName, terminatedMessage string, action func(context.Context) error) error {
+	return watchForPodRestart(K8sClient, namespace, labelName, labelValue, timeout, containerName, terminatedMessage, "", action)
+}
+
+func watchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, labelValue string, timeout int64, containerName, terminatedMessage, targetPodUID string, action func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeout)*time.Second)
+	defer cancel()
+	labelSelector := fmt.Sprintf("%s=%s", labelName, labelValue)
+	pods, err := K8sClient.CoreV1().Pods(namespace).List(ctx, metav1.ListOptions{
+		LabelSelector: labelSelector,
+	})
+	if err != nil {
+		return err
+	}
+	if pods.ResourceVersion == "" {
+		return fmt.Errorf("pod list has no resource version")
+	}
+	restarts := make(map[string]int32)
+	for _, pod := range pods.Items {
+		for _, status := range pod.Status.ContainerStatuses {
+			if pod.UID != "" && (targetPodUID == "" || string(pod.UID) == targetPodUID) && status.Name == containerName {
+				restarts[string(pod.UID)] = status.RestartCount
+			}
+		}
+	}
+	if len(restarts) == 0 {
+		return fmt.Errorf("no baseline for container %s in pods with label %s", containerName, labelSelector)
+	}
+	if err := action(ctx); err != nil {
+		return err
+	}
+
+	watcher, err := K8sClient.CoreV1().Pods(namespace).Watch(ctx, metav1.ListOptions{
+		LabelSelector:   labelSelector,
+		ResourceVersion: pods.ResourceVersion,
+		TimeoutSeconds:  &timeout,
 	})
 	if err != nil {
 		return err
@@ -375,8 +442,13 @@ func WatchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, l
 
 	for {
 		select {
+		case <-ctx.Done():
+			return ctx.Err()
 		case event, ok := <-watcher.ResultChan():
 			if !ok {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				return fmt.Errorf("%s=%s pod did not restart before timeout", labelName, labelValue)
 			}
 			if event.Type != "MODIFIED" {
@@ -388,19 +460,19 @@ func WatchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, l
 				return fmt.Errorf("event.Object is not of type *corev1.Pod")
 			}
 
+			baseline, ok := restarts[string(p.UID)]
+			if !ok {
+				continue
+			}
 			for _, containerStatus := range p.Status.ContainerStatuses {
-				if containerStatus.Name == containerName && containerStatus.LastTerminationState.Terminated != nil {
-					if containerStatus.LastTerminationState.Terminated.Reason == "Error" &&
-						(terminatedMessage == "" || strings.Contains(containerStatus.LastTerminationState.Terminated.Message, terminatedMessage)) {
-						return nil
+				if containerStatus.Name == containerName && containerStatus.LastTerminationState.Terminated != nil && containerStatus.LastTerminationState.Terminated.Reason != "OOMKilled" {
+					if containerStatus.RestartCount > baseline && (terminatedMessage == "" || strings.Contains(containerStatus.LastTerminationState.Terminated.Message, terminatedMessage)) {
+						return ctx.Err()
 					}
 				}
 			}
 		}
-		break
 	}
-
-	return nil
 }
 
 /*
@@ -522,33 +594,31 @@ func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset
 /*
  * Update an unused field in configmap with a random value to cause a configmap update event.
  */
-func GetAndUpdateConfigMap(clientset *kubernetes.Clientset, configMapName, configMapNamespace string) error {
-	ctx := context.Background()
-
+func GetAndUpdateConfigMap(ctx context.Context, clientset *kubernetes.Clientset, configMapName, configMapNamespace string) error {
 	// Get the configmap
 	configMap, err := clientset.CoreV1().ConfigMaps(configMapNamespace).Get(ctx, configMapName, metav1.GetOptions{})
 	if err != nil {
-		return fmt.Errorf("Failed to get configmap: %s", err.Error())
+		return fmt.Errorf("Failed to get configmap: %w", err)
 	}
 
 	// Update the configmap
 	configMap.Data["test_field"] = uuid.New().String()
 	_, err = clientset.CoreV1().ConfigMaps(configMapNamespace).Update(ctx, configMap, metav1.UpdateOptions{})
 	if err != nil {
-		return fmt.Errorf("Failed to update configmap: %s", err.Error())
+		return fmt.Errorf("Failed to update configmap: %w", err)
 	}
 
 	return nil
 }
 
-func GetAndUpdateTokenConfig(K8sClient *kubernetes.Clientset, Cfg *rest.Config, namespace, labelName, labelValue, containerName string, updateCommand []string) error {
-	pods, err := GetPodsWithLabel(K8sClient, namespace, labelName, labelValue)
+func GetAndUpdateTokenConfig(ctx context.Context, K8sClient *kubernetes.Clientset, Cfg *rest.Config, namespace, labelName, labelValue, containerName string, updateCommand []string) error {
+	pods, err := getPodsWithLabel(ctx, K8sClient, namespace, labelName, labelValue)
 	if err != nil {
 		return err
 	}
 
 	for _, pod := range pods {
-		_, stderr, err := ExecCmd(K8sClient, Cfg, pod.Name, containerName, namespace, updateCommand)
+		_, stderr, err := execCmdWithContext(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, updateCommand)
 		if err != nil {
 			return err
 		}
