@@ -68,15 +68,23 @@ test('agent assign shares the rotation, keeps an existing SME, and waits for CI'
   await assert.rejects(assign({api, number: 43, dryRun: false, log}),
     /waiting for successful build and test checks/);
   assert.equal(writes.length, 1);
-  checks = [ci, release];
+  for (checks of [[], [release], [{conclusion: 'failure'}], [{...ci, conclusion: 'neutral'}],
+    [{...ci, conclusion: null}], [ci, {...release, conclusion: null}],
+    [{...ci, app: {slug: 'github-actions'}}], [ci, {...testkube, conclusion: 'skipped'}]]) {
+    await assert.rejects(assign({api, number: 43, dryRun: false, log}), /waiting/,
+      JSON.stringify(checks));
+  }
+  checks = [ci, testkube, release];
+  assert.equal(await assign({api, number: 43, dryRun: false, log}), reviewers[1]);
+  assert.equal(writes.length, 2);
   assert.equal(await assign({api, number: 42, dryRun: false, log}), reviewers[0]);
-  assert.equal(writes.length, 1);
+  assert.equal(writes.length, 2);
   await assert.rejects(assign({api, number: 99, dryRun: true, log}), /not a same-repo/);
 });
 
-test('sweep is read-only in dry run; assignments wait for CI; notifications deduplicate', async () => {
+test('SLA sweep is read-only in dry run, never assigns, and deduplicates notifications', async () => {
   const writes = [], logs = [], notifications = [];
-  let checks = [ci], reviews = [], prs = [pr], delivered = true;
+  let reviews = [], prs = [pr], delivered = true;
   const api = async (method, path, body) => {
     if (method !== 'GET') {
       writes.push({path, body});
@@ -85,8 +93,6 @@ test('sweep is read-only in dry run; assignments wait for CI; notifications dedu
     if (path.startsWith('/pulls?')) return prs;
     if (path.includes('/timeline?')) return [request];
     if (path.includes('/reviews?')) return reviews;
-    if (path.includes('/check-runs?')) return checks;
-    if (path.endsWith('/status')) return {state: 'success', statuses: []};
     throw new Error(`Unexpected API request: ${path}`);
   };
   const options = {api, now, log: text => logs.push(text),
@@ -106,23 +112,7 @@ test('sweep is read-only in dry run; assignments wait for CI; notifications dedu
   await run({...options, dryRun: false});
   assert.equal(notifications.length, 2);
   reviews = [];
-  prs = [{...pr, requested_reviewers: []}];
-  checks = [{conclusion: 'failure'}];
-  await run({...options, dryRun: false});
-  assert.deepEqual(writes, []);
-  for (checks of [[], [release], [{...ci, conclusion: 'skipped'}, release],
-    [{...ci, conclusion: 'neutral'}], [{...ci, conclusion: null}], [ci, {...release, conclusion: null}],
-    [{...ci, app: {slug: 'github-actions'}}], [ci, {...testkube, conclusion: 'skipped'}]]) {
-    await run({...options, dryRun: false});
-    assert.deepEqual(writes, [], JSON.stringify(checks));
-  }
-  checks = [ci, testkube, release];
-  prs.push(...[43, 44, 45].map(number =>
-    ({...prs[0], number, head: {...pr.head, ref: 'sre/hardening'}})));
-  await run({...options, dryRun: false});
-  assert.deepEqual(writes.map(write => write.body.reviewers[0]), reviewers.slice(1, 5));
-  writes.length = 0;
-  prs = [{...pr, head: {...pr.head, ref: 'feature/unrelated'}},
+  prs = [{...pr, requested_reviewers: []}, {...pr, head: {...pr.head, ref: 'feature/unrelated'}},
     {...pr, draft: true}, {...pr, head: {...pr.head, repo: {full_name: 'fork/collector'}}}];
   await run({...options, dryRun: false});
   assert.deepEqual(writes, []);

@@ -1,29 +1,27 @@
 # SRE hardening review
 
-The hourly `SRE hardening review` workflow handles same-repository `sre-agent/*`
-and `sre/*` PRs. Drafts aren't assigned, and neither are PRs until the
-`Azure.prometheus-collector` Azure Pipelines run (build plus deploy/validate tests)
-succeeds on the head commit. Skipped, neutral, pending or missing runs don't count.
-`sre-agent/*` CI builds also deploy and run TestKube; when the
-`Azure.prometheus-collector (Deploy Test: AKS testkube tests)` check exists on the
-head commit it must succeed, otherwise the PR build (build plus Helm dry run) decides.
-The rotation order is the `reviewers` list in `sre-review.js`.
-GitHub's native round robin was not enabled because it affects all team reviews.
-
-Each agent PR gets one reviewer: the roster entry after the roster member most
-recently requested on any agent PR (wrapping, skipping the PR author). Requests to
-anyone outside the roster (e.g. Copilot, teams) don't move the rotation. GitHub's review
-requests are the only rotation state, so any assigner that follows this rule
-advances the same rotation. Existing SME requests are preserved.
-
-The SRE agent should assign after its tests pass with:
+The SRE agent assigns one SME reviewer per same-repository `sre-agent/*` or `sre/*`
+PR once its tests pass:
 
 ```bash
 GITHUB_REPOSITORY=Azure/prometheus-collector node .github/scripts/sre-review.js --assign <pr> --apply
 ```
 
-It prints the chosen reviewer (omit `--apply` to preview). If the agent does not
-call it, the hourly sweep assigns once CI succeeds.
+It prints the chosen reviewer (omit `--apply` to preview) and refuses until the
+`Azure.prometheus-collector` Azure Pipelines run succeeds on the PR's head commit.
+Skipped, neutral, pending or missing runs don't count.
+`sre-agent/*` CI builds also deploy and run TestKube; when the
+`Azure.prometheus-collector (Deploy Test: AKS testkube tests)` check exists on the
+head commit it must succeed, otherwise the PR build (build plus Helm dry run) decides.
+GitHub's native round robin was not enabled because it affects all team reviews.
+
+The rotation order is the `reviewers` list in `sre-review.js`. Each PR gets the
+roster entry after the roster member most recently requested on any agent PR
+(wrapping, skipping the PR author). Requests to anyone outside the roster
+(e.g. Copilot, teams) don't move the rotation. GitHub's review requests are the
+only rotation state. Existing SME requests are preserved.
+
+The hourly `SRE hardening review` workflow only sends the 24-hour review SLA ping.
 The first human submitted review (including comments or requested changes)
 satisfies the initial-review SLA; this automation does not approve or merge.
 
@@ -47,5 +45,5 @@ node .github\scripts\sre-review.js
 node --test .github\scripts\sre-review.test.js
 ```
 
-Use `--apply` only when assignment and Teams posting are intended.
+Use `--apply` only when assignment or Teams posting is intended.
 The script uses the authenticated `gh` CLI and Node's built-in APIs.

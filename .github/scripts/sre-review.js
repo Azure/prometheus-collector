@@ -1,8 +1,8 @@
 const {execFileSync} = require('node:child_process');
 
-// Rotation order. The next reviewer follows the roster member last requested on any agent PR
-// (non-roster requests like Copilot are ignored),
-// so the Action and the SRE agent (via --assign) share one rotation without stored state.
+// Rotation order. The SRE agent runs --assign once exact-head CI passes; the next reviewer follows
+// the roster member last requested on any agent PR (non-roster requests like Copilot are ignored),
+// so GitHub review requests are the only rotation state.
 const reviewers = ['gracewehner', 'bragi92', 'rashmichandrashekar', 'suyadav1', 'zanejohnson-azure'];
 const notifiedLabel = 'sre-review-sla-notified';
 const isAgent = pr => /^(sre-agent|sre)\//.test(pr.head.ref)
@@ -78,27 +78,11 @@ async function assign({api, number, dryRun, log = console.log}) {
 }
 
 async function run({api, notify, dryRun, now = Date.now(), log = console.log}) {
-  // ponytail: serialize the hourly sweep; GitHub review requests are the rotation state.
-  const {prs, history, timelines} = await load(api);
+  // SLA sweep only; the SRE agent assigns reviewers via --assign.
+  const {prs, timelines} = await load(api);
   for (const pr of prs.filter(pr => pr.state === 'open' && !pr.draft)
     .sort((a, b) => a.number - b.number)) {
     const reviews = await api('GET', `/pulls/${pr.number}/reviews?per_page=100`);
-    if (reviews.some(review => humanReview(review) && review.user.login !== pr.user.login)) {
-      log(`#${pr.number}: already reviewed`);
-      continue;
-    }
-    if (!pr.requested_reviewers.some(user => reviewers.includes(user.login))) {
-      if (!await ciPassed(api, pr.head.sha)) {
-        log(`#${pr.number}: waiting for successful build and test checks`);
-        continue;
-      }
-      const reviewer = chooseReviewer(history, pr.user.login);
-      log(`#${pr.number}: ${dryRun ? 'would request' : 'requesting'} review from @${reviewer}`);
-      if (!dryRun) await api('POST', `/pulls/${pr.number}/requested_reviewers`, {reviewers: [reviewer]});
-      history.push({event: 'review_requested', created_at: new Date(now).toISOString(),
-        requested_reviewer: {login: reviewer}});
-      continue;
-    }
     const names = overdue(pr, timelines.get(pr.number), reviews, now);
     if (!names.length) {
       log(`#${pr.number}: no overdue review`);

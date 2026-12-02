@@ -6,16 +6,14 @@ on:
   workflow_dispatch:
     inputs:
       apply:
-        description: Assign reviewers and send overdue Teams notifications
+        description: Send overdue Teams notifications
         type: boolean
         default: false
 
 permissions:
   contents: read
-  pull-requests: write
+  pull-requests: read
   issues: write
-  checks: read
-  statuses: read
 
 concurrency:
   group: sre-review
