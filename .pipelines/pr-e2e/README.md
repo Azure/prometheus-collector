@@ -85,7 +85,6 @@ and `candidate-*` resources, and the runner ACR repository path remain unchanged
 ## Run locally
 
 ```powershell
-$env:PYTHONPATH = ".pipelines\pr-e2e\scan"
 python .pipelines\pr-e2e\scan\scan_trivy.py --producer-scan <downloaded-scan-artifact> --baseline-image <repo@sha256:...> --platform linux/amd64 --output <dir>
 ```
 

@@ -7,4 +7,3 @@ param location = readEnvironmentVariable('SCENARIO_LOCATION')
 param kubernetesVersion = readEnvironmentVariable('SCENARIO_KUBERNETES_VERSION')
 param owner = readEnvironmentVariable('SCENARIO_OWNER')
 param nodePools = linuxPools
-param installationMode = 'candidate-addon'

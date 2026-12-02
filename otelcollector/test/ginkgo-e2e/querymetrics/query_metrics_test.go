@@ -603,7 +603,7 @@ func main() {
 var _ = Describe("Scenario OTLP ingestion", Label("scenario-otlp", "otlp"), func() {
 	It("ingests a fresh run-specific OTLP metric", func() {
 		expectedCluster := os.Getenv("EXPECTED_CLUSTER")
-		if !utils.HasOTLPContext(expectedCluster, os.Getenv("SCENARIO_RUN_ID")) {
+		if expectedCluster == "" || os.Getenv("SCENARIO_RUN_ID") == "" {
 			Skip("Requires a scenario")
 		}
 		id := make([]byte, 16)

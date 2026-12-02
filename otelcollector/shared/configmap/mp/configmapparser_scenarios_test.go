@@ -45,8 +45,7 @@ var (
 	packageDir, _ = os.Getwd()
 )
 
-// Configmapparser hardcodes the settings path and runs the validator, so tests
-// run its parser sequence against temporary ConfigMaps instead.
+// Configmapparser runs the validator, so tests exercise its parser sequence directly.
 func runConfigmapParser(t *testing.T, pod collectorPod, configmapFiles ...string) map[string]map[interface{}]interface{} {
 	t.Helper()
 	tmp, err := filepath.Abs(t.TempDir())

@@ -231,10 +231,6 @@ func CheckMinimalProfile(g Gomega, api v1.API, query, metric string) {
 	g.Expect(samples).To(BeEmpty(), "non-minimal metric %s was ingested with MIP enabled", metric)
 }
 
-func HasOTLPContext(cluster, runID string) bool {
-	return cluster != "" && runID != ""
-}
-
 func protoMessage(b []byte, field protowire.Number, msg []byte) []byte {
 	return protowire.AppendBytes(protowire.AppendTag(b, field, protowire.BytesType), msg)
 }

@@ -2,10 +2,10 @@ param name string
 param location string
 param tags object
 param subnetId string
-param vmSize string
 param adminSshPublicKey string
-param adminUsername string = 'scenarioadmin'
 param customCa bool
+
+var adminUsername = 'scenarioadmin'
 
 var bootstrap = '''
 #!/bin/bash
@@ -102,7 +102,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
   location: location
   tags: tags
   properties: {
-    hardwareProfile: { vmSize: vmSize }
+    hardwareProfile: { vmSize: 'Standard_D2s_v4' }
     osProfile: {
       computerName: name
       adminUsername: adminUsername
@@ -149,4 +149,3 @@ resource configure 'Microsoft.Compute/virtualMachines/runCommands@2024-07-01' = 
 output vmId string = vm.id
 output vmName string = vm.name
 output endpoint string = 'http://10.226.0.4:3128'
-output bootstrapCommandId string = configure.id

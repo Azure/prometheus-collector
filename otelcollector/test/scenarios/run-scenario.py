@@ -84,8 +84,7 @@ def compatible(scenario, variant):
 def scenario_settings(scenario, variants):
     selected = scenario["settingsVariants"]
     if selected == ["*"]:
-        return [name for name, variant in variants.items()
-                if compatible(scenario, variant) and not variant.get("addonParams")]
+        return [name for name, variant in variants.items() if compatible(scenario, variant)]
     if "*" in selected:
         raise ValueError(f"{scenario['id']}: wildcard must be the only settings selector")
     return selected
@@ -102,9 +101,7 @@ def catalog(settings):
             or any(not isinstance(name, str) or not name for name in reset_configmaps)
             or len(set(reset_configmaps)) != len(reset_configmaps)
             or settings_configmap not in reset_configmaps
-            or not isinstance(lifecycle.get("namespace"), str) or not lifecycle["namespace"]
-            or not lifecycle["restoreOriginalResources"]
-            or lifecycle["labelCombination"] != "OR"):
+            or not isinstance(lifecycle.get("namespace"), str) or not lifecycle["namespace"]):
         raise ValueError("Invalid settings reset/restore lifecycle")
     variants = {}
     schema = load(settings / "variant.schema.json")
@@ -903,12 +900,13 @@ class Host:
         outputs = {key: value["value"] for key, value in deployment["properties"]["outputs"].items()}
         cluster = self.az("aks", "show", "--resource-group", name, "--name", outputs["clusterName"],
                           json_output=True)
-        verify_secret_watch_version(self.scenario, cluster)
         current_version = cluster.get("kubernetesVersion")
         requested_version = env["SCENARIO_KUBERNETES_VERSION"]
         upgradeable_secret_watch = (
             "secrets-watch-enforcement" in self.scenario["clusterFeatures"]
             and version_key(current_version) < version_key(requested_version))
+        verify_secret_watch_version(
+            self.scenario, {"kubernetesVersion": requested_version} if upgradeable_secret_watch else cluster)
         if current_version != requested_version and not upgradeable_secret_watch:
             if ("secrets-watch-enforcement" in self.scenario["clusterFeatures"]
                     or current_version not in (supported_versions or set())):
@@ -1209,57 +1207,6 @@ while ($true) {
             raise ValueError("Resource group ownership changed; refusing mutation/deletion")
         return group
 
-    def cleanup(self):
-        if self.receipt is None and not self.receipt_path.exists():
-            return
-        try:
-            if self.receipt is None:
-                self.receipt = load(self.receipt_path)
-            group = self.receipt["resourceGroup"]
-            if group.startswith("ama-e2e-persistent-"):
-                raise ValueError("Persistent campaign resources are not eligible for cleanup")
-            if self.receipt["subscription"] != self.args.subscription:
-                raise ValueError("Cleanup subscription mismatch")
-            discovery_error = None
-            exists = self.az("group", "exists", "--name", group).strip() != "false"
-            if exists:
-                self.assert_owned()
-            if "managedGroups" not in self.receipt:
-                try:
-                    groups = self.az("group", "list", "--query", "[?managedBy != null].{name:name,managedBy:managedBy}",
-                                     json_output=True, private=True)
-                    parent = f"/subscriptions/{self.args.subscription}/resourceGroups/{group}/".casefold()
-                    self.receipt["managedGroups"] = [g["name"] for g in groups
-                                                    if g["managedBy"].casefold().startswith(parent)]
-                    save(self.receipt_path, self.receipt)
-                except (RuntimeError, ValueError, OSError, KeyError) as failure:
-                    discovery_error = str(failure)
-            if exists:
-                self.az("group", "delete", "--name", group, "--yes")
-                if self.az("group", "exists", "--name", group).strip() != "false":
-                    raise RuntimeError(f"Resource group deletion not confirmed: {group}")
-            deadline = time.monotonic() + 600
-            for managed in self.receipt.get("managedGroups", []):
-                while self.az("group", "exists", "--name", managed).strip() != "false":
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError(f"Managed resource group deletion not confirmed: {managed}")
-                    time.sleep(20)
-            if discovery_error:
-                save(self.args.evidence / "cleanup.json", {"deleted": False, "resourceGroup": group,
-                                                         "managedGroupDiscoveryError": discovery_error})
-                raise RuntimeError(f"Parent deleted but managed-group cleanup could not be verified: {discovery_error}")
-            if self.receipt.get("rbacBootstrapScope"):
-                assignments = self.az("role", "assignment", "list", "--all", json_output=True, private=True)
-                if any(row["scope"].casefold() == self.receipt["rbacBootstrapScope"].casefold()
-                       for row in assignments):
-                    raise RuntimeError("Resource group deleted but bootstrap role assignment still exists")
-            save(self.args.evidence / "cleanup.json", {
-                "deleted": True, "resourceGroup": group, "managedGroupsDeleted": self.receipt.get("managedGroups", []),
-                **({"rbacDelegationRemoved": True} if self.receipt.get("rbacBootstrapScope") else {}),
-            })
-        finally:
-            self.remove_kubeconfig()
-
     def retain(self):
         if self.receipt is None and not self.receipt_path.exists():
             self.remove_kubeconfig()
@@ -1316,85 +1263,6 @@ while ($true) {
             return result
         finally:
             self.remove_kubeconfig()
-
-    def revoke_bootstrap(self):
-        retained = load(self.args.evidence / "retained-resources.json")
-        group = retained["resourceGroup"]
-        if group.casefold().startswith("ama-e2e-persistent-"):
-            raise ValueError("Persistent campaign bootstrap grants must be retained for future runs")
-        run = load(self.args.evidence / "result.json")
-        proof = load(self.args.evidence / "rbac-bootstrap.json")
-        scope = f"/subscriptions/{self.args.subscription}/resourceGroups/{group}"
-        assignment_id = proof["assignmentId"]
-        if not isinstance(assignment_id, str):
-            raise ValueError("Bootstrap assignment ID is invalid")
-        assignment_prefix = scope + "/providers/Microsoft.Authorization/roleAssignments/"
-        try:
-            uuid.UUID(assignment_id.rsplit("/", 1)[-1])
-        except ValueError as failure:
-            raise ValueError("Bootstrap assignment ID is invalid") from failure
-        if not assignment_id.casefold().startswith(assignment_prefix.casefold()):
-            raise ValueError("Bootstrap assignment ID is outside the retained resource group")
-        admin_role = RBAC_ADMIN_ROLE
-        allowed = proof["allowedRoleDefinitionIds"]
-        if allowed not in (RBAC_ALLOWED_ROLES, RBAC_ALLOWED_ROLES + [RBAC_PROXY_READER]):
-            raise ValueError("Bootstrap receipt contains an unapproved role allowlist")
-        condition = proof["condition"]
-        if (run.get("status") != "PASS" or not retained.get("retained")
-                or retained.get("subscription") != self.args.subscription
-                or retained.get("runId") != run.get("runId")
-                or retained.get("scenario") != run.get("scenario")
-                or proof.get("status") != "granted" or proof.get("scope", "").casefold() != scope.casefold()
-                or retained.get("rbacBootstrap", {}).get("scope", "").casefold() != scope.casefold()
-                or retained.get("rbacBootstrap", {}).get("assignmentId", "").casefold() != assignment_id.casefold()
-                or proof.get("roleDefinitionId", "").casefold() != admin_role
-                or re.sub(r"\s+", "", condition) not in {
-                    re.sub(r"\s+", "", rbac_condition(allowed)),
-                    re.sub(r"\s+", "", rbac_condition(allowed, sre=True))}):
-            raise ValueError("Bootstrap revocation requires the exact successful retained-run receipt")
-        parent = next((row for row in retained["inventory"] if row.get("name") == group), None)
-        if not parent or not parent.get("tags", {}).get("scenario-token"):
-            raise ValueError("Retained resource-group ownership tags are missing")
-        self.receipt = {
-            "subscription": self.args.subscription, "resourceGroup": group,
-            "runId": retained.get("ownerRunId", run["runId"]), "scenario": run["scenario"],
-            "token": parent["tags"]["scenario-token"],
-        }
-        self.assert_owned()
-        if self.az("account", "show", "--query", "user.type").strip().casefold() != "user":
-            raise ValueError("Bootstrap revocation requires the authorized user Azure identity")
-        assignments = self.az("role", "assignment", "list", "--resource-group", group,
-                              json_output=True, private=True)
-        matches = [row for row in assignments
-                   if row.get("id", "").casefold() == assignment_id.casefold()]
-        if len(matches) > 1:
-            raise RuntimeError("Bootstrap assignment ID is not unique at the retained resource group")
-        if matches:
-            assignment = matches[0]
-            if (assignment.get("scope", "").casefold() != scope.casefold()
-                    or assignment.get("principalId", "").casefold() != proof["principalId"].casefold()
-                    or assignment.get("roleDefinitionId", "").rsplit("/", 1)[-1].casefold() != admin_role
-                    or assignment.get("conditionVersion") != "2.0"
-                    or re.sub(r"\s+", "", assignment.get("condition") or "") != re.sub(r"\s+", "", condition)):
-                raise ValueError("Bootstrap assignment does not match the recorded approved grant")
-        allowed_roles = {role.casefold() for role in allowed}
-        narrower = {row["id"] for row in assignments
-                    if row.get("roleDefinitionId", "").rsplit("/", 1)[-1].casefold() in allowed_roles}
-        if matches:
-            self.az("role", "assignment", "delete", "--ids", assignment_id)
-        remaining = self.az("role", "assignment", "list", "--resource-group", group,
-                            json_output=True, private=True)
-        remaining_ids = {row["id"].casefold() for row in remaining}
-        if assignment_id.casefold() in remaining_ids:
-            raise RuntimeError("Bootstrap role assignment removal was not confirmed")
-        if not {item.casefold() for item in narrower} <= remaining_ids:
-            raise RuntimeError("A narrower workload role assignment changed during bootstrap revocation")
-        save(self.args.evidence / "rbac-bootstrap-revocation.json", {
-            "removed": True, "assignmentId": assignment_id, "scope": scope,
-            "verifiedAbsent": True, "alreadyAbsent": not matches,
-            "preservedRoleAssignmentIds": sorted(narrower),
-        })
-
 
 def agent_prefix(value):
     address = ipaddress.ip_address(value.strip())
@@ -2867,13 +2735,10 @@ def configure_istio_deployment(host, name, original, enabled):
 
 
 def settings_slot(host, variant, lifecycle):
-    if variant["addonParams"]:
-        raise ValueError("Nonempty addonParams require an explicit addon-to-test-chart mapping")
     template, workflow = settings_workflow(variant)
     expression = label_filter(host.scenario, variant)
     save(host.args.evidence / variant["id"] / "selection.json", {
         "template": template, "workflow": workflow, "ginkgoLabelFilter": expression,
-        "overrideWorkflowLabels": variant.get("overrideWorkflowLabels", False),
     })
     sources = {path: path.read_text(encoding="utf-8-sig")
                for path in variant["configmaps"] + variant["customResources"]}
@@ -3888,6 +3753,8 @@ def verify_ca_recovery(host, outputs):
         "query": f'myapp_temperature{{scenario_run="{marker}"}}',
     })
     started = time.time()
+    prior_cleanup_failed = getattr(host, "cleanup_failed", False)
+    host.cleanup_failed = True
     try:
         for resource in ("deployment/ama-metrics", "daemonset/ama-metrics-node"):
             document = host.kube("get", resource, "-n", "kube-system", "-o", "json",
@@ -4005,6 +3872,7 @@ def verify_ca_recovery(host, outputs):
                     errors.append(f"{resource}: {error}")
             if errors:
                 raise RuntimeError("Collector CA restoration failed: " + "; ".join(errors))
+            host.cleanup_failed = prior_cleanup_failed
         finally:
             host.commands.deadline = deadline
     recovered = time.time()
@@ -4065,10 +3933,6 @@ def verify_pool_parameters(parameters, scenario, version):
         surge = str(pool.get("maxSurge", ""))
         if type(count) is not int or count < 1 or not re.fullmatch(r"[1-9][0-9]*", surge):
             raise ValueError("Compiled pools require positive counts and explicit integer maxSurge")
-    if parameters["proxyEnabled"]:
-        count = parameters["proxyVmCount"]
-        if type(count) is not int or count < 1:
-            raise ValueError("Proxy count must be explicit in compiled parameters")
 
 
 def active_subscription(commands, requested=None):
@@ -4483,8 +4347,6 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
     selected_settings = scenario_settings(scenario, variants)
     for name in selected_settings:
         variant = variants[name]
-        if variant["addonParams"]:
-            raise ValueError(f"{name}: addon parameter adapter is required before provisioning")
         label_filter(scenario, variant)
     label_filter(scenario)
     resolved = preflight(args, scenario, commands)
@@ -4918,7 +4780,7 @@ def aggregate(args):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("validate", "compile", "plan", "preflight", "run",
-                                           "cleanup", "revoke-bootstrap", "close-private-api", "aggregate"))
+                                           "close-private-api", "aggregate"))
     parser.add_argument("--matrix", type=Path, default=ROOT / "matrix.json")
     parser.add_argument("--settings-root", type=Path, default=ROOT / "settings")
     parser.add_argument("--scenario", default="default")
@@ -4954,17 +4816,9 @@ def main(argv=None):
     commands = Commands(args.evidence / "private-api-revocation" if args.fence_live_runner else args.evidence)
     if args.action == "run":
         commands.deadline = time.monotonic() + args.max_run_seconds
-    if args.action in {"preflight", "run", "cleanup", "revoke-bootstrap"} or (
+    if args.action in {"preflight", "run"} or (
             args.action == "close-private-api" and (args.evidence / "ownership.json").exists()):
         args.subscription = active_subscription(commands, args.subscription)
-    if args.action == "cleanup":
-        with execution_lock(args.evidence):
-            Host(args, {}, commands).cleanup()
-        return 0
-    if args.action == "revoke-bootstrap":
-        with execution_lock(args.evidence):
-            Host(args, {}, commands).revoke_bootstrap()
-        return 0
     if args.action == "close-private-api":
         if not (args.evidence / "ownership.json").exists():
             return 0

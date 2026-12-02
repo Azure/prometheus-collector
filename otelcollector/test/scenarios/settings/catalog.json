@@ -11,7 +11,6 @@
     {
       "id": "customer-transitions-v1",
       "workflow": "testkube-config-test-customer-settings-v1-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Sequential alias change/clear across monitor and Windows metrics, then annotation namespace update, invalid-regex fallback and removal, schema v1.",
       "platforms": [
         "linux",
@@ -30,7 +29,6 @@
         "../shared/annotation-targets.yaml",
         "../shared/monitor-targets.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-customer-transitions-v1"
       ]
@@ -38,7 +36,6 @@
     {
       "id": "customer-transitions-v2",
       "workflow": "testkube-config-test-customer-settings-v2-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Sequential alias change/clear across monitor and Windows metrics, then annotation namespace update, invalid-regex fallback and removal, schema v2.",
       "platforms": [
         "linux",
@@ -57,7 +54,6 @@
         "../shared/annotation-targets.yaml",
         "../shared/monitor-targets.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-customer-transitions-v2"
       ]
@@ -65,7 +61,6 @@
     {
       "id": "secret-transitions-v1",
       "workflow": "testkube-config-test-basic-auth-smon-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Schema v1 authenticated scrape recovery after credential reload, then allowlist empty/removal/restore; not two-valid-password rotation.",
       "platforms": [
         "linux"
@@ -81,7 +76,6 @@
       "customResources": [
         "../shared/auth-targets.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-secret-transitions-v1"
       ]
@@ -89,7 +83,6 @@
     {
       "id": "secret-transitions-v2",
       "workflow": "testkube-config-test-basic-auth-smon-v2-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Schema v2 authenticated scrape recovery after credential reload, then allowlist empty/removal/restore; not two-valid-password rotation.",
       "platforms": [
         "linux"
@@ -105,7 +98,6 @@
       "customResources": [
         "../shared/auth-targets.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-secret-transitions-v2"
       ]
@@ -113,7 +105,6 @@
     {
       "id": "windows-kube-proxy",
       "workflow": "testkube-config-test-custom-node-configmap-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Fresh Windows kube-proxy ingestion per Windows node, not just generated job configuration.",
       "platforms": [
         "linux",
@@ -128,7 +119,6 @@
         "settings.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-windows-kube-proxy-ingestion"
       ]
@@ -136,7 +126,6 @@
     {
       "id": "default",
       "workflow": "testkube-config-test-default-targets-on-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Existing ConfigTests default targets enabled, schema v1.",
       "platforms": [
         "linux",
@@ -151,7 +140,6 @@
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -175,7 +163,6 @@
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-all-targets-disabled.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -199,7 +186,6 @@
         "../../../test-cluster-yamls/configmaps/controlplane/ama-metrics-settings-configmap-mipfalse-emptykeep.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-mip-false"
@@ -222,7 +208,6 @@
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-all-targets-enabled.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -247,7 +232,6 @@
         "../../../test-cluster-yamls/configmaps/custom-config-map/ama-metrics-prometheus-config-configmap-all-actions.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -271,7 +255,6 @@
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-error.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -298,7 +281,6 @@
         "../../../test-cluster-yamls/configmaps/ama-metrics-prometheus-config-node-windows-configmap.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -321,7 +303,6 @@
       "customResources": [
         "../shared/annotation-targets.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-customer-settings-v1"
       ]
@@ -342,7 +323,6 @@
       "customResources": [
         "../shared/annotation-targets.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-customer-settings-v2"
       ]
@@ -350,7 +330,6 @@
     {
       "id": "collector-controls",
       "workflow": "testkube-config-test-deny-fs-access-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Collector/operator and KSM inputs. Filesystem-denial and common health assertions do not prove every input's runtime behavior.",
       "platforms": [
         "linux",
@@ -369,7 +348,6 @@
         "allowlist-target.yaml",
         "../shared/monitor-runner-rbac.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-deny-fs-access",
@@ -379,7 +357,6 @@
     {
       "id": "collector-controls-v1",
       "workflow": "testkube-config-test-deny-fs-access-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Schema v1 collector/operator and KSM inputs. Common health and filesystem-denial checks, not full runtime field assertions.",
       "platforms": [
         "linux",
@@ -397,7 +374,6 @@
       "customResources": [
         "../shared/monitor-runner-rbac.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-deny-fs-access",
@@ -421,7 +397,6 @@
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-rs-targets-enabled.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -445,7 +420,6 @@
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-ds-targets-enabled.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -470,7 +444,6 @@
         "../../../test-cluster-yamls/configmaps/ama-metrics-prometheus-config-configmap.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -497,7 +470,6 @@
         "../../../test-cluster-yamls/configmaps/custom-config-map-win/ama-metrics-prometheus-config-node-windows-configmap-errors.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-error-config-maps",
@@ -507,7 +479,6 @@
     {
       "id": "custom-config-error-no-default-targets",
       "workflow": "testkube-config-test-custom-configmap-error-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Invalid custom scrape config does not enable default targets when they are disabled.",
       "platforms": [
         "linux"
@@ -520,7 +491,6 @@
         "../../../test-cluster-yamls/configmaps/custom-config-map/ama-metrics-prometheus-config-configmap-with-error.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-no-default-targets-invalid-custom-config"
       ]
@@ -545,7 +515,6 @@
         "../../../test-cluster-yamls/configmaps/custom-config-map-win/ama-metrics-prometheus-config-node-windows-configmap-errors.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-error-config-maps",
@@ -569,7 +538,6 @@
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-controlplane-istio-enabled.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps",
@@ -593,7 +561,6 @@
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-partial-no-pcs-v1.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-partial-no-pcs-v1"
@@ -616,7 +583,6 @@
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-partial-no-pcs-v2.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-partial-no-pcs-v2"
@@ -625,7 +591,6 @@
     {
       "id": "deny-filesystem-access",
       "workflow": "testkube-config-test-deny-fs-access-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Existing ConfigTests deny-fs-access scenario with monitor enforcement checks.",
       "platforms": [
         "linux"
@@ -641,7 +606,6 @@
       "customResources": [
         "../shared/monitor-runner-rbac.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-deny-fs-access",
         "config-processing-scenario-deny-fs-access"
@@ -650,7 +614,6 @@
     {
       "id": "default-targets-v2",
       "workflow": "testkube-config-test-default-targets-on-v2-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Explicit schema-v2 default target switches with the same RS/Linux/Windows job assertions as schema v1.",
       "platforms": [
         "linux",
@@ -665,7 +628,6 @@
         "ama-metrics-settings-configmap-defaults-targets-turned-on-v2.yaml"
       ],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-with-config-maps-v2",
@@ -687,7 +649,6 @@
       },
       "configmaps": [],
       "customResources": [],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-common-no-config-maps",
@@ -697,7 +658,6 @@
     {
       "id": "empty-secret-namespaces-v1",
       "workflow": "testkube-config-test-basic-auth-smon-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Schema v1 operator watch-nothing behavior with an explicitly empty secret namespace list.",
       "platforms": [
         "linux"
@@ -714,7 +674,6 @@
       "customResources": [
         "../shared/secret-watch-rbac.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-empty-secret-namespaces"
       ]
@@ -722,7 +681,6 @@
     {
       "id": "empty-secret-namespaces-v2",
       "workflow": "testkube-config-test-basic-auth-smon-v2-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Schema v2 operator watch-nothing behavior with an explicitly empty secret namespace list.",
       "platforms": [
         "linux"
@@ -739,7 +697,6 @@
       "customResources": [
         "../shared/secret-watch-rbac.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-empty-secret-namespaces"
       ]
@@ -747,7 +704,6 @@
     {
       "id": "omitted-secret-namespaces-v1",
       "workflow": "testkube-config-test-basic-auth-smon-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Schema v1 operator watch-nothing behavior when secret namespaces are omitted, not allowlisted.",
       "platforms": [
         "linux"
@@ -764,7 +720,6 @@
       "customResources": [
         "../shared/secret-watch-rbac.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-empty-secret-namespaces"
       ]
@@ -772,7 +727,6 @@
     {
       "id": "omitted-secret-namespaces-v2",
       "workflow": "testkube-config-test-basic-auth-smon-v2-crs.yaml",
-      "overrideWorkflowLabels": true,
       "description": "Schema v2 operator watch-nothing behavior when secret namespaces are omitted, not allowlisted.",
       "platforms": [
         "linux"
@@ -789,7 +743,6 @@
       "customResources": [
         "../shared/secret-watch-rbac.yaml"
       ],
-      "addonParams": {},
       "ginkgoLabels": [
         "config-processing-empty-secret-namespaces"
       ]
@@ -804,8 +757,6 @@
     ],
     "settingsConfigMap": "ama-metrics-settings-configmap",
     "namespace": "kube-system",
-    "restoreOriginalResources": true,
-    "labelCombination": "OR",
     "notes": "Save original resources, remove only named ConfigMaps, apply the selected fixtures, wait for propagation, run the existing workflow, restore originals even on failure. Never apply incompatible variants concurrently."
   }
 }

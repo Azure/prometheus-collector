@@ -134,23 +134,6 @@ func TestInstantQueryBoundsRequest(t *testing.T) {
 	}
 }
 
-func TestOTLPContext(t *testing.T) {
-	for _, test := range []struct {
-		name, cluster, runID string
-		want                 bool
-	}{
-		{"missing run ID", "cluster", "", false},
-		{"missing cluster", "", "run-id", false},
-		{"configured", "cluster", "run-id", true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			if got := HasOTLPContext(test.cluster, test.runID); got != test.want {
-				t.Fatalf("OTLP context = %t, want %t", got, test.want)
-			}
-		})
-	}
-}
-
 func TestSendOTLP(t *testing.T) {
 	status, response := http.StatusOK, []byte{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

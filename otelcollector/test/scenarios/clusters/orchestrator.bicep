@@ -3,7 +3,6 @@ param location string
 param tags object
 param subnetId string
 param adminSshPublicKey string
-param vmSize string = 'Standard_D2s_v4'
 
 resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
   name: '${name}-nsg'
@@ -70,7 +69,7 @@ resource vm 'Microsoft.Compute/virtualMachines@2024-07-01' = {
   location: location
   tags: tags
   properties: {
-    hardwareProfile: { vmSize: vmSize }
+    hardwareProfile: { vmSize: 'Standard_D2s_v4' }
     osProfile: {
       computerName: name
       adminUsername: 'scenarioadmin'

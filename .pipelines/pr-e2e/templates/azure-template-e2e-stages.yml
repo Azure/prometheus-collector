@@ -102,8 +102,7 @@ stages:
         chmod +x trivy
         installed="$("$SCAN_TOOLS/trivy" --version --format json | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["Version"])')"
         [[ "$installed" == "$version" ]] || { echo "Installed Trivy version does not match producer scan" >&2; exit 1; }
-        PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
-          PATH="$SCAN_TOOLS:$PATH" "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_trivy.py" \
+        PATH="$SCAN_TOOLS:$PATH" "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_trivy.py" \
           --baseline-image "$BASELINE_IMAGE" \
           --platform linux/amd64 \
           --producer-scan "$PRODUCER_TRIVY_SCAN" --output "$SCAN_EVIDENCE/scans"
@@ -116,8 +115,7 @@ stages:
         BASELINE_IMAGE: $(baselineCollectorImage)
     - bash: |
         set -euo pipefail
-        PYTHONPATH="$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan" \
-          "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_qualys.py" \
+        "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_qualys.py" \
           --baseline-image "$BASELINE_IMAGE" \
           --producer-scan "$PRODUCER_TRIVY_SCAN" --output "$SCAN_EVIDENCE/qualys"
       displayName: Compare build and baseline Qualys QIDs
@@ -145,7 +143,6 @@ stages:
       env:
         SCAN_EVIDENCE: $(scanEvidence)
         SCAN_PUBLICATION: $(scanPublication)
-        PYTHON: python3
 
   - job: WindowsQualys
     displayName: Compare Windows Qualys QIDs
@@ -184,7 +181,6 @@ stages:
         versionSpec: '3.11'
     - powershell: |
         $ErrorActionPreference = 'Stop'
-        $env:PYTHONPATH = "$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\build;$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\scan"
         python -B "$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\scan\scan_qualys.py" `
           --baseline-image "$env:BASELINE_IMAGE" --windows-manifest-digest "$env:WINDOWS_MANIFEST_DIGEST" `
           --windows-release "$env:WINDOWS_RELEASE" --output "$env:SCAN_PUBLICATION"

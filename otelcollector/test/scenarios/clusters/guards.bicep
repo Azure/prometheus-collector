@@ -18,5 +18,3 @@ param proxyNoProxyIsScoped bool
 param validPoolPlan bool
 @allowed([true])
 param windowsFipsVmSupported bool
-
-output validated bool = windowsNeedsAzure && windowsNeedsPassword && windows2022Version && windows2025Version && acnsNeedsAzure && proxyNeedsSshKey && proxyCaNeedsProxy && proxyNoProxyIsScoped && validPoolPlan && windowsFipsVmSupported

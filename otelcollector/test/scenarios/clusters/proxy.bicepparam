@@ -10,5 +10,3 @@ param nodePools = linuxPools
 param privateApi = true
 param proxyEnabled = true
 param proxyAdminSshPublicKey = readEnvironmentVariable('SCENARIO_PROXY_SSH_PUBLIC_KEY')
-param proxyVmSize = 'Standard_D2s_v4'
-param proxyVmCount = 1

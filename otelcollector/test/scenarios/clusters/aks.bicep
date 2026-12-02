@@ -16,7 +16,6 @@ param owner string
 param sreWorkspaceAssignmentId string = ''
 @secure()
 param windowsAdminPassword string = ''
-param windowsAdminUsername string = 'scenarioadmin'
 
 @minLength(1)
 param nodePools nodePool[]
@@ -27,8 +26,6 @@ param privateApi bool = false
 param userAssignedIdentity bool = false
 param acns bool = false
 param privateMonitoring bool = false
-@allowed(['candidate-addon', 'otlp'])
-param installationMode string = 'candidate-addon'
 param proxyEnabled bool = false
 param proxyCustomCa bool = false
 param proxyBootstrapOnly bool = false
@@ -36,9 +33,6 @@ param proxyTrustCertificate string = ''
 param noProxy string[] = []
 @description('Initial public key for owned proxy/orchestrator VMs; NSGs deny inbound SSH by default.')
 param proxyAdminSshPublicKey string = ''
-param proxyVmSize string = 'Standard_D2s_v4'
-@allowed([1])
-param proxyVmCount int = 1
 @description('Optional DNS servers reachable from the owned VNet; caller owns forwarding of private zones.')
 param dnsServers string[] = []
 var windows = !empty(filter(nodePools, pool => pool.osType == 'Windows'))
@@ -232,19 +226,18 @@ resource nodeEgressNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if
   }
 }
 
-module proxyHost 'proxy.bicep' = [for i in range(0, proxyVmCount): if (proxyEnabled) {
-  name: '${clusterName}-proxy-${i}'
+module proxyHost 'proxy.bicep' = if (proxyEnabled) {
+  name: '${clusterName}-proxy-0'
   params: {
     name: '${clusterName}-proxy'
     location: location
     tags: tags
     subnetId: proxySubnetId
-    vmSize: proxyVmSize
     adminSshPublicKey: proxyAdminSshPublicKey
     customCa: proxyCustomCa
   }
   dependsOn: [guards]
-}]
+}
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (useUai) {
   name: '${clusterName}-identity'
@@ -292,13 +285,13 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = if (!
     }
     azureMonitorProfile: { metrics: { enabled: false } }
     windowsProfile: windows ? {
-      adminUsername: windowsAdminUsername
+      adminUsername: 'scenarioadmin'
       adminPassword: windowsAdminPassword
       enableCSIProxy: true
     } : null
     httpProxyConfig: proxyEnabled ? {
-      httpProxy: proxyHost[0]!.outputs.endpoint
-      httpsProxy: proxyHost[0]!.outputs.endpoint
+      httpProxy: proxyHost!.outputs.endpoint
+      httpsProxy: proxyHost!.outputs.endpoint
       noProxy: effectiveNoProxy
       trustedCa: proxyCustomCa ? proxyTrustCertificate : null
     } : null
@@ -552,7 +545,6 @@ output clusterName string = clusterName
 output location string = location
 output workspaceId string = workspace.id
 output queryEndpoint string = workspace.properties.metrics.prometheusQueryEndpoint
-output amwQueryEndpoint string = workspace.properties.metrics.prometheusQueryEndpoint
 output dcrId string = dcr.id
 output dceId string = dce.id
 output dceConfigurationEndpoint string = dce.properties.configurationAccess.endpoint
@@ -570,23 +562,19 @@ output queryPrivateEndpointId string = privateMonitoring ? queryEndpoint!.id : '
 output privateDnsZoneNames array = privateMonitoring ? zoneNames : []
 output expectedPools array = nodePools
 output addonEnabled bool = false
-output installationMode string = installationMode
+output installationMode string = 'candidate-addon'
 output identityType string = useUai ? 'UserAssigned' : 'SystemAssigned'
 output oidcIssuerUrl string = workloadIdentityEnabled && !proxyBootstrapOnly ? cluster!.properties.oidcIssuerProfile!.issuerURL! : ''
 output workloadIdentityEnabled bool = workloadIdentityEnabled
-output oidcIssuerEnabled bool = workloadIdentityEnabled
 output resourceTags object = tags
 output privateApiEnabled bool = effectivePrivateApi
 output orchestratorVmName string = effectivePrivateApi ? orchestrator!.outputs.vmName : ''
 output orchestratorNsgName string = effectivePrivateApi ? orchestrator!.outputs.nsgName : ''
 output orchestratorPublicIp string = effectivePrivateApi ? orchestrator!.outputs.publicIp : ''
-output proxyVmId string = proxyEnabled ? proxyHost[0]!.outputs.vmId : ''
-output proxyVmName string = proxyEnabled ? proxyHost[0]!.outputs.vmName : ''
-output proxyEndpoint string = proxyEnabled ? proxyHost[0]!.outputs.endpoint : ''
+output proxyVmId string = proxyEnabled ? proxyHost!.outputs.vmId : ''
+output proxyVmName string = proxyEnabled ? proxyHost!.outputs.vmName : ''
+output proxyEndpoint string = proxyEnabled ? proxyHost!.outputs.endpoint : ''
 output proxyTrustedCa string = proxyTrustCertificate
-output proxyBootstrapCommandId string = proxyEnabled ? proxyHost[0]!.outputs.bootstrapCommandId : ''
-output proxyAccessLogPath string = proxyEnabled ? '/var/log/squid/access.log' : ''
-output proxyCaCertificatePath string = proxyCustomCa ? '/etc/squid/ssl_cert/ca.crt' : ''
 output proxyNodeNsgId string = proxyEnabled ? nodeEgressNsg!.id : ''
 output proxySubnetId string = proxyEnabled ? proxySubnetId : ''
 output proxyNatGatewayId string = proxyEnabled ? proxyNat!.id : ''
@@ -596,6 +584,4 @@ output proxyNoProxy array = proxyEnabled ? effectiveNoProxy : []
 output proxyNoProxyCsv string = proxyEnabled ? join(effectiveNoProxy, ',') : ''
 output proxyTlsInterceptionEnabled bool = proxyEnabled && proxyCustomCa
 output nodeResourceGroupName string = proxyBootstrapOnly ? '' : cluster!.properties.nodeResourceGroup
-output nodeResourceGroupId string = proxyBootstrapOnly ? '' : '${subscription().id}/resourceGroups/${cluster!.properties.nodeResourceGroup}'
 output amwManagedResourceGroupName string = split(workspace.properties.defaultIngestionSettings.dataCollectionEndpointResourceId, '/')[4]
-output amwManagedResourceGroupId string = '${subscription().id}/resourceGroups/${split(workspace.properties.defaultIngestionSettings.dataCollectionEndpointResourceId, '/')[4]}'

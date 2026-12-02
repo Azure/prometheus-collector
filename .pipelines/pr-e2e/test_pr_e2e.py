@@ -795,7 +795,9 @@ def test_ca_distrust_wait_and_query_respect_scenario_budget(tmp_path):
     pod = {"metadata": {"name": "collector", "ownerReferences": [{"kind": "ReplicaSet"}]},
            "spec": {"containers": [{"name": "prometheus-collector"}]}}
 
-    for deadline, expected_sleeps, expected_timeouts in ((105, [5], []), (200, [90, 10], [10])):
+    for deadline, expected_sleeps, expected_timeouts, fail_restore, prior_failure in (
+            (105, [5], [], False, False), (200, [90, 10], [10], False, False),
+            (105, [5], [], True, False), (105, [5], [], False, True)):
         clock, sleeps, timeouts, restores = [100], [], [], []
 
         def sleep(seconds):
@@ -819,6 +821,8 @@ def test_ca_distrust_wait_and_query_respect_scenario_budget(tmp_path):
                 patch_data = json.loads(args[args.index("-p") + 1])
                 if patch_data[0]["value"] == mounts:
                     restores.append(args[1])
+                    if fail_restore and args[1] == "deployment/ama-metrics":
+                        raise RuntimeError("simulated CA restoration failure")
             if args[0] == "exec" and "cat" in args:
                 return json.dumps({"validateCertificates": 2})
             if args[0] == "exec" and "scenario-ca-probe" in args:
@@ -828,6 +832,7 @@ def test_ca_distrust_wait_and_query_respect_scenario_budget(tmp_path):
         host = SimpleNamespace(
             args=SimpleNamespace(run_id="123e4567-e89b-12d3-a456-426614174000", evidence=tmp_path),
             commands=SimpleNamespace(deadline=deadline, run=lambda *_args, **_kwargs: "token"), kube=kube,
+            cleanup_failed=prior_failure,
         )
         outputs = {"queryEndpoint": "https://query.example", "proxyEndpoint": "http://proxy",
                    "dceMetricsIngestionEndpoint": "https://ingest.example"}
@@ -836,13 +841,15 @@ def test_ca_distrust_wait_and_query_respect_scenario_budget(tmp_path):
             try:
                 verify(host, outputs)
             except RuntimeError as error:
-                assert "time budget exhausted" in str(error)
+                expected_error = "Collector CA restoration failed" if fail_restore else "time budget exhausted"
+                assert expected_error in str(error)
             else:
                 raise AssertionError("CA observations continued after the scenario deadline")
         assert sleeps == expected_sleeps
         assert timeouts == expected_timeouts
         assert len(restores) == 2
         assert host.commands.deadline == deadline
+        assert host.cleanup_failed is (fail_restore or prior_failure)
 
 
 def test_registry_retries_respect_scenario_budget():
@@ -916,6 +923,21 @@ def test_retained_supported_aks_patch_is_reused(tmp_path):
             pass
         else:
             raise AssertionError("An unsupported retained patch was accepted")
+
+    host.scenario.update(id="operator-secret-watch", clusterFeatures=["secrets-watch-enforcement"])
+    cluster["kubernetesVersion"] = "1.36.2"
+    with patch.dict(module["Host"].persistent_state.__globals__, {"verify_pool_configuration": lambda *_: None}):
+        assert host.persistent_state({"SCENARIO_KUBERNETES_VERSION": "1.37.1"}, [{}]) == outputs
+        assert host.current_kubernetes_version == "1.36.2"
+        for current, target in (("1.36.2", "1.36.5"), ("1.38.0", "1.37.1"), ("invalid", "1.37.1")):
+            cluster["kubernetesVersion"] = current
+            try:
+                host.persistent_state({"SCENARIO_KUBERNETES_VERSION": target}, [{}])
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"Invalid retained upgrade {current} -> {target} was accepted")
+    host.scenario.update(id="default", clusterFeatures=[])
 
     versions = {"values": [
         {"isDefault": True, "patchVersions": {"1.36.2": {}, "1.36.5": {}}},
@@ -1444,7 +1466,7 @@ def test_controlplane_istio_fixture_is_scoped_and_restored(tmp_path):
             }}},
         },
     }
-    variant = {"id": "controlplane-istio", "addonParams": {}, "configmaps": [], "customResources": [],
+    variant = {"id": "controlplane-istio", "configmaps": [], "customResources": [],
                "ginkgoLabels": ["config-processing-controlplane-istio-enabled"]}
     lifecycle = {"resetConfigMaps": [], "settingsConfigMap": "settings", "namespace": "kube-system"}
 
@@ -1972,7 +1994,7 @@ subjects: []
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: ama-settings-runner}
 """)
     lifecycle = {"resetConfigMaps": ["settings"], "settingsConfigMap": "settings", "namespace": "kube-system"}
-    variant = {"id": "isolation", "addonParams": {}, "configmaps": [fixture], "customResources": [],
+    variant = {"id": "isolation", "configmaps": [fixture], "customResources": [],
                "ginkgoLabels": []}
     legacy = ("Namespace", "ama-settings-included", "default")
     legacy_role = ("Role", "ama-settings-runner", "default")
@@ -2046,7 +2068,7 @@ def test_settings_restored_after_terminal_workflow_or_failed_write(tmp_path):
     fixture = tmp_path / "settings.yaml"
     fixture.write_text(yaml.safe_dump({**original, "data": {"config": "fixture"}}))
     lifecycle = {"resetConfigMaps": [identity[1]], "settingsConfigMap": identity[1], "namespace": identity[2]}
-    variant = {"id": "transition", "addonParams": {}, "configmaps": [fixture], "customResources": [],
+    variant = {"id": "transition", "configmaps": [fixture], "customResources": [],
                "ginkgoLabels": []}
 
     class FakeHost:
@@ -2154,7 +2176,7 @@ def test_workflow_hold_and_unsettled_cleanup_fail_closed():
         scenario={"clusterFeatures": ["ampls"], "platforms": ["linux"]},
         commands=SimpleNamespace(deadline=77), kube=kube,
     )
-    variant = {"id": "unsettled", "addonParams": {}, "configmaps": [], "customResources": [],
+    variant = {"id": "unsettled", "configmaps": [], "customResources": [],
                "ginkgoLabels": ["config-processing-scenario-deny-fs-access"]}
     lifecycle = {"resetConfigMaps": ["settings"], "settingsConfigMap": "settings", "namespace": "kube-system"}
 
