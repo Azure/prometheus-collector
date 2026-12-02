@@ -4260,23 +4260,28 @@ def cleanup_reference_apps(host):
         host.created_network_probe_monitor = False
 
 
-def apply_reference_app(host):
-    source = REPO / "internal/referenceapp/prometheus-reference-app.yaml"
+def apply_reference_app(host, windows=False):
+    name = "win-prometheus-reference-app" if windows else "prometheus-reference-app"
+    source = REPO / f"internal/referenceapp/{name}.yaml"
     documents = list(yaml.safe_load_all(source.read_text()))
     pod = documents[0]["spec"]["template"]["spec"]
-    python = next(container for container in pod["containers"]
-                  if container["name"] == "prometheus-reference-app-python")
-    pod["containers"].remove(python)
-    # The Go app also binds this port; start the Python sidecar first.
-    python["restartPolicy"] = "Always"
-    python["startupProbe"] = {
-        "tcpSocket": {"port": python["ports"][0]["containerPort"]},
-        "periodSeconds": 1,
-        "failureThreshold": 60,
-    }
-    pod.setdefault("initContainers", []).append(python)
+    if windows:
+        go = next(container for container in pod["containers"] if container["name"] == f"{name}-golang")
+        next(variable for variable in go["env"] if variable["name"] == "RUN_PERF_TEST")["value"] = "false"
+    else:
+        python = next(container for container in pod["containers"]
+                      if container["name"] == "prometheus-reference-app-python")
+        pod["containers"].remove(python)
+        # The Go app also binds this port; start the Python sidecar first.
+        python["restartPolicy"] = "Always"
+        python["startupProbe"] = {
+            "tcpSocket": {"port": python["ports"][0]["containerPort"]},
+            "periodSeconds": 1,
+            "failureThreshold": 60,
+        }
+        pod.setdefault("initContainers", []).append(python)
     host.kube("apply", "-f", "-", data=yaml.safe_dump_all(documents))
-    host.kube("rollout", "status", "deployment/prometheus-reference-app", "--timeout=10m")
+    host.kube("rollout", "status", f"deployment/{name}", "--timeout=10m")
 
 
 def install_windows_exporter(host):
@@ -4484,7 +4489,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
             host.kube("apply", "-f", str(REPO / "otelcollector/test/test-cluster-yamls/configmaps" / name))
         apply_reference_app(host)
         if "windows" in scenario["platforms"]:
-            host.kube("apply", "-f", str(REPO / "internal/referenceapp/win-prometheus-reference-app.yaml"))
+            apply_reference_app(host, windows=True)
         monitors = list(yaml.safe_load_all(
             (REPO / "otelcollector/test/test-cluster-yamls/customresources/prometheus-reference-app.yaml").read_text()))
         probe_started = time.time()

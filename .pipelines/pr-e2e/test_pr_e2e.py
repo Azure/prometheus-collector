@@ -1401,6 +1401,30 @@ def test_reference_app_starts_python_before_go():
     assert documents == expected
 
 
+def test_windows_reference_app_does_not_run_performance_load():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    apply = runpy.run_path(str(script))["apply_reference_app"]
+    calls = []
+    apply(SimpleNamespace(kube=lambda *args, **kwargs: calls.append((args, kwargs))), windows=True)
+    assert len(calls) == 2 and calls[0][0] == ("apply", "-f", "-")
+    assert calls[1][0] == ("rollout", "status", "deployment/win-prometheus-reference-app", "--timeout=10m")
+    documents = list(yaml.safe_load_all(calls[0][1]["data"]))
+    source = script.parents[3] / "internal" / "referenceapp" / "win-prometheus-reference-app.yaml"
+    expected = list(yaml.safe_load_all(source.read_text(encoding="utf-8")))
+    env = expected[0]["spec"]["template"]["spec"]["containers"][0]["env"]
+    next(variable for variable in env if variable["name"] == "RUN_PERF_TEST")["value"] = "false"
+    assert documents == expected
+
+
+def test_retina_health_checks_run_only_on_retina_scenario():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    label_filter = runpy.run_path(str(script))["label_filter"]
+    matrix = json.loads((script.parent / "matrix.json").read_text(encoding="utf-8"))
+    for scenario in matrix["scenarios"]:
+        denied = label_filter(scenario)
+        assert ("retina" not in denied) == (scenario["id"] == "acns")
+
+
 def test_restart_collectors_waits_for_allocator():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     restart = runpy.run_path(str(script))["restart_collectors"]
@@ -2591,6 +2615,8 @@ if __name__ == "__main__":
         test_mip_false_settings_selects_configprocessing_workflow,
         test_health_monitor_target_marker_preserves_reference_rules_and_ingestion,
         test_reference_app_starts_python_before_go,
+        test_windows_reference_app_does_not_run_performance_load,
+        test_retina_health_checks_run_only_on_retina_scenario,
         test_restart_collectors_waits_for_allocator,
         test_restart_collectors_aborts_if_allocator_unavailable,
         test_retained_ampls_fixture_is_not_reinitialized,

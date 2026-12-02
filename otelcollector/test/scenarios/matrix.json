@@ -91,7 +91,7 @@
       "clusterFeatures": ["aks", "windows", "managed-acns", "workload-identity", "operator"],
       "settingsVariants": [],
       "platforms": ["linux", "windows"],
-      "ginkgoLabels": ["windows", "operator", "mdsd", "cluster-network", "managed-acns", "network-profile", "mip-enabled"],
+      "ginkgoLabels": ["windows", "operator", "mdsd", "cluster-network", "managed-acns", "retina", "network-profile", "mip-enabled"],
       "tier": "weekly"
     },
     {
