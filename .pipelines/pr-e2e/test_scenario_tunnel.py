@@ -120,7 +120,7 @@ def test_tunnel_cleanup_keeps_lease_until_sessions_are_gone(
 
         def az(*args, **_):
             calls.append(args)
-            return {"access": "Deny", "priority": 110, "provisioningState": "Succeeded"} if "show" in args else {}
+            return {"access": "Deny", "priority": 102, "provisioningState": "Succeeded"} if "show" in args else {}
 
         host = SimpleNamespace(args=SimpleNamespace(evidence=root), receipt={"resourceGroup": "group"}, az=az)
         runner = load_runner()
@@ -174,7 +174,7 @@ def test_repeated_cleanup_preserves_run_bound_proof():
         (ssh / "authorized_keys").write_text("ephemeral public key\n")
         host = SimpleNamespace(
             args=SimpleNamespace(evidence=root), receipt={"resourceGroup": "group"},
-            az=lambda *args, **_: {"access": "Deny", "priority": 110, "provisioningState": "Succeeded"}
+            az=lambda *args, **_: {"access": "Deny", "priority": 102, "provisioningState": "Succeeded"}
             if "show" in args else {},
         )
         close = load_runner()["close_private_api"]
@@ -359,7 +359,7 @@ def test_emergency_revocation_stops_sessions_and_fences_pending_allow(tmp_path, 
         assert not (tmp_path / "private-api-cleanup.json").exists()
     elif pending:
         assert (tunnel / "pending").exists() and (tunnel / "uncertain").exists()
-        rules["ActivePipelineTunnel"] = {"access": "Allow", "priority": 110}
+        rules["ActivePipelineTunnel"] = {"access": "Allow", "priority": 102}
         assert min(rules.values(), key=lambda rule: rule["priority"])["access"] == "Deny"
         assert not (tmp_path / "private-api-cleanup.json").exists()
 
@@ -386,7 +386,7 @@ def test_initial_deny_timeout_keeps_tunnel_lease(tmp_path):
             if calls == ["ActivePipelineTunnel"]:
                 raise RuntimeError("initial deny timed out")
             return {}
-        return {"access": "Deny", "priority": 100 if name == "EmergencyPipelineDeny" else 110,
+        return {"access": "Deny", "priority": 100 if name == "EmergencyPipelineDeny" else 102,
                 "provisioningState": "Succeeded"}
 
     def vm_script(_host, _vm, script):
@@ -574,7 +574,7 @@ def test_failed_account_creation_releases_only_after_proving_absence(getent_stat
         def az(*args, **_):
             if args[:2] == ("aks", "show"):
                 return cluster
-            return {"access": "Deny", "priority": 110, "provisioningState": "Succeeded"} if "show" in args else {}
+            return {"access": "Deny", "priority": 102, "provisioningState": "Succeeded"} if "show" in args else {}
 
         def generate_key(command, **_):
             Path(command[-1] + ".pub").write_text("ssh-ed25519 fake\n")
@@ -693,7 +693,7 @@ def test_connect_retry_keeps_every_observed_agent_egress_address():
             }):
                 pass
         assert Ssh.started == 2
-        assert current_rule["priority"] == 110
+        assert current_rule["priority"] == 102
         assert rules == [["4.150.36.49/32"], ["4.150.36.49/32", "4.150.36.51/32", "4.150.36.48/32"]]
         proof = json.loads((root / "private-api.json").read_text())
         assert proof["agentPrefixes"] == rules[-1]
