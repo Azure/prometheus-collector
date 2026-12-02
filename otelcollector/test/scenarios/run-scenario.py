@@ -2626,40 +2626,67 @@ def restart_collectors(host):
         "else curl -fsS --noproxy '*' --max-time 5 "
         "http://ama-metrics-operator-targets.kube-system.svc.cluster.local:80/scrape_configs >/dev/null; fi"
     )
-    run_deadline = host.commands.deadline
-    deadline = time.monotonic() + 300
-    if run_deadline is not None:
-        deadline = min(deadline, run_deadline)
-    host.commands.deadline = deadline
-    try:
-        while True:
-            try:
-                host.kube("exec", allocator, "-n", "kube-system", "-c", "config-reader",
-                          "--pod-running-timeout=15s", "--request-timeout=30s", "--", "sh", "-c", health)
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Readiness deadline expired")
-                pods = host.kube("get", "pods", "-n", "kube-system", "-l", "rsName=ama-metrics",
-                                 "-o", "json", json_output=True, private=True)["items"]
-                collectors = [pod["metadata"]["name"] for pod in pods
-                              if not pod["metadata"].get("deletionTimestamp")]
-                if not collectors:
-                    raise RuntimeError("No collector pods available to check the allocator service")
-                for pod in collectors:
-                    host.kube("exec", pod, "-n", "kube-system", "-c", "prometheus-collector",
-                              "--pod-running-timeout=15s", "--request-timeout=30s", "--", "sh", "-c", service)
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("Readiness deadline expired")
-                break
-            except RuntimeError as failure:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise RuntimeError(
-                        f"Target allocator health or service was not ready within 5 minutes: {failure}"
-                    ) from failure
-                print("Waiting for target allocator health and collector service access", flush=True)
-                time.sleep(min(5, remaining))
-    finally:
-        host.commands.deadline = run_deadline
+
+    def wait_for_allocator(check_collectors):
+        def collector_pods():
+            pods = host.kube("get", "pods", "-n", "kube-system", "-l", "rsName=ama-metrics",
+                             "-o", "json", json_output=True, private=True)["items"]
+            identities = {}
+            for pod in pods:
+                metadata = pod["metadata"]
+                if metadata.get("deletionTimestamp"):
+                    continue
+                container = next((item for item in pod.get("status", {}).get("containerStatuses", [])
+                                  if item["name"] == "prometheus-collector"), {})
+                if (not metadata.get("uid") or not container.get("containerID") or not container.get("ready")
+                        or "running" not in container.get("state", {})):
+                    raise RuntimeError(f"Collector {metadata['name']} is not running and ready")
+                identities[metadata["name"]] = (metadata["uid"], container["containerID"])
+            if not identities:
+                raise RuntimeError("No collector pods available to check the allocator service")
+            return identities
+
+        run_deadline = host.commands.deadline
+        deadline = time.monotonic() + 300
+        if run_deadline is not None:
+            deadline = min(deadline, run_deadline)
+        host.commands.deadline = deadline
+        last_failure = None
+        try:
+            while True:
+                try:
+                    if check_collectors:
+                        collectors = collector_pods()
+                        for pod in collectors:
+                            host.kube("exec", pod, "-n", "kube-system", "-c", "prometheus-collector",
+                                      "--pod-running-timeout=15s", "--request-timeout=30s",
+                                      "--", "sh", "-c", service)
+                        if collector_pods() != collectors:
+                            raise RuntimeError("Collector identities changed during allocator service checks")
+                    else:
+                        host.kube("exec", allocator, "-n", "kube-system", "-c", "config-reader",
+                                  "--pod-running-timeout=15s", "--request-timeout=30s",
+                                  "--", "sh", "-c", f"{health} && {service}")
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("Readiness deadline expired")
+                    return
+                except RuntimeError as failure:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        detail = failure
+                        if last_failure and str(failure).startswith(
+                                ("Execution time budget exhausted", "Command timed out:")):
+                            detail = f"{last_failure}; final probe: {failure}"
+                        raise RuntimeError(
+                            f"Target allocator health or service was not ready within 5 minutes: {detail}"
+                        ) from failure
+                    last_failure = failure
+                    print("Waiting for target allocator health and collector service access", flush=True)
+                    time.sleep(min(5, remaining))
+        finally:
+            host.commands.deadline = run_deadline
+
+    wait_for_allocator(False)
 
     resources = ["deployment/ama-metrics", "daemonset/ama-metrics-node"]
     if "windows" in host.scenario["platforms"]:
@@ -2669,6 +2696,7 @@ def restart_collectors(host):
     for resource in resources:
         timeout = "20m" if resource == "daemonset/ama-metrics-win-node" else "15m"
         host.kube("rollout", "status", resource, "-n", "kube-system", f"--timeout={timeout}")
+    wait_for_allocator(True)
 
 
 def configure_istio_deployment(host, name, original, enabled):

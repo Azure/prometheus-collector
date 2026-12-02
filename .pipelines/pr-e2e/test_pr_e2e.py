@@ -1406,18 +1406,24 @@ def test_restart_collectors_waits_for_allocator():
     probes = []
     allocator = "deployment/ama-metrics-operator-targets"
     commands = SimpleNamespace(deadline=None)
+    inventories = [0]
+
+    def pod(name, running=True):
+        return {"metadata": {"name": name, "uid": name},
+                "status": {"containerStatuses": [{
+                    "name": "prometheus-collector", "containerID": name, "ready": running,
+                    "state": {"running": {}} if running else {"terminated": {}},
+                }]}}
 
     def kube(*args, **kwargs):
         calls.append(args)
         if args[:2] == ("rollout", "restart") and args[2] != allocator:
-            assert probes == [allocator, "collector-a", "collector-b",
-                              allocator, "collector-a", "collector-b"]
+            assert probes == [allocator]
         if args[:2] == ("get", "pods"):
-            return {"items": [
-                {"metadata": {"name": "collector-a"}},
-                {"metadata": {"name": "collector-b"}},
-                {"metadata": {"name": "old-collector", "deletionTimestamp": "now"}},
-            ]}
+            inventories[0] += 1
+            second = "collector-b" if inventories[0] <= 3 else "collector-c"
+            return {"items": [pod("collector-a"), pod(second, running=inventories[0] != 3),
+                              {"metadata": {"name": "old-collector", "deletionTimestamp": "now"}}]}
         if args[0] == "exec":
             assert calls[:2] == [
                 ("rollout", "restart", allocator, "-n", "kube-system"),
@@ -1428,7 +1434,10 @@ def test_restart_collectors_waits_for_allocator():
             if args[1] == allocator:
                 assert ":8080/metrics" in args[-1] and "/health-ta" not in args[-1]
                 assert "inotifyoutput" in args[-1]
+                assert "/scrape_configs" in args[-1]
             else:
+                assert any(call[:3] == ("rollout", "status", "deployment/ama-metrics")
+                           for call in calls)
                 assert "/scrape_configs" in args[-1]
                 assert "/etc/operator-targets/client/certs/client.crt" in args[-1]
                 if args[1] == "collector-b" and probes.count("collector-b") == 1:
@@ -1437,6 +1446,7 @@ def test_restart_collectors_waits_for_allocator():
     with patch("time.sleep"):
         restart(SimpleNamespace(kube=kube, commands=commands, scenario={"platforms": ["linux", "windows"]}))
     assert commands.deadline is None
+    assert "collector-c" in probes
     assert {call[2] for call in calls if call[:2] == ("rollout", "restart")} == {
         allocator, "deployment/ama-metrics", "daemonset/ama-metrics-node",
         "daemonset/ama-metrics-win-node",
@@ -1446,7 +1456,9 @@ def test_restart_collectors_waits_for_allocator():
 def test_restart_collectors_aborts_if_allocator_unavailable():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     restart = runpy.run_path(str(script))["restart_collectors"]
-    for mode, outer_deadline in (("unavailable", 1000), ("late-allocator", 1000),
+    for mode, outer_deadline in (("unavailable", 1000), ("budget-exhausted", 1000),
+                                 ("command-timeout", 1000),
+                                 ("late-allocator", 1000),
                                  ("late-collector", 1000), ("no-collectors", 1000),
                                  ("unavailable", 7)):
         calls = []
@@ -1462,8 +1474,19 @@ def test_restart_collectors_aborts_if_allocator_unavailable():
                     clock[0] = 301
                 elif mode == "unavailable":
                     raise RuntimeError("Allocator not ready")
+                elif mode in ("budget-exhausted", "command-timeout"):
+                    if clock[0]:
+                        raise RuntimeError("Execution time budget exhausted; only cleanup may continue"
+                                           if mode == "budget-exhausted" else "Command timed out: kubectl exec")
+                    raise RuntimeError("certificate verification failed")
             if args[:2] == ("get", "pods"):
-                return {"items": [] if mode == "no-collectors" else [{"metadata": {"name": "collector"}}]}
+                return {"items": [] if mode == "no-collectors" else [
+                    {"metadata": {"name": "collector", "uid": "collector"},
+                     "status": {"containerStatuses": [{
+                         "name": "prometheus-collector", "containerID": "collector",
+                         "ready": True, "state": {"running": {}},
+                     }]}}
+                ]}
 
         with patch("time.sleep", side_effect=lambda _: clock.__setitem__(0, 301)), \
                 patch("time.monotonic", side_effect=lambda: clock[0]):
@@ -1471,11 +1494,14 @@ def test_restart_collectors_aborts_if_allocator_unavailable():
                 restart(SimpleNamespace(kube=kube, commands=commands, scenario={"platforms": ["linux"]}))
             except RuntimeError as error:
                 assert "allocator" in str(error).lower()
+                if mode in ("budget-exhausted", "command-timeout"):
+                    assert "certificate verification failed" in str(error)
             else:
                 raise AssertionError("An unavailable or late allocator was accepted")
         assert commands.deadline == outer_deadline
-        assert not any(call[:2] == ("rollout", "restart") and
-                       call[2] != "deployment/ama-metrics-operator-targets" for call in calls)
+        collectors_restarted = any(call[:2] == ("rollout", "restart") and
+                                   call[2] != "deployment/ama-metrics-operator-targets" for call in calls)
+        assert collectors_restarted == (mode in ("late-collector", "no-collectors"))
 
 
 def test_retained_ampls_fixture_is_not_reinitialized():
