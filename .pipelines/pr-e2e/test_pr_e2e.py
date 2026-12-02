@@ -2457,6 +2457,8 @@ def test_scenario_azure_cli_refresh_serialization(tmp_path):
         "elif args[:2] == ['account', 'set']:\n"
         "    log('set:' + args[3])\n"
         "elif args[:2] == ['account', 'show']:\n"
+        "    if os.environ.get('AZURE_CORE_COLLECT_TELEMETRY') != 'false':\n"
+        "        log('background-telemetry-enabled')\n"
         "    log('show:' + (profile / 'state').read_text()); print('test-subscription')\n",
         encoding="utf-8",
     )
@@ -2467,7 +2469,8 @@ def test_scenario_azure_cli_refresh_serialization(tmp_path):
     (profile / "state").write_text("initial")
     env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
            "AGENT_TEMPDIRECTORY": str(tmp_path), "AZURE_CONFIG_DIR": str(profile),
-           "SCENARIO_AZ_ISOLATE": "true", "FAKE_DIR": str(tmp_path)}
+           "SCENARIO_AZ_ISOLATE": "true", "FAKE_DIR": str(tmp_path),
+           "AZURE_CORE_COLLECT_TELEMETRY": "true"}
     log = tmp_path / "log"
     assertion = "header." + base64.urlsafe_b64encode(json.dumps(
         {"exp": int(time.time()) + 600}).encode()).decode().rstrip("=") + ".signature"
@@ -2517,6 +2520,7 @@ def test_scenario_azure_cli_refresh_serialization(tmp_path):
             if login and login.poll() is None:
                 login.terminate()
                 login.wait(timeout=10)
+    assert "background-telemetry-enabled" not in events(), "Azure CLI enabled a detached profile writer"
     assert events() == ["group-start:initial", "login-start", "login-end",
                         "set:test-subscription", "show:fresh", "group-end:initial"]
     assert not list(tmp_path.glob(".az-command-*")), "Azure CLI command profiles were not removed"

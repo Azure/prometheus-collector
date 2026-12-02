@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The telemetry uploader can recreate disposable profiles after the CLI exits.
+export AZURE_CORE_COLLECT_TELEMETRY=false
+
 dir="$(cd -- "$(dirname -- "$0")" && pwd)"
 exec 9>"$dir/.az.lock"
 flock -x 9
