@@ -36,6 +36,8 @@ stage IDs and must match the runnable rows in `matrix.json`.
    upgrade are reported as deferred. `scan_qualys.py` runs
    CoMET on the same build image and baseline and compares Qualys XML QIDs. Open and
    new QIDs are reported; a finding absent from a successful comparable scan is fixed.
+   XML findings fill missing CoMET `result.json` entries without inventing CVE or
+   severity enrichment; comparisons retain the XML result and package instances.
    Separate Windows CoMET jobs compare the WS2019 and WS2022 build
    images with the corresponding released images. Both Linux scanners run on
    the Linux/amd64 child only. By policy their findings also count for Linux/arm64;

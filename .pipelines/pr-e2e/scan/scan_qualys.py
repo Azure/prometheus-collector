@@ -36,6 +36,7 @@ def report(directory):
     if not isinstance(enrichment, dict):
         raise ValueError("Expected a Qualys JSON object")
     flagged = set()
+    findings = {}
     vulns = root.findall("VULN")
     for vuln in vulns:
         qid, flags = vuln.findtext("QID"), vuln.findtext("FLAGS")
@@ -46,17 +47,29 @@ def report(directory):
             raise ValueError("Malformed Qualys vulnerability flags")
         if "v" in flag_set:
             flagged.add(qid)
+            findings[qid] = {
+                "resultRawString": vuln.findtext("RESULT") or "",
+                "instances": [dict(instance.attrib) for instance in
+                              vuln.findall("./INFO/INSTANCE_INFO/INSTANCE")],
+                "evidenceSource": "result.xml",
+            }
     not_found = {entry.text for entry in root.findall("./VULNS_NOT_FOUND/Q")}
     if any(not qid or not re.fullmatch(r"[1-9][0-9]*", qid) for qid in not_found):
         raise ValueError("Malformed Qualys evaluation")
     if flagged & not_found:
         raise ValueError("A Qualys QID is both flagged and not found")
-    return metadata, flagged, not_found
+    enriched = {str(entry["id"]): entry for entry in enrichment.get("vulnerabilities", [])}
+    enrichment["vulnerabilities"] = [
+        {**enriched.get(qid, {}), "id": qid, "vendor": "Qualys", **findings[qid]}
+        for qid in sorted(flagged, key=int)
+    ]
+    (directory / "result.json").write_text(json.dumps(enrichment, indent=2) + "\n", encoding="utf-8")
+    return metadata, flagged, findings
 
 
 def compare(baseline, candidate, baseline_image, candidate_image, windows_release=None):
-    before_meta, before, _ = report(baseline)
-    after_meta, after, _ = report(candidate)
+    before_meta, before, before_findings = report(baseline)
+    after_meta, after, after_findings = report(candidate)
     for field in ("VULNSIGS_VERSION", "AGENT_MANIFEST_VERSION"):
         if before_meta[field] != after_meta[field]:
             raise ValueError(f"Incomparable Qualys knowledge bases: {field}")
@@ -78,8 +91,8 @@ def compare(baseline, candidate, baseline_image, candidate_image, windows_releas
         "scope": f"{platform} collector Qualys QIDs; not full image clearance",
         "notCovered": [] if windows_release else [NOT_COVERED_WINDOWS],
         "scanner": WINDOWS_SCANNER if windows_release else SCANNER,
-        "baseline": {"image": baseline_image, "report": before_meta},
-        "candidate": {"image": candidate_image, "report": after_meta},
+        "baseline": {"image": baseline_image, "report": before_meta, "findings": before_findings},
+        "candidate": {"image": candidate_image, "report": after_meta, "findings": after_findings},
         "policy": "Compare findings from successful scans with matching knowledge bases",
         **({} if windows_release else {"architecturePolicy": LINUX_ARCHITECTURE_POLICY}),
         "verdict": verdict,
