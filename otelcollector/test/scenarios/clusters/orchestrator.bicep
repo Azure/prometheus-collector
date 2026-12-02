@@ -14,7 +14,7 @@ resource nsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = {
     {
       name: 'ActivePipelineTunnel'
       properties: {
-        priority: 100
+        priority: 110
         access: 'Deny'
         direction: 'Inbound'
         protocol: 'Tcp'

@@ -469,11 +469,7 @@ func CheckIfAllPodsScheduleOnNodes(clientset *kubernetes.Clientset, namespace, l
 	return nil
 }
 
-/*
- * Check that pods with the specified namespace and label value are scheduled in all the Fips and ARM64 nodes. If a node has no schduled pod on it, return an error.
- * Also check that the containers are scheduled and running on those nodes.
- */
-func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset, namespace, labelKey string, labelValue string, nodeLabelKey string, nodeLabelValue string) error {
+func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset, namespace, labelKey string, labelValue string, nodeLabelKey string, nodeLabelValue string, osLabel string, requireNode bool) error {
 
 	// Get list of all nodes
 	nodes, err := clientset.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
@@ -482,8 +478,17 @@ func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset
 		return errors.New(fmt.Sprintf("Error getting nodes with the specified labels: %v", err))
 	}
 
+	matched := false
 	for _, node := range nodes.Items {
 		if value, ok := node.Labels[nodeLabelKey]; ok && value == nodeLabelValue {
+			nodeOS := node.Status.NodeInfo.OperatingSystem
+			if nodeOS == "" {
+				return fmt.Errorf("Node %s has no reported operating system", node.Name)
+			}
+			if nodeOS != osLabel {
+				continue
+			}
+			matched = true
 
 			// Get list of pods scheduled on this node
 			pods, err := clientset.CoreV1().Pods(namespace).List(context.TODO(), metav1.ListOptions{
@@ -508,6 +513,9 @@ func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset
 		}
 	}
 
+	if requireNode && !matched {
+		return fmt.Errorf("No %s nodes found with %s=%s", osLabel, nodeLabelKey, nodeLabelValue)
+	}
 	return nil
 }
 

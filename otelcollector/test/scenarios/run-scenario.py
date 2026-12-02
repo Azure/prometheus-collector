@@ -4,7 +4,7 @@
 import argparse
 import base64
 import copy
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import cache
 import hashlib
@@ -327,6 +327,10 @@ def execution_lock(evidence):
                 fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+class CommandTimeout(RuntimeError):
+    pass
+
+
 class Commands:
     def __init__(self, evidence):
         self.evidence = evidence
@@ -344,10 +348,16 @@ class Commands:
         if timeout <= 0:
             raise RuntimeError("Execution time budget exhausted; only cleanup may continue")
         try:
-            completed = subprocess.run([executable, *map(str, args[1:])], cwd=cwd or REPO,
-                                       env=env, input=data, text=True, capture_output=True, timeout=timeout)
+            with ExitStack() as stack:
+                command_env = env if env is not None else os.environ
+                if args[0] == "az" and command_env.get("SCENARIO_AZ_ISOLATE") == "true":
+                    profile = stack.enter_context(tempfile.TemporaryDirectory(
+                        prefix=".az-command-", dir=command_env["AGENT_TEMPDIRECTORY"]))
+                    env = {**command_env, "SCENARIO_AZ_COMMAND_DIR": profile}
+                completed = subprocess.run([executable, *map(str, args[1:])], cwd=cwd or REPO,
+                                           env=env, input=data, text=True, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as failure:
-            raise RuntimeError(f"Command timed out: {args[0]} {args[1]}") from failure
+            raise CommandTimeout(f"Command timed out: {args[0]} {args[1]}") from failure
         record = {"command": list(map(str, args)), "seconds": round(time.monotonic() - start, 3),
                   "exitCode": completed.returncode}
         self.stages.append(record)
@@ -471,6 +481,36 @@ class Host:
         return self.commands.run(["az", *args, "--subscription", self.args.subscription,
                                   "--only-show-errors"], **kwargs)
 
+    def deploy_group(self, *args, **kwargs):
+        args = list(args)
+        name_index = args.index("--name") + 1
+        args[name_index] += "-" + uuid.uuid4().hex
+        name = args[name_index]
+        group = args[args.index("--resource-group") + 1]
+        deadline = time.monotonic() + 7200
+        if self.commands.deadline is not None:
+            deadline = min(deadline, self.commands.deadline)
+        options = dict(kwargs, json_output=False, timeout_seconds=600)
+        self.az(*args, "--no-wait", **options)
+        while time.monotonic() < deadline:
+            deployment = self.az("deployment", "group", "show", "--resource-group", group,
+                                 "--name", name, json_output=True, private=kwargs.get("private", False),
+                                 timeout_seconds=min(120, deadline - time.monotonic()))
+            properties = deployment.get("properties") or {}
+            state = properties.get("provisioningState")
+            if state == "Succeeded":
+                return deployment if kwargs.get("json_output") else json.dumps(deployment)
+            if state in ("Failed", "Canceled"):
+                details = json.dumps(properties.get("error") or {}).casefold()
+                if ("microsoft.authorization/roleassignments/write" in details
+                        and ("authorizationfailed" in details or "authorization failed" in details)):
+                    raise RuntimeError("Deployment failed: AuthorizationFailed on Microsoft.Authorization/roleAssignments/write")
+                raise RuntimeError(f"Deployment {name} ended in {state}; inspect Azure deployment operations")
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(15, remaining))
+        raise RuntimeError(f"Deployment {name} did not reach a terminal state before the deadline")
+
     def az_with_rbac_retry(self, *args, **kwargs):
         operation = tuple(args[:3])
         if operation not in {("deployment", "group", "create"),
@@ -512,7 +552,8 @@ class Host:
                         raise last_failure
                     self.commands.deadline = deadline
                 try:
-                    return self.az(*args, **kwargs)
+                    deploy = self.deploy_group if operation == ("deployment", "group", "create") else self.az
+                    return deploy(*args, **kwargs)
                 except RuntimeError as failure:
                     last_failure = failure
                     message = str(failure).casefold()
@@ -774,7 +815,7 @@ class Host:
                     raise ValueError("Existing SRE AMW assignment ID is invalid or outside the owned AMW")
                 override = ["--parameters", "sreWorkspaceAssignmentId=" + assignment_id]
         env = dict(env, SCENARIO_RUN_NAME=owner)
-        deploy = self.az_with_rbac_retry if principal_type == "ServicePrincipal" else self.az
+        deploy = self.az_with_rbac_retry
         if "custom-ca" in self.scenario["clusterFeatures"]:
             prepared = deploy(
                 "deployment", "group", "create", "--resource-group", name,
@@ -846,8 +887,18 @@ class Host:
             return None
         if len(clusters) != 1:
             raise ValueError("Persistent resource group must contain exactly one cluster")
+        deployments = self.az("deployment", "group", "list", "--resource-group", name, json_output=True)
+        candidates = [row for row in deployments
+                      if re.fullmatch(r"scenario(?:-[0-9a-f]{32})?", row.get("name", ""))]
+        if not candidates or any(not row.get("properties", {}).get("timestamp") for row in candidates):
+            raise ValueError("Persistent scenario deployment history is missing or ambiguous")
+        candidates.sort(key=lambda row: datetime.fromisoformat(
+            row["properties"]["timestamp"].replace("Z", "+00:00")))
+        if (len(candidates) > 1
+                and candidates[-1]["properties"]["timestamp"] == candidates[-2]["properties"]["timestamp"]):
+            raise ValueError("Persistent scenario deployment history is ambiguous")
         deployment = self.az("deployment", "group", "show", "--resource-group", name,
-                             "--name", "scenario", json_output=True)
+                             "--name", candidates[-1]["name"], json_output=True)
         self.verify_deployment(deployment, expected_pools)
         outputs = {key: value["value"] for key, value in deployment["properties"]["outputs"].items()}
         cluster = self.az("aks", "show", "--resource-group", name, "--name", outputs["clusterName"],
@@ -1356,7 +1407,7 @@ def vm_script(host, name, script):
     response = host.az(
         "vm", "run-command", "invoke", "--resource-group", host.receipt["resourceGroup"],
         "--name", name, "--command-id", "RunShellScript", "--scripts", script,
-        json_output=True, private=True)
+        json_output=True, private=True, timeout_seconds=300)
     streams = []
     for row in response.get("value", []):
         if row.get("code") == "ComponentStatus/StdOut/succeeded":
@@ -1438,11 +1489,47 @@ flush_state 7 9
 """
 
 
+def set_private_api_rule(host, nsg, access, prefixes, *, emergency=False):
+    name = "EmergencyPipelineDeny" if emergency else "ActivePipelineTunnel"
+    priority = 100 if emergency else 110
+    group = host.receipt["resourceGroup"]
+    host.az("network", "nsg", "rule", "create", "--resource-group", group,
+            "--nsg-name", nsg, "--name", name, "--priority", str(priority),
+            "--access", access, "--direction", "Inbound", "--protocol", "Tcp",
+            "--source-address-prefixes", *prefixes, "--source-port-ranges", "*",
+            "--destination-address-prefixes", "*", "--destination-port-ranges", "22",
+            timeout_seconds=300)
+    rule = host.az("network", "nsg", "rule", "show", "--resource-group", group,
+                   "--nsg-name", nsg, "--name", name, json_output=True, timeout_seconds=120)
+    if (rule.get("access") != access or rule.get("priority") != priority
+            or rule.get("provisioningState") != "Succeeded"):
+        raise RuntimeError(f"Private API {name} rule was not confirmed")
+
+
 def close_private_api(host, outputs, run_id):
     run_id = str(uuid.UUID(run_id))
     vm = outputs["orchestratorVmName"]
     # Only the lease owner may touch the shared key/rule; the lease is kept until ingress is denied.
     operation = str(uuid.uuid4())
+    stop_sessions = """stop_tunnel_sessions() {
+  if id scenario-tunnel >/dev/null 2>&1; then
+    status=0
+    pids=$(pgrep -u scenario-tunnel) || status=$?
+    if [ "$status" -gt 1 ]; then echo 'Cannot inspect tunnel sessions' >&2; return 1; fi
+    for pid in $pids; do
+      case "$pid" in ''|*[!0-9]*) return 1;; esac
+      if ! kill -TERM "$pid" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then return 1; fi
+    done
+  fi
+}
+"""
+
+    def stop_owned_sessions():
+        stopped = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + stop_sessions +
+                            "stop_tunnel_sessions\nprintf 'SCENARIO_RESULT={\"stopped\":true}\\n'\n")
+        if stopped.get("stopped") is not True:
+            raise RuntimeError("Private API tunnel session termination was not confirmed")
+
     result = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""printf '%s\\n' '{run_id}' >> /var/lib/scenario-tunnel/revoked
 if [ -d /home/scenario-tunnel/.ssh ]; then
   exec 8< /home/scenario-tunnel/.ssh
@@ -1471,23 +1558,31 @@ printf 'SCENARIO_RESULT={{"owned":true,"keyRemoved":true}}\\n'
         (host.args.evidence / "private-api-cleanup.json").write_text(json.dumps(proof) + "\n")
         print("Private API cleanup: " + json.dumps(proof), flush=True)
         return
-    if result.get("unsettled") is True:
-        raise RuntimeError("Private API NSG operation is unsettled; tunnel lease retained for manual recovery")
-    if result.get("keyRemoved") is not True:
+    unsettled = result.get("unsettled") is True
+    if not unsettled and result.get("keyRemoved") is not True:
         raise RuntimeError("Temporary SSH key removal was not confirmed")
-    host.az("network", "nsg", "rule", "create", "--resource-group", host.receipt["resourceGroup"],
-            "--nsg-name", outputs["orchestratorNsgName"], "--name", "ActivePipelineTunnel",
-            "--priority", "100", "--access", "Deny", "--direction", "Inbound", "--protocol", "Tcp",
-            "--source-address-prefixes", "*", "--source-port-ranges", "*",
-            "--destination-address-prefixes", "*", "--destination-port-ranges", "22")
-    rule = host.az("network", "nsg", "rule", "show", "--resource-group", host.receipt["resourceGroup"],
-                   "--nsg-name", outputs["orchestratorNsgName"], "--name", "ActivePipelineTunnel",
-                   json_output=True)
-    if rule.get("access") != "Deny":
-        raise RuntimeError("Temporary private API ingress was not revoked")
+    try:
+        # An unsettled rule needs a separate higher-priority deny.
+        set_private_api_rule(host, outputs["orchestratorNsgName"], "Deny", ["*"], emergency=unsettled)
+    except (RuntimeError, ValueError, OSError) as deny_failure:
+        try:
+            stop_owned_sessions()
+        except (RuntimeError, ValueError, OSError) as stop_failure:
+            raise RuntimeError(f"Private API deny failed: {deny_failure}; "
+                               f"tunnel termination failed: {stop_failure}") from stop_failure
+        raise
+    if unsettled:
+        stop_owned_sessions()
+        raise RuntimeError("Private API NSG operation is unsettled; tunnel lease retained for manual recovery")
     released = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""if [ -e /var/lib/scenario-tunnel/uncertain ] ||
    [ "$(cat /var/lib/scenario-tunnel/pending)" != '{operation}' ]; then
   printf 'SCENARIO_RESULT={{"released":false}}\\n'; exit 0
+fi
+{stop_sessions}
+if ! stop_tunnel_sessions; then
+  rm -f /var/lib/scenario-tunnel/pending
+  flush_state 7 9
+  printf 'SCENARIO_RESULT={{"released":false,"sessionsUnsettled":true}}\\n'; exit 0
 fi
 attempt=0
 while [ "$attempt" -lt 18 ]; do
@@ -1540,18 +1635,10 @@ def private_api(host, outputs):
     public_ip = str(ipaddress.IPv4Address(outputs["orchestratorPublicIp"]))
     prefixes = []
 
-    def admit_agent():
-        # Agent NAT egress rotates across a few IPs per flow (133856 saw three); a lone /32 can miss SSH.
-        for _ in range(4):
-            with build_opener(ProxyHandler({})).open(
-                    "https://api.ipify.org", timeout=remaining_time(host.commands, 30)) as response:
-                prefix = agent_prefix(response.read(128).decode("ascii"))
-            if prefix not in prefixes:
-                prefixes.append(prefix)
-        if len(prefixes) > 8:
-            raise RuntimeError("Private API agent egress spans more than eight addresses")
+    def update_tunnel_rule(access, addresses):
         operation = str(uuid.uuid4())
-        reserved = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""if [ "$UNTIL" -le "$(date +%s)" ] || [ -e /var/lib/scenario-tunnel/pending ]; then
+        reserved = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""if grep -qxF '{run_id}' /var/lib/scenario-tunnel/revoked 2>/dev/null ||
+   [ "$UNTIL" -le "$(date +%s)" ] || [ -e /var/lib/scenario-tunnel/pending ]; then
   printf 'SCENARIO_RESULT={{"reserved":false}}\\n'; exit 0
 fi
 printf '%s\\n' '{operation}' > /var/lib/scenario-tunnel/pending
@@ -1560,11 +1647,7 @@ printf 'SCENARIO_RESULT={{"reserved":true}}\\n'
 """)
         if reserved.get("reserved") is not True:
             raise RuntimeError("Private API tunnel lease cannot reserve the NSG operation")
-        host.az("network", "nsg", "rule", "create", "--resource-group", group,
-                "--nsg-name", nsg, "--name", "ActivePipelineTunnel", "--priority", "100",
-                "--access", "Allow", "--direction", "Inbound", "--protocol", "Tcp",
-                "--source-address-prefixes", *prefixes, "--source-port-ranges", "*",
-                "--destination-address-prefixes", "*", "--destination-port-ranges", "22")
+        set_private_api_rule(host, nsg, access, addresses)
         completed = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id) + f"""if [ -e /var/lib/scenario-tunnel/uncertain ] ||
    [ "$(cat /var/lib/scenario-tunnel/pending)" != '{operation}' ]; then
   printf 'SCENARIO_RESULT={{"completed":false}}\\n'; exit 0
@@ -1575,6 +1658,21 @@ printf 'SCENARIO_RESULT={{"completed":true}}\\n'
 """)
         if completed.get("completed") is not True:
             raise RuntimeError("Private API NSG operation was not safely settled; tunnel lease retained")
+
+    def admit_agent():
+        tools = os.environ.get("SCENARIO_TOOLS")
+        if tools and (Path(tools) / ".scenario-closed").exists():
+            raise RuntimeError("Private API cleanup already started; refusing tunnel admission")
+        # Agent NAT egress rotates across a few IPs per flow (133856 saw three); a lone /32 can miss SSH.
+        for _ in range(4):
+            with build_opener(ProxyHandler({})).open(
+                    "https://api.ipify.org", timeout=remaining_time(host.commands, 30)) as response:
+                prefix = agent_prefix(response.read(128).decode("ascii"))
+            if prefix not in prefixes:
+                prefixes.append(prefix)
+        if len(prefixes) > 8:
+            raise RuntimeError("Private API agent egress spans more than eight addresses")
+        update_tunnel_rule("Allow", prefixes)
         print(f"Private API ingress: {' '.join(prefixes)} -> {public_ip}:22 (direct IPv4 discovery)", flush=True)
 
     process = None
@@ -1587,8 +1685,13 @@ printf 'SCENARIO_RESULT={{"completed":true}}\\n'
         until = datetime.now(timezone.utc) + timedelta(seconds=host.args.max_run_seconds + 3600)
         expires = until.strftime("%Y%m%d%H%M%SZ")
         try:
-            # Recovery runs in a later step without the run ID; it must release only this lease.
-            (host.args.evidence / "private-api-lease.json").write_text(json.dumps({"runId": run_id}) + "\n")
+            lease = host.args.evidence / "private-api-lease.json"
+            staged_lease = lease.with_suffix(".json.tmp")
+            staged_lease.write_text(json.dumps({"runId": run_id}) + "\n")
+            staged_lease.replace(lease)
+            tools = os.environ.get("SCENARIO_TOOLS")
+            if tools and (Path(tools) / ".scenario-closed").exists():
+                raise RuntimeError("Private API cleanup already started; refusing tunnel admission")
             key_attempted = True
             proof = vm_script(host, vm, "set -eu\n" + tunnel_lease(run_id, until.timestamp()) + f"""if ! id scenario-tunnel >/dev/null 2>&1; then
   if ! useradd --create-home --shell /bin/bash scenario-tunnel; then
@@ -1627,6 +1730,7 @@ printf 'SCENARIO_RESULT={{"privateIp":"%s","hostKey":"%s"}}\\n' "$IP" "$KEY"
                 raise RuntimeError("Orchestrator did not resolve a private API address or supply an SSH host key")
             known_hosts = Path(directory) / "known_hosts"
             known_hosts.write_text(public_ip + " " + proof["hostKey"] + "\n")
+            update_tunnel_rule("Deny", ["*"])
             admit_agent()
             with socket.socket() as listener:
                 listener.bind(("127.0.0.1", 0))
@@ -2453,6 +2557,9 @@ def run_suite(host, suite, destination, expression, template="testkube-test-crs.
     generated = REPO / "otelcollector/test/testkube" / target
     if generated.exists():
         raise ValueError("Refusing to overwrite an existing generated workflow")
+    unsettled = private_evidence_root(host.args.evidence) / "workflow-unsettled"
+    unsettled.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    unsettled.touch()
     host.workflow_unsettled = True
     published = False
     suite_error = None
@@ -2527,6 +2634,7 @@ def run_suite(host, suite, destination, expression, template="testkube-test-crs.
                     message = f"ACNS probe cleanup: {failure}"
                     raise RuntimeError(f"{suite_error}; {message}" if suite_error else message) from failure
             host.workflow_unsettled = False
+            unsettled.unlink()
             if not published and (destination / "testkube-submission-started").exists():
                 try:
                     publish_testkube_evidence(destination, workflow, host, env)
@@ -2928,6 +3036,25 @@ def render_chart(commands, evidence, outputs, source_sha, mapping, container_rol
     return target
 
 
+def wait_for_aks(host, cluster, predicate, description):
+    deadline = time.monotonic() + 7200
+    if host.commands.deadline is not None:
+        deadline = min(deadline, host.commands.deadline)
+    while time.monotonic() < deadline:
+        current = host.az("aks", "show", "--resource-group", host.receipt["resourceGroup"],
+                          "--name", cluster, json_output=True, private=True,
+                          timeout_seconds=min(120, deadline - time.monotonic()))
+        state = current.get("provisioningState")
+        if state in ("Failed", "Canceled"):
+            raise RuntimeError(f"{description} ended in {state}")
+        if state == "Succeeded" and predicate(current):
+            return current
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(15, remaining))
+    raise RuntimeError(f"{description} did not reach the requested state before the deadline")
+
+
 def configure_ampls_cluster_proxy(host, outputs):
     group = host.receipt["resourceGroup"]
     cluster = outputs["clusterName"]
@@ -2953,9 +3080,12 @@ def configure_ampls_cluster_proxy(host, outputs):
             path = Path(directory) / "proxy.json"
             save(path, config)
             host.az("aks", "update", "--resource-group", group, "--name", cluster,
-                    "--http-proxy-config", str(path), private=True)
-        profile = host.az("aks", "show", "--resource-group", group, "--name", cluster,
-                          json_output=True, private=True).get("httpProxyConfig") or {}
+                    "--http-proxy-config", str(path), "--no-wait", private=True, timeout_seconds=600)
+        updated = wait_for_aks(
+            host, cluster,
+            lambda row: set(bypass).issubset(set((row.get("httpProxyConfig") or {}).get("noProxy") or [])),
+            "AKS proxy update")
+        profile = updated.get("httpProxyConfig") or {}
     if not set(bypass).issubset(set(profile.get("noProxy") or [])):
         raise RuntimeError("AKS did not retain the required private endpoint proxy exclusions")
     outputs["proxyNoProxy"] = profile["noProxy"]
@@ -3438,15 +3568,54 @@ def verify_ingestion(host, outputs, started):
     raise RuntimeError(f"Fresh collector ingestion was not verified: {last_error}")
 
 
+def update_resource(host, resource, version, path, desired):
+    deadline = time.monotonic() + 7200
+    if host.commands.deadline is not None:
+        deadline = min(deadline, host.commands.deadline)
+
+    def show():
+        return host.az("resource", "show", "--ids", resource, "--api-version", version,
+                       json_output=True, private=True, timeout_seconds=min(120, deadline - time.monotonic()))
+
+    def value(row):
+        current = row.get("properties") or {}
+        for key in path.split("."):
+            current = current.get(key) if isinstance(current, dict) else None
+        return current
+
+    current = show()
+    if value(current) == desired and (current.get("properties") or {}).get("provisioningState") == "Succeeded":
+        return
+    if value(current) != desired:
+        if (current.get("properties") or {}).get("provisioningState") != "Succeeded":
+            raise RuntimeError("Resource is not ready for update")
+        literal = str(desired).lower() if isinstance(desired, bool) else str(desired)
+        try:
+            host.az("resource", "update", "--ids", resource, "--api-version", version,
+                    "--set", f"properties.{path}={literal}", private=True, timeout_seconds=120)
+        except CommandTimeout:
+            print("Resource update submission timed out; checking the requested state without resubmitting",
+                  flush=True)
+    while time.monotonic() < deadline:
+        current = show()
+        state = (current.get("properties") or {}).get("provisioningState")
+        if state in ("Failed", "Canceled"):
+            raise RuntimeError(f"Resource update ended in {state}")
+        if state == "Succeeded" and value(current) == desired:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(15, remaining))
+    raise RuntimeError("Resource update did not reach the requested state before the deadline")
+
+
 def initialize_ampls(host, outputs, enabled):
     if host.reused:
         return
     # AKS CLI disable deletes DCRs/DCRAs still owned by this private-link fixture.
     if enabled is True:
-        host.az("resource", "update", "--ids", outputs["clusterId"], "--api-version", "2024-10-01",
-                "--set", "properties.azureMonitorProfile.metrics.enabled=false")
-    host.az("resource", "update", "--ids", outputs["dceId"], "--api-version", "2023-03-11",
-            "--set", "properties.networkAcls.publicNetworkAccess=Disabled")
+        update_resource(host, outputs["clusterId"], "2024-10-01", "azureMonitorProfile.metrics.enabled", False)
+    update_resource(host, outputs["dceId"], "2023-03-11", "networkAcls.publicNetworkAccess", "Disabled")
     for association, field, target in (
             ("ruleAssociationId", "dataCollectionRuleId", "dcrId"),
             ("configurationAssociationId", "dataCollectionEndpointId", "dceId")):
@@ -4049,12 +4218,18 @@ def upgrade_retained_secret_watch(host, outputs, plan):
         raise ValueError("Retained secret-watch cluster changed after admission; refusing upgrade")
     print(f"Upgrading retained {host.scenario['id']} AKS cluster in place: {current} -> {target}", flush=True)
     host.az("aks", "upgrade", "--resource-group", host.receipt["resourceGroup"],
-            "--name", outputs["clusterName"], "--kubernetes-version", target, "--yes", private=True)
-    cluster = host.az("aks", "show", "--resource-group", host.receipt["resourceGroup"],
-                      "--name", outputs["clusterName"], json_output=True, private=True)
-    if (cluster.get("kubernetesVersion") != target or cluster.get("provisioningState") != "Succeeded"
-            or (cluster.get("powerState") or {}).get("code") != "Running"):
-        raise RuntimeError("Retained secret-watch AKS upgrade did not reach the admitted Kubernetes version")
+            "--name", outputs["clusterName"], "--kubernetes-version", target, "--yes", "--no-wait",
+            private=True, timeout_seconds=600)
+    wait_for_aks(
+        host, outputs["clusterName"],
+        lambda cluster: (cluster.get("kubernetesVersion") == target
+                         and cluster.get("currentKubernetesVersion") == target
+                         and (cluster.get("powerState") or {}).get("code") == "Running"
+                         and bool(cluster.get("agentPoolProfiles"))
+                         and all(pool.get("currentOrchestratorVersion") == target
+                                 and pool.get("provisioningState") == "Succeeded"
+                                 for pool in cluster["agentPoolProfiles"])),
+        "Retained secret-watch AKS upgrade")
     host.current_kubernetes_version = target
 
 
@@ -4392,7 +4567,11 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
             handoff = needs_token or managed_enabled
         if enable_addon:
             host.az("aks", "update", "--resource-group", group, "--name", cluster,
-                    "--enable-azure-monitor-metrics", "--azure-monitor-workspace-resource-id", outputs["workspaceId"])
+                    "--enable-azure-monitor-metrics", "--azure-monitor-workspace-resource-id", outputs["workspaceId"],
+                    "--no-wait", timeout_seconds=600)
+            wait_for_aks(host, cluster, lambda row: (
+                ((row.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled") is True),
+                "AKS metrics addon enablement")
         if not (ampls and host.reused):
             host.kube("wait", "--for=create", "secret/aad-msi-auth-token",
                       "-n", "kube-system", "--timeout=15m", private=True)
@@ -4401,11 +4580,13 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
         elif handoff:
             if managed_acns_cilium:
                 # CLI addon disable deletes the DCR/DCRAs still owned by this fixture.
-                host.az("resource", "update", "--ids", outputs["clusterId"], "--api-version", "2024-10-01",
-                        "--set", "properties.azureMonitorProfile.metrics.enabled=false")
+                update_resource(host, outputs["clusterId"], "2024-10-01", "azureMonitorProfile.metrics.enabled", False)
             else:
                 host.az("aks", "update", "--resource-group", group, "--name", cluster,
-                        "--disable-azure-monitor-metrics")
+                        "--disable-azure-monitor-metrics", "--no-wait", timeout_seconds=600)
+                wait_for_aks(host, cluster, lambda row: (
+                    ((row.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled") is False),
+                    "AKS metrics addon disablement")
         if managed_acns_cilium:
             association_url = f"https://management.azure.com{outputs['ruleAssociationId']}?api-version=2023-03-11"
             host.az("rest", "--method", "put", "--url", association_url,
@@ -4753,7 +4934,10 @@ def main(argv=None):
     parser.add_argument("--windows-manifest-digest")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--max-run-seconds", type=int, default=14400)
+    parser.add_argument("--fence-live-runner", action="store_true")
     args = parser.parse_args(argv)
+    if args.fence_live_runner and args.action != "close-private-api":
+        parser.error("--fence-live-runner is only valid for private API cleanup")
     if args.action == "aggregate":
         if args.output is None:
             parser.error("Aggregate requires --output")
@@ -4767,7 +4951,7 @@ def main(argv=None):
     uuid.UUID(args.run_id)
     if args.max_run_seconds <= 0:
         raise ValueError("max-run-seconds must be positive")
-    commands = Commands(args.evidence)
+    commands = Commands(args.evidence / "private-api-revocation" if args.fence_live_runner else args.evidence)
     if args.action == "run":
         commands.deadline = time.monotonic() + args.max_run_seconds
     if args.action in {"preflight", "run", "cleanup", "revoke-bootstrap"} or (
@@ -4787,7 +4971,7 @@ def main(argv=None):
         scenario = next((row for row in load(args.matrix)["scenarios"] if row["id"] == args.scenario), None)
         if not scenario:
             raise ValueError(f"Unknown scenario: {args.scenario}")
-        with execution_lock(args.evidence):
+        with nullcontext() if args.fence_live_runner else execution_lock(args.evidence):
             host = Host(args, scenario, commands)
             host.receipt = load(args.evidence / "ownership.json")
             if host.receipt["scenario"] != args.scenario:
@@ -4802,7 +4986,8 @@ def main(argv=None):
                 if deployment.exists() and lease.exists():
                     close_private_api(host, load(deployment), load(lease)["runId"])
             finally:
-                host.protect_private_host()
+                if not args.fence_live_runner:
+                    host.protect_private_host()
         return 0
     variants, lifecycle = catalog(args.settings_root.resolve())
     matrix = validate_matrix(load(args.matrix), variants)

@@ -64,7 +64,8 @@ install() { mkdir -p "${@: -1}"; }
     if expect_failure:
         assert result.returncode != 0
         return
-    assert result.returncode == 0, result.stderr
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr)
     records = [line.removeprefix("SCENARIO_RESULT=") for line in result.stdout.splitlines()
                if line.startswith("SCENARIO_RESULT=")]
     assert len(records) == 1
@@ -119,7 +120,7 @@ def test_tunnel_cleanup_keeps_lease_until_sessions_are_gone(
 
         def az(*args, **_):
             calls.append(args)
-            return {"access": "Deny"} if "show" in args else {}
+            return {"access": "Deny", "priority": 110, "provisioningState": "Succeeded"} if "show" in args else {}
 
         host = SimpleNamespace(args=SimpleNamespace(evidence=root), receipt={"resourceGroup": "group"}, az=az)
         runner = load_runner()
@@ -173,7 +174,8 @@ def test_repeated_cleanup_preserves_run_bound_proof():
         (ssh / "authorized_keys").write_text("ephemeral public key\n")
         host = SimpleNamespace(
             args=SimpleNamespace(evidence=root), receipt={"resourceGroup": "group"},
-            az=lambda *args, **_: {"access": "Deny"} if "show" in args else {},
+            az=lambda *args, **_: {"access": "Deny", "priority": 110, "provisioningState": "Succeeded"}
+            if "show" in args else {},
         )
         close = load_runner()["close_private_api"]
         outputs = {"orchestratorVmName": "vm", "orchestratorNsgName": "nsg"}
@@ -227,6 +229,266 @@ def test_refused_claim_does_not_close_existing_tunnel():
         assert not (root / "private-api-lease.json").exists()
     finally:
         shutil.rmtree(root)
+
+
+def test_cleanup_fence_blocks_late_private_tunnel_claim(tmp_path, monkeypatch):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / ".scenario-closed").touch()
+    monkeypatch.setenv("SCENARIO_TOOLS", str(tools))
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("clusters:\n- cluster:\n    server: https://fixture.azmk8s.io\n")
+    run_id = str(uuid.uuid4())
+    cluster = {"apiServerAccessProfile": {
+        "enablePrivateCluster": True, "enablePrivateClusterPublicFqdn": False,
+    }, "privateFqdn": "fixture.azmk8s.io"}
+    calls = []
+
+    def generate_key(command, **_):
+        Path(command[-1] + ".pub").write_text("ssh-ed25519 AAAA\n")
+
+    host = SimpleNamespace(
+        args=SimpleNamespace(run_id=run_id, max_run_seconds=300, evidence=evidence),
+        scenario={"clusterFeatures": ["private-api"]}, kubeconfig=kubeconfig,
+        receipt={"resourceGroup": "group"}, az=lambda *_, **__: cluster,
+        commands=SimpleNamespace(run=generate_key, deadline=None),
+    )
+    private_api = load_runner()["private_api"]
+    overrides = {
+        "tempfile": SimpleNamespace(TemporaryDirectory=lambda **_: nullcontext(str(tmp_path))),
+        "vm_script": lambda *_: calls.append(True) or {"leaseOwner": "revoked", "leaseUntil": 0},
+    }
+    with patch("shutil.which", return_value="ssh"), patch.dict(private_api.__wrapped__.__globals__, overrides):
+        with pytest.raises(RuntimeError, match="cleanup already started"):
+            with private_api(host, {
+                "clusterName": "cluster", "orchestratorVmName": "vm",
+                "orchestratorNsgName": "nsg", "orchestratorPublicIp": "192.0.2.1",
+            }):
+                pass
+    assert not calls
+    assert json.loads((evidence / "private-api-lease.json").read_text())["runId"] == run_id
+
+
+def test_emergency_revocation_works_while_runner_lock_is_held(tmp_path):
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    run_id = str(uuid.uuid4())
+    (evidence / "ownership.json").write_text(json.dumps({"scenario": "proxy"}))
+    (evidence / "deployment.json").write_text("{}")
+    (evidence / "private-api-lease.json").write_text(json.dumps({"runId": run_id}))
+    calls = []
+
+    class Host:
+        def __init__(self, *_):
+            self.receipt = None
+
+        def assert_owned(self):
+            calls.append("owned")
+
+        def protect_private_host(self):
+            raise AssertionError("Emergency revocation must not change the retained host")
+
+    runner = load_runner()
+    main = runner["main"]
+    with runner["execution_lock"](evidence), patch.dict(main.__globals__, {
+        "Host": Host, "active_subscription": lambda *_: "subscription",
+        "close_private_api": lambda _host, _outputs, owner: calls.append(owner),
+    }):
+        assert main(["close-private-api", "--scenario", "proxy", "--subscription", "subscription",
+                     "--evidence", str(evidence), "--fence-live-runner"]) == 0
+    assert calls == ["owned", run_id]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize(("deny_fails", "stop_fails"), [(False, False), (True, False), (True, True)])
+def test_emergency_revocation_stops_sessions_and_fences_pending_allow(tmp_path, pending, deny_fails, stop_fails):
+    tunnel, ssh = tmp_path / "tunnel", tmp_path / "ssh"
+    tunnel.mkdir()
+    ssh.mkdir()
+    run_id = str(uuid.uuid4())
+    (tunnel / "lease").write_text(f"{run_id} {int(time.time() + 300)}\n", newline="\n")
+    (ssh / "authorized_keys").write_text("ephemeral public key\n")
+    if pending:
+        (tunnel / "pending").write_text("in-flight-allow\n")
+    killed = tmp_path / "killed"
+    rules = {}
+
+    def az(*args, **_):
+        name = args[args.index("--name") + 1]
+        if "create" in args:
+            if deny_fails:
+                raise RuntimeError("NSG unavailable")
+            rules[name] = {"access": args[args.index("--access") + 1],
+                           "priority": int(args[args.index("--priority") + 1]),
+                           "provisioningState": "Succeeded"}
+            return {}
+        return rules[name]
+
+    def vm_script(_host, _vm, script):
+        if "pids=$(pgrep" in script:
+            assert deny_fails or (rules and min(rules.values(), key=lambda rule: rule["priority"])["access"] == "Deny")
+            if stop_fails:
+                raise RuntimeError("session stop unavailable")
+        prelude = (
+            f"pgrep() {{ if [ -e '{killed.as_posix()}' ]; then return 1; else echo 4242; fi; }}\n"
+            f"kill() {{ echo \"$*\" > '{killed.as_posix()}'; }}\n"
+        )
+        return shell_result(prelude + script, tmp_path, 1)
+
+    host = SimpleNamespace(args=SimpleNamespace(evidence=tmp_path), receipt={"resourceGroup": "group"}, az=az)
+    close = load_runner()["close_private_api"]
+    outputs = {"orchestratorVmName": "vm", "orchestratorNsgName": "nsg"}
+    with patch.dict(close.__globals__, {"vm_script": vm_script}):
+        if deny_fails:
+            message = "NSG unavailable.*session stop unavailable" if stop_fails else "NSG unavailable"
+            with pytest.raises(RuntimeError, match=message):
+                close(host, outputs, run_id)
+        elif pending:
+            with pytest.raises(RuntimeError, match="unsettled"):
+                close(host, outputs, run_id)
+        else:
+            close(host, outputs, run_id)
+    if not stop_fails:
+        assert killed.read_text().strip() == "-TERM 4242"
+    assert not (ssh / "authorized_keys").exists()
+    assert (tunnel / "lease").exists() is (pending or deny_fails)
+    if deny_fails:
+        assert (tunnel / "pending").exists()
+        assert not (tmp_path / "private-api-cleanup.json").exists()
+    elif pending:
+        assert (tunnel / "pending").exists() and (tunnel / "uncertain").exists()
+        rules["ActivePipelineTunnel"] = {"access": "Allow", "priority": 110}
+        assert min(rules.values(), key=lambda rule: rule["priority"])["access"] == "Deny"
+        assert not (tmp_path / "private-api-cleanup.json").exists()
+
+
+def test_initial_deny_timeout_keeps_tunnel_lease(tmp_path):
+    tunnel, ssh, evidence = tmp_path / "tunnel", tmp_path / "ssh", tmp_path / "evidence"
+    tunnel.mkdir()
+    ssh.mkdir()
+    evidence.mkdir()
+    run_id = str(uuid.uuid4())
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("clusters:\n- cluster:\n    server: https://fixture.azmk8s.io\n")
+    cluster = {"apiServerAccessProfile": {
+        "enablePrivateCluster": True, "enablePrivateClusterPublicFqdn": False,
+    }, "privateFqdn": "fixture.azmk8s.io"}
+    calls = []
+
+    def az(*args, **_):
+        if args[:2] == ("aks", "show"):
+            return cluster
+        name = args[args.index("--name") + 1]
+        if "create" in args:
+            calls.append(name)
+            if calls == ["ActivePipelineTunnel"]:
+                raise RuntimeError("initial deny timed out")
+            return {}
+        return {"access": "Deny", "priority": 100 if name == "EmergencyPipelineDeny" else 110,
+                "provisioningState": "Succeeded"}
+
+    def vm_script(_host, _vm, script):
+        if '"privateIp"' in script:
+            (tunnel / "lease").write_text(f"{run_id} {int(time.time() + 300)}\n", newline="\n")
+            (ssh / "authorized_keys").write_text("ephemeral public key\n")
+            return {"privateIp": "10.1.0.4", "hostKey": "ssh-ed25519 AAAA"}
+        return shell_result(script, tmp_path, 1)
+
+    def generate_key(command, **_):
+        Path(command[-1] + ".pub").write_text("ssh-ed25519 AAAA\n")
+
+    host = SimpleNamespace(
+        args=SimpleNamespace(run_id=run_id, max_run_seconds=300, evidence=evidence),
+        scenario={"clusterFeatures": ["private-api"]}, kubeconfig=kubeconfig,
+        receipt={"resourceGroup": "group"}, az=az,
+        commands=SimpleNamespace(run=generate_key, deadline=None),
+    )
+    private_api = load_runner()["private_api"]
+    overrides = {"tempfile": SimpleNamespace(TemporaryDirectory=lambda **_: nullcontext(str(tmp_path))),
+                 "vm_script": vm_script}
+    real_which = shutil.which
+    with patch("shutil.which", side_effect=lambda name: "ssh" if name in ("ssh", "ssh-keygen")
+               else real_which(name)), patch.dict(private_api.__wrapped__.__globals__, overrides):
+        with pytest.raises(RuntimeError, match="unsettled"):
+            with private_api(host, {
+                "clusterName": "cluster", "orchestratorVmName": "vm",
+                "orchestratorNsgName": "nsg", "orchestratorPublicIp": "192.0.2.1",
+            }):
+                pass
+    assert calls == ["ActivePipelineTunnel", "EmergencyPipelineDeny"]
+    assert (tunnel / "lease").exists() and (tunnel / "pending").exists()
+    assert (tunnel / "uncertain").exists()
+    assert not (evidence / "private-api-cleanup.json").exists()
+
+
+def test_revoked_tunnel_cannot_readmit_agent(tmp_path, monkeypatch):
+    monkeypatch.delenv("SCENARIO_TOOLS", raising=False)
+    tunnel = tmp_path / "tunnel"
+    tunnel.mkdir()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    kubeconfig = tmp_path / "kubeconfig"
+    kubeconfig.write_text("clusters:\n- cluster:\n    server: https://fixture.azmk8s.io\n")
+    run_id = str(uuid.uuid4())
+    cluster = {"apiServerAccessProfile": {
+        "enablePrivateCluster": True, "enablePrivateClusterPublicFqdn": False,
+    }, "privateFqdn": "fixture.azmk8s.io"}
+    calls = []
+
+    def generate_key(command, **_):
+        Path(command[-1] + ".pub").write_text("ssh-ed25519 AAAA\n")
+
+    def az(*args, **_):
+        if args[:2] == ("aks", "show"):
+            return cluster
+        raise AssertionError("A revoked tunnel attempted to change the NSG")
+
+    def vm_script(_host, _vm, script):
+        calls.append(script)
+        if len(calls) == 1:
+            (tunnel / "lease").write_text(f"{run_id} {int(time.time() + 300)}\n", newline="\n")
+            (tunnel / "revoked").write_text(run_id + "\n", newline="\n")
+            return {"privateIp": "10.1.0.4", "hostKey": "ssh-ed25519 AAAA"}
+        return shell_result(script, tmp_path, 1)
+
+    def deny_only(_host, _nsg, access, *_args, **_kwargs):
+        assert access == "Deny", "A revoked tunnel attempted to allow ingress"
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+        def read(self, _):
+            return b"8.8.8.8"
+
+    host = SimpleNamespace(
+        args=SimpleNamespace(run_id=run_id, max_run_seconds=300, evidence=evidence),
+        scenario={"clusterFeatures": ["private-api"]}, kubeconfig=kubeconfig,
+        receipt={"resourceGroup": "group"}, az=az,
+        commands=SimpleNamespace(run=generate_key, deadline=None),
+    )
+    private_api = load_runner()["private_api"]
+    overrides = {
+        "tempfile": SimpleNamespace(TemporaryDirectory=lambda **_: nullcontext(str(tmp_path))),
+        "vm_script": vm_script, "close_private_api": lambda *_: None,
+        "set_private_api_rule": deny_only,
+        "build_opener": lambda *_: SimpleNamespace(open=lambda *_, **__: Response()),
+    }
+    real_which = shutil.which
+    with patch("shutil.which", side_effect=lambda name: "ssh" if name in ("ssh", "ssh-keygen")
+               else real_which(name)), patch.dict(private_api.__wrapped__.__globals__, overrides):
+        with pytest.raises(RuntimeError, match="cannot reserve"):
+            with private_api(host, {
+                "clusterName": "cluster", "orchestratorVmName": "vm",
+                "orchestratorNsgName": "nsg", "orchestratorPublicIp": "192.0.2.1",
+            }):
+                pass
+    assert len(calls) == 2
 
 
 def test_private_api_starts_socket_activated_ssh_before_validation():
@@ -312,7 +574,7 @@ def test_failed_account_creation_releases_only_after_proving_absence(getent_stat
         def az(*args, **_):
             if args[:2] == ("aks", "show"):
                 return cluster
-            return {"access": "Deny"} if "show" in args else {}
+            return {"access": "Deny", "priority": 110, "provisioningState": "Succeeded"} if "show" in args else {}
 
         def generate_key(command, **_):
             Path(command[-1] + ".pub").write_text("ssh-ed25519 fake\n")
@@ -362,14 +624,20 @@ def test_connect_retry_keeps_every_observed_agent_egress_address():
             "enablePrivateCluster": True, "enablePrivateClusterPublicFqdn": False,
         }, "privateFqdn": "fixture.azmk8s.io"}
         rules = []
+        current_rule = {}
 
         def az(*args, **_):
             if args[:2] == ("aks", "show"):
                 return cluster
             if args[:4] == ("network", "nsg", "rule", "create"):
-                start = args.index("--source-address-prefixes") + 1
-                rules.append(list(args[start:args.index("--source-port-ranges")]))
-            return {}
+                access = args[args.index("--access") + 1]
+                current_rule.update(access=access, priority=int(args[args.index("--priority") + 1]),
+                                    provisioningState="Succeeded")
+                if access == "Allow":
+                    start = args.index("--source-address-prefixes") + 1
+                    rules.append(list(args[start:args.index("--source-port-ranges")]))
+                return {}
+            return current_rule
 
         def generate_key(command, **_):
             Path(command[-1] + ".pub").write_text("ssh-ed25519 fake\n")
@@ -425,6 +693,7 @@ def test_connect_retry_keeps_every_observed_agent_egress_address():
             }):
                 pass
         assert Ssh.started == 2
+        assert current_rule["priority"] == 110
         assert rules == [["4.150.36.49/32"], ["4.150.36.49/32", "4.150.36.51/32", "4.150.36.48/32"]]
         proof = json.loads((root / "private-api.json").read_text())
         assert proof["agentPrefixes"] == rules[-1]

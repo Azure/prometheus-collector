@@ -114,9 +114,6 @@ extends:
             DATE=$(TZ=America/Los_Angeles date +%m-%d-%Y)
             VERSION=$(cat $(Build.SourcesDirectory)/otelcollector/VERSION)
             SEMVER=$VERSION-$BRANCH_NAME-$DATE-$COMMIT_SHA
-            if [ "$(IS_SRE_BRANCH)" = "True" ]; then
-              SEMVER=$VERSION-$(Build.BuildId)-$(System.StageAttempt)-$BRANCH_NAME-$DATE-$COMMIT_SHA
-            fi
             LINUX_IMAGE_TAG=$SEMVER
             # Truncating to 128 characters as it is required by docker
             LINUX_IMAGE_TAG=$(echo "${LINUX_IMAGE_TAG}" | cut -c1-128)

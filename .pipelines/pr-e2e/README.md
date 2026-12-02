@@ -50,6 +50,11 @@ stage IDs and must match the runnable rows in `matrix.json`.
 4. `run-scenario.py` deploys the resolved images to test clusters and runs the
    Ginkgo suites through TestKube. Before those stages, the pipeline mirrors the
    latest Ginkgo runner into its ACR and passes its resolved digest to TestKube.
+   Long-running scenario tasks refresh their workload-identity session. Azure CLI
+   commands use temporary profile snapshots, and refresh restores the selected subscription.
+   A single Azure CLI command can still fail if it outlives its initial credentials.
+   After cancellation, private cleanup waits for the runner. On timeout it
+   attempts owner-scoped ingress fencing and retains the private files.
    Network probe ServiceMonitors use per-run names; cleanup removes the legacy
    fixed-name test monitor and the monitor created by that execution.
    Published scenario artifacts contain sanitized JSON/XML only; raw YAML,

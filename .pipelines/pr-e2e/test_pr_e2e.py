@@ -1,15 +1,19 @@
+import base64
 import copy
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 import json
 import os
+import signal
 from datetime import datetime, timezone
 from pathlib import Path
 import runpy
 import shutil
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 from tempfile import TemporaryDirectory
 from unittest import SkipTest
@@ -889,7 +893,13 @@ def test_retained_supported_aks_patch_is_reused(tmp_path):
             return "true"
         if args[:2] == ("aks", "list"):
             return [{"id": "/cluster"}]
+        if args[:3] == ("deployment", "group", "list"):
+            return [
+                {"name": "scenario", "properties": {"timestamp": "2026-01-01T00:00:00Z"}},
+                {"name": "scenario-" + "a" * 32, "properties": {"timestamp": "2026-02-01T00:00:00Z"}},
+            ]
         if args[:3] == ("deployment", "group", "show"):
+            assert args[args.index("--name") + 1] == "scenario-" + "a" * 32
             return {"properties": {"outputs": {key: {"value": value} for key, value in outputs.items()}}}
         if args[:2] == ("aks", "show"):
             return cluster
@@ -929,6 +939,143 @@ def test_retained_supported_aks_patch_is_reused(tmp_path):
         result = preflight(host.args, host.scenario, SimpleNamespace(run=lambda *_args, **_kwargs: versions))
     assert result["kubernetesVersion"] == "1.36.2"
     assert checks == ["1.36.2"]
+
+
+def test_deployment_polls_its_own_operation():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    module = runpy.run_path(str(script))
+    host = module["Host"].__new__(module["Host"])
+    host.commands = SimpleNamespace(deadline=None)
+    starts = []
+    polls = []
+
+    def az(*args, **kwargs):
+        if args[:3] == ("deployment", "group", "create"):
+            assert "--no-wait" in args
+            name = args[args.index("--name") + 1]
+            assert name.startswith("scenario-") and len(name) == len("scenario-") + 32
+            starts.append(name)
+            return ""
+        if args[:3] == ("deployment", "group", "show"):
+            name = args[args.index("--name") + 1]
+            assert name == starts[-1]
+            polls.append(name)
+            state = "Running" if len(polls) == 1 else "Succeeded"
+            return {"name": name, "properties": {"provisioningState": state, "outputs": {}}}
+        raise AssertionError(args)
+
+    host.az = az
+    with patch("time.sleep"):
+        result = host.az_with_rbac_retry("deployment", "group", "create", "--resource-group", "group",
+                                         "--name", "scenario", "--parameters", "scenario.bicepparam",
+                                         json_output=True, private=True)
+    assert result["properties"]["provisioningState"] == "Succeeded"
+    assert len(starts) == 1 and len(polls) == 2
+
+
+def test_aks_upgrade_waits_for_requested_version():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    upgrade = runpy.run_path(str(script))["upgrade_retained_secret_watch"]
+    calls = []
+    states = iter([
+        {"kubernetesVersion": "1.36.1", "currentKubernetesVersion": "1.36.1",
+         "provisioningState": "Succeeded", "powerState": {"code": "Running"},
+         "agentPoolProfiles": [{"currentOrchestratorVersion": "1.36.1", "provisioningState": "Succeeded"}]},
+        {"kubernetesVersion": "1.37.1", "currentKubernetesVersion": "1.36.1",
+         "provisioningState": "Updating", "powerState": {"code": "Running"},
+         "agentPoolProfiles": [{"currentOrchestratorVersion": "1.36.1", "provisioningState": "Updating"}]},
+        {"kubernetesVersion": "1.37.1", "currentKubernetesVersion": "1.37.1",
+         "provisioningState": "Succeeded", "powerState": {"code": "Running"},
+         "agentPoolProfiles": [{"currentOrchestratorVersion": "1.36.1", "provisioningState": "Updating"}]},
+        {"kubernetesVersion": "1.37.1", "currentKubernetesVersion": "1.37.1",
+         "provisioningState": "Succeeded", "powerState": {"code": "Running"},
+         "agentPoolProfiles": [{"currentOrchestratorVersion": "1.37.1", "provisioningState": "Succeeded"}]},
+    ])
+
+    def az(*args, **_):
+        calls.append(args)
+        if args[:2] == ("aks", "upgrade"):
+            assert "--no-wait" in args
+            return ""
+        if args[:2] == ("aks", "show"):
+            return next(states)
+        raise AssertionError(args)
+
+    host = SimpleNamespace(
+        scenario={"id": "operator-secret-watch", "clusterFeatures": ["secrets-watch-enforcement"]},
+        receipt={"resourceGroup": "group"}, current_kubernetes_version="1.36.1",
+        commands=SimpleNamespace(deadline=None), az=az)
+    plan = {"action": "aks-upgrade-in-place", "from": "1.36.1", "to": "1.37.1"}
+    with patch("time.sleep"):
+        upgrade(host, {"clusterName": "cluster"}, plan)
+    assert host.current_kubernetes_version == "1.37.1"
+    assert sum(call[:2] == ("aks", "upgrade") for call in calls) == 1
+    assert sum(call[:2] == ("aks", "show") for call in calls) == 4
+
+
+def test_proxy_update_waits_for_new_exclusions(tmp_path):
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    configure = runpy.run_path(str(script))["configure_ampls_cluster_proxy"]
+    endpoint = "http://10.226.0.4:3128"
+    outputs = {"clusterName": "cluster", "proxyEndpoint": endpoint,
+               "dceConfigurationEndpoint": "https://config.handler.control.monitor.azure.com",
+               "dceMetricsIngestionEndpoint": "https://ingest.monitor.azure.com",
+               "queryEndpoint": "https://query.prometheus.monitor.azure.com"}
+    before = {"httpProxy": endpoint, "httpsProxy": endpoint, "noProxy": []}
+    after = {**before, "noProxy": ["handler.control.monitor.azure.com", ".handler.control.monitor.azure.com",
+                                  "config.handler.control.monitor.azure.com", "ingest.monitor.azure.com",
+                                  "query.prometheus.monitor.azure.com"]}
+    states = iter([
+        {"httpProxyConfig": before, "provisioningState": "Succeeded"},
+        {"httpProxyConfig": before, "provisioningState": "Succeeded"},
+        {"httpProxyConfig": after, "provisioningState": "Updating"},
+        {"httpProxyConfig": after, "provisioningState": "Succeeded"},
+    ])
+    calls = []
+
+    def az(*args, **_):
+        calls.append(args)
+        if args[:2] == ("aks", "show"):
+            return next(states)
+        if args[:2] == ("aks", "update"):
+            assert "--no-wait" in args
+            return ""
+        raise AssertionError(args)
+
+    host = SimpleNamespace(args=SimpleNamespace(evidence=tmp_path), receipt={"resourceGroup": "group"},
+                           commands=SimpleNamespace(deadline=None), az=az)
+    with patch("time.sleep"):
+        configure(host, outputs)
+    assert outputs["proxyNoProxy"] == after["noProxy"]
+    assert sum(call[:2] == ("aks", "update") for call in calls) == 1
+    assert sum(call[:2] == ("aks", "show") for call in calls) == 4
+
+
+def test_timed_out_resource_update_polls_without_resubmitting():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    module = runpy.run_path(str(script))
+    calls = []
+    states = iter([
+        {"properties": {"provisioningState": "Succeeded", "settings": {"enabled": True}}},
+        {"properties": {"provisioningState": "Succeeded", "settings": {"enabled": True}}},
+        {"properties": {"provisioningState": "Updating", "settings": {"enabled": False}}},
+        {"properties": {"provisioningState": "Succeeded", "settings": {"enabled": False}}},
+    ])
+
+    def az(*args, **kwargs):
+        calls.append(args)
+        if args[:2] == ("resource", "show"):
+            return next(states)
+        if args[:2] == ("resource", "update"):
+            assert kwargs["timeout_seconds"] == 120
+            raise module["CommandTimeout"]("simulated timed-out submission")
+        raise AssertionError(args)
+
+    host = SimpleNamespace(az=az, commands=SimpleNamespace(deadline=None))
+    with patch("time.sleep"):
+        module["update_resource"](host, "/resource", "2024-10-01", "settings.enabled", False)
+    assert sum(call[:2] == ("resource", "update") for call in calls) == 1
+    assert sum(call[:2] == ("resource", "show") for call in calls) == 4
 
 
 def test_annotation_negative_controls_expose_metrics():
@@ -1538,10 +1685,12 @@ def test_retained_ampls_fixture_is_not_reinitialized():
     for reused, enabled, expected in ((True, False, 0), (True, True, 0), (False, False, 3),
                                       (False, True, 4)):
         calls = []
-        initialize(SimpleNamespace(reused=reused, az=lambda *args: calls.append(args)), outputs, enabled)
+        update = lambda _host, resource, _version, path, desired: calls.append((resource, path, desired))
+        with patch.dict(initialize.__globals__, {"update_resource": update}):
+            initialize(SimpleNamespace(reused=reused, az=lambda *args: calls.append(args)), outputs, enabled)
         assert len(calls) == expected
         assert (enabled and not reused) == any(
-            "metrics.enabled=false" in call[-1] for call in calls)
+            call == (outputs["clusterId"], "azureMonitorProfile.metrics.enabled", False) for call in calls)
 
 
 def test_ingestion_uses_network_probe_job_when_present():
@@ -1600,21 +1749,29 @@ def test_reused_ampls_runs_private_and_me_proofs():
             actions.append(args)
             if args[:2] == ("get", "secret/aad-msi-auth-token"):
                 return "secret/aad-msi-auth-token"
-            return {"items": []} if args[:2] == ("get", "nodes") else ""
+            return {"items": []} if _kwargs.get("json_output") else ""
 
     args = SimpleNamespace(evidence=Path("unused"), run_id="123e4567-e89b-12d3-a456-426614174000",
                            max_run_seconds=300)
     lifecycle = {"resetConfigMaps": [], "settingsConfigMap": "settings", "namespace": "kube-system"}
     commands = SimpleNamespace(deadline=None, run=lambda *_args, **_kwargs: None)
     noop = lambda *_args, **_kwargs: None
-    for features in (["ampls"], ["ampls", "http-proxy", "private-api"], ["http-proxy", "private-api"],
-                     ["http-proxy", "private-api", "custom-ca"]):
+    for features, managed_enabled in (
+            (["ampls"], False), (["ampls", "http-proxy", "private-api"], False),
+            (["http-proxy", "private-api"], False), (["http-proxy", "private-api", "custom-ca"], False),
+            (["http-proxy", "private-api"], True)):
         proof = Mock(return_value={"status": "verified"})
         me = Mock(return_value={"status": "PASS", "collectors": [{"pod": "old-collector"}]})
         proxy = Mock(return_value={"status": "PASS"})
         ingestion = Mock(return_value={"status": "fresh"})
         clock = [100]
         restore = Mock()
+        def verify_disablement(_host, _cluster, predicate, _description):
+            assert not predicate({})
+            assert not predicate({"azureMonitorProfile": {"metrics": {"enabled": True}}})
+            assert predicate({"azureMonitorProfile": {"metrics": {"enabled": False}}})
+
+        wait_for_aks = Mock(side_effect=verify_disablement)
         scenario = {"id": "test", "clusterFeatures": features, "platforms": ["linux"], "settingsVariants": []}
         overrides = {name: noop for name in (
             "save", "acquire_workflow_hold", "release_workflow_hold", "configure_ampls_cluster_proxy",
@@ -1626,8 +1783,10 @@ def test_reused_ampls_runs_private_and_me_proofs():
             "preflight": lambda *_: {"existing": True, "expectedPools": [], "kubernetesVersion": "1.30.0"},
             "image_mapping": lambda *_: ([], {}), "prepare_testkube": lambda *_: (None, None, None),
             "deployment_env": lambda *_args, **_kwargs: {}, "private_api": lambda *_: nullcontext(),
-            "bootstrap_testkube": lambda *_args, **_kwargs: {"agentPoolProfiles": []},
+            "bootstrap_testkube": lambda *_args, **_kwargs: {
+                "agentPoolProfiles": [], "azureMonitorProfile": {"metrics": {"enabled": managed_enabled}}},
             "verify_pool_inventory": lambda *_: [], "snapshot": lambda *_: {},
+            "wait_for_aks": wait_for_aks,
             "render_chart": lambda *_args, **_kwargs: Path("chart"), "enable_otlp_settings": lambda *_: "",
             "audit_images": lambda *_: [], "verify_ampls": proof, "verify_me_configuration": me,
             "verify_proxy": proxy, "restore": restore, "mark_health_monitors": lambda monitors, *_: monitors,
@@ -1642,6 +1801,7 @@ def test_reused_ampls_runs_private_and_me_proofs():
                 redirect_stdout(StringIO()):
             result = execute(args, scenario, {}, lifecycle, {"containerRoles": {}}, ["containerstatus"], commands)
         assert result["status"] == "PASS"
+        assert wait_for_aks.call_count == int(managed_enabled)
         if "ampls" in features:
             proof.assert_called_once()
             assert result["ampls"] == proof.return_value
@@ -2022,6 +2182,8 @@ def test_run_suite_failed_settlement_remains_unsettled():
                 else:
                     raise AssertionError("A failed workflow was accepted")
             assert host.workflow_unsettled is not settled
+            marker = evidence.with_name(evidence.name + "-private") / "workflow-unsettled"
+            assert marker.exists() is not settled, "unsettled workflow recovery evidence was not retained"
         assert not list(workflow_dir.glob("scenario-*.yaml"))
 
 
@@ -2191,6 +2353,365 @@ def test_az_account_failure_reports_safe_auth_code(tmp_path):
     assert secret not in (tmp_path / "commands.json").read_text()
 
 
+def test_scenario_azure_cli_refresh_serialization(tmp_path):
+    if os.name == "nt":
+        raise SkipTest("AzureCLI scenario jobs run on Linux")
+    template = yaml.safe_load((Path(__file__).parent / "templates" /
+                               "azure-template-scenario.yml").read_text(encoding="utf-8"))
+    runner = next(step for step in template["steps"] if step.get("displayName") ==
+                  "Run authenticated scenario through existing TestKube harness")
+    assert runner["inputs"]["keepAzSessionActive"] is True
+    script = runner["inputs"]["inlineScript"]
+    assert 'az --scenario-start "$subscription"' in script
+    assert "az --scenario-stop" in script
+
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    wrapper = tools / "az"
+    shutil.copyfile(Path(__file__).parent / "az-serialized.sh", wrapper)
+    wrapper.chmod(0o755)
+    real = tmp_path / "real-az"
+    real.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, sys, time\n"
+        "p = pathlib.Path(os.environ['FAKE_DIR'])\n"
+        "profile = pathlib.Path(os.environ['AZURE_CONFIG_DIR'])\n"
+        "args = sys.argv[1:]\n"
+        "def log(value):\n"
+        "    with (p / 'log').open('a') as f: f.write(value + '\\n')\n"
+        "def wait(name):\n"
+        "    while not (p / name).exists(): time.sleep(0.02)\n"
+        "if args[0] == 'group':\n"
+        "    log('group-start:' + (profile / 'state').read_text())\n"
+        "    wait('group-release'); log('group-end:' + (profile / 'state').read_text())\n"
+        "elif args[0] == 'login':\n"
+        "    log('login-start'); wait('login-release')\n"
+        "    if (p / 'fail-login').exists(): sys.exit(1)\n"
+        "    (profile / 'state').write_text('fresh')\n"
+        "    log('login-end')\n"
+        "elif args[:2] == ['account', 'set']:\n"
+        "    log('set:' + args[3])\n"
+        "elif args[:2] == ['account', 'show']:\n"
+        "    log('show:' + (profile / 'state').read_text()); print('test-subscription')\n",
+        encoding="utf-8",
+    )
+    real.chmod(0o755)
+    (tools / "az.real").write_text(str(real), encoding="utf-8")
+    profile = tmp_path / ".azclitask-test"
+    profile.mkdir()
+    (profile / "state").write_text("initial")
+    env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+           "AGENT_TEMPDIRECTORY": str(tmp_path), "AZURE_CONFIG_DIR": str(profile),
+           "SCENARIO_AZ_ISOLATE": "true", "FAKE_DIR": str(tmp_path)}
+    log = tmp_path / "log"
+    assertion = "header." + base64.urlsafe_b64encode(json.dumps(
+        {"exp": int(time.time()) + 600}).encode()).decode().rstrip("=") + ".signature"
+    login_args = [str(wrapper), "login", "--federated-token", assertion]
+
+    def events():
+        return log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            time.sleep(0.02)
+        raise AssertionError(f"Timed out waiting for Azure CLI event: {events()}")
+
+    (tmp_path / "login-release").touch()
+    subprocess.run(login_args, env=env, check=True)
+    (tmp_path / "login-release").unlink()
+    (profile / "state").write_text("initial")
+    log.unlink()
+    subprocess.run([str(wrapper), "--scenario-start", "test-subscription"], env=env, check=True)
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    commands = runpy.run_path(str(script))["Commands"]
+    login = None
+    with patch.dict(os.environ, {"PATH": env["PATH"]}), ThreadPoolExecutor(max_workers=2) as pool:
+        group = pool.submit(commands(tmp_path / "group-evidence").run,
+                            ["az", "group", "list"], env=env)
+        try:
+            wait_for(lambda: "group-start:initial" in events())
+            login = subprocess.Popen(login_args, env=env)
+            wait_for(lambda: "login-start" in events())
+            show = pool.submit(commands(tmp_path / "show-evidence").run,
+                               ["az", "account", "show"], env=env)
+            time.sleep(0.3)
+            assert not any(event.startswith("show:") for event in events()), \
+                "Azure CLI copied the profile before refresh selected the subscription"
+            (tmp_path / "login-release").touch()
+            assert login.wait(timeout=10) == 0
+            assert show.result(timeout=10).strip() == "test-subscription"
+            assert not group.done(), "refresh waited for a long Azure CLI command"
+            (tmp_path / "group-release").touch()
+            group.result(timeout=10)
+        finally:
+            (tmp_path / "group-release").touch()
+            (tmp_path / "login-release").touch()
+            if login and login.poll() is None:
+                login.terminate()
+                login.wait(timeout=10)
+    assert events() == ["group-start:initial", "login-start", "login-end",
+                        "set:test-subscription", "show:fresh", "group-end:initial"]
+    assert not list(tmp_path.glob(".az-command-*")), "Azure CLI command profiles were not removed"
+
+    (tmp_path / "group-release").unlink()
+    with patch.dict(os.environ, {"PATH": env["PATH"]}):
+        try:
+            commands(tmp_path / "timeout-evidence").run(
+                ["az", "group", "list"], env=env, timeout_seconds=0.8)
+        except RuntimeError as error:
+            assert "timed out" in str(error)
+        else:
+            raise AssertionError("A timed-out Azure CLI command was accepted")
+    assert not list(tmp_path.glob(".az-command-*")), "a timed-out command retained its profile"
+
+    (tmp_path / "fail-login").touch()
+    assert subprocess.run(login_args, env=env, capture_output=True).returncode != 0
+    before = events()
+    assert subprocess.run([str(wrapper), "account", "show"], env=env,
+                          capture_output=True).returncode != 0, "failed refresh was ignored"
+    assert events() == before
+    (tmp_path / "fail-login").unlink()
+    subprocess.run(login_args, env=env, check=True)
+    (tools / ".az-expiry-.azclitask-test").write_text(str(int(time.time()) - 1))
+    stale = subprocess.run([str(wrapper), "account", "show"], env=env, capture_output=True, text=True)
+    assert stale.returncode != 0 and "refresh" in stale.stderr.lower(), \
+        "a missed OIDC-token refresh was ignored"
+    assert subprocess.run([str(wrapper), "--scenario-stop"], env=env,
+                          capture_output=True).returncode != 0, "a stale session passed on exit"
+    before = events()
+    assert subprocess.run(login_args, env=env,
+                          capture_output=True).returncode != 0, "closed profile allowed a late login"
+    assert subprocess.run([str(wrapper), "account", "set", "--subscription", "other"],
+                          env=env, capture_output=True).returncode != 0
+    assert events() == before
+    missing_profile = dict(env)
+    missing_profile.pop("AZURE_CONFIG_DIR")
+    assert subprocess.run(login_args, env=missing_profile, capture_output=True).returncode != 0
+    fresh_profile = tmp_path / ".azclitask-cleanup"
+    fresh_profile.mkdir()
+    subprocess.run(login_args, env={**env, "AZURE_CONFIG_DIR": str(fresh_profile)}, check=True)
+
+
+def test_scenario_azure_cli_refresh_stops_on_exit_and_cancel(tmp_path):
+    if os.name == "nt":
+        raise SkipTest("AzureCLI scenario jobs run on Linux")
+    template = yaml.safe_load((Path(__file__).parent / "templates" /
+                               "azure-template-scenario.yml").read_text(encoding="utf-8"))
+    runner = next(step for step in template["steps"] if step.get("displayName") ==
+                  "Run authenticated scenario through existing TestKube harness")
+    cleanup = next(step for step in template["steps"] if step.get("displayName") ==
+                   "Always revoke temporary private API ingress and SSH key")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    wrapper = tools / "az"
+    shutil.copyfile(Path(__file__).parent / "az-serialized.sh", wrapper)
+    wrapper.chmod(0o755)
+    real = tmp_path / "real-az"
+    real.write_text("#!/usr/bin/env bash\n"
+                    "if [[ ${1-} == account && ${2-} == show ]]; then echo test-subscription; fi\n",
+                    encoding="utf-8")
+    real.chmod(0o755)
+    (tools / "az.real").write_text(str(real), encoding="utf-8")
+    assertion = "header." + base64.urlsafe_b64encode(json.dumps(
+        {"exp": int(time.time()) + 600}).encode()).decode().rstrip("=") + ".signature"
+    fake_python = tmp_path / "python"
+    fake_python.write_text("#!/usr/bin/env bash\n"
+                           "if [[ ${1-} == -c ]]; then echo test-run; exit; fi\n"
+                           "if [[ ${3-} == close-private-api ]]; then\n"
+                           "  if [[ \" $* \" == *\" --fence-live-runner \"* ]]; then "
+                           "touch \"$EMERGENCY_FENCED\"; exit 0; fi\n"
+                           "  [[ -e \"$RUNNER_STOPPED\" ]]\n"
+                           "  exit $?\n"
+                           "fi\n"
+                           "trap 'sleep 2; [[ -e \"$PRIVATE_ROOT/kubeconfig\" ]] || "
+                           "touch \"$CLEANUP_RACED\"; touch \"$RUNNER_STOPPED\"; exit 143' TERM\n"
+                           "touch \"$RUNNER_READY\"\n"
+                           "if [[ ${CANCEL_RUN:-} == yes ]]; then while true; do sleep 0.1; done; fi\n",
+                           encoding="utf-8")
+    fake_python.chmod(0o755)
+    script = tmp_path / "scenario.sh"
+    script.write_text(runner["inputs"]["inlineScript"], encoding="utf-8")
+    for cancel in (False, True):
+        profile = tmp_path / (".azclitask-cancel" if cancel else ".azclitask-normal")
+        profile.mkdir()
+        ready = tmp_path / ("ready-cancel" if cancel else "ready-normal")
+        stopped = tmp_path / "runner-stopped"
+        raced = tmp_path / "cleanup-raced"
+        evidence = tmp_path / ("evidence-cancel" if cancel else "evidence-normal")
+        evidence.mkdir()
+        (evidence / "ownership.json").touch()
+        private_root = Path(str(evidence) + "-private")
+        private_root.mkdir()
+        (private_root / "kubeconfig").touch()
+        env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
+               "AGENT_TEMPDIRECTORY": str(tmp_path), "AZURE_CONFIG_DIR": str(profile),
+               "SCENARIO_TOOLS": str(tools), "SCENARIO_EVIDENCE": str(evidence),
+               "SCENARIO": "acns", "PYTHON": str(fake_python),
+               "BUILD_SOURCESDIRECTORY": str(tmp_path), "RUNNER_READY": str(ready),
+               "RUNNER_STOPPED": str(stopped), "CLEANUP_RACED": str(raced),
+               "EMERGENCY_FENCED": str(tmp_path / "emergency-fenced"),
+               "SCENARIO_CLEANUP_READY": "true",
+               "PRIVATE_ROOT": str(private_root), "CANCEL_RUN": "yes" if cancel else "no"}
+        subprocess.run([str(wrapper), "login", "--federated-token", assertion], env=env, check=True)
+        command = ([sys.executable, "-c",
+                    "import subprocess,sys,time; subprocess.Popen(['bash', sys.argv[1]]); time.sleep(60)",
+                    str(script)] if cancel else ["bash", str(script)])
+        process = subprocess.Popen(command, env=env, start_new_session=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists(), process.stderr.read() if process.poll() is not None else "runner did not start"
+            if cancel:
+                process.terminate()
+                assert process.wait(timeout=10) != 0
+                cleanup_profile = tmp_path / ".azclitask-cleanup"
+                cleanup_profile.mkdir()
+                cleanup_env = {**env, "AZURE_CONFIG_DIR": str(cleanup_profile)}
+                first = template["steps"].index(runner) + 1
+                publication = next(step for step in template["steps"] if step.get("displayName") ==
+                                   "Stage safe scenario evidence")
+                last = template["steps"].index(publication)
+                cleanup_results = []
+                for step in template["steps"][first:last]:
+                    if "bash" in step:
+                        script = step["bash"]
+                    elif step is cleanup:
+                        script = step["inputs"]["inlineScript"]
+                    else:
+                        continue
+                    cleanup_results.append(subprocess.run(
+                        ["bash", "-c", script], env=cleanup_env, capture_output=True, timeout=15))
+                deadline = time.monotonic() + 10
+                closed = tools / f".az-stopped-{profile.name}"
+                while time.monotonic() < deadline and not (stopped.exists() and closed.exists()):
+                    time.sleep(0.02)
+                assert stopped.exists() and closed.exists(), \
+                    "cancelling the task parent left the scenario runner or refresh active"
+                assert not raced.exists(), "private kubeconfig was removed while the runner was still stopping"
+                assert all(result.returncode == 0 for result in cleanup_results)
+            else:
+                assert process.wait(timeout=10) == 0
+        finally:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=10)
+        assert subprocess.run([str(wrapper), "login"], env=env,
+                              capture_output=True).returncode != 0, "scenario exit left refresh active"
+
+    gate = next(step for step in template["steps"] if step.get("displayName") ==
+                "Wait for scenario runner to stop")
+    failure_tools = tmp_path / "failure-tools"
+    failure_tools.mkdir()
+    failing_flock = failure_tools / "flock"
+    failing_flock.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+    failing_flock.chmod(0o755)
+    (tools / ".scenario-closed").unlink(missing_ok=True)
+    blocked = subprocess.run(
+        ["bash", "-c", gate["bash"]],
+        env={**env, "PATH": str(failure_tools) + os.pathsep + env["PATH"]},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert blocked.returncode != 0 and "fencing private ingress" in blocked.stderr
+    assert "variable=scenarioCleanupReady]true" not in blocked.stdout
+    assert (tools / ".scenario-closed").exists()
+    assert cleanup["condition"] == "always()"
+    subprocess.run(["bash", "-c", cleanup["inputs"]["inlineScript"]],
+                   env={**env, "AZURE_CONFIG_DIR": str(cleanup_profile),
+                        "SCENARIO_CLEANUP_READY": "false"}, check=True)
+    assert Path(env["EMERGENCY_FENCED"]).exists(), "cleanup did not fence the still-running scenario"
+    for name in ("Always remove private scenario kubeconfig", "Always remove private scenario evidence"):
+        step = next(step for step in template["steps"] if step.get("displayName") == name)
+        assert "variables.scenarioCleanupReady" in step["condition"]
+
+    unsettled_evidence = tmp_path / "unsettled-evidence"
+    unsettled_root = Path(str(unsettled_evidence) + "-private")
+    unsettled_root.mkdir()
+    (unsettled_root / "workflow-unsettled").touch()
+    (unsettled_root / "kubeconfig").touch()
+    for name in ("Always remove private scenario kubeconfig", "Always remove private scenario evidence"):
+        step = next(step for step in template["steps"] if step.get("displayName") == name)
+        subprocess.run(["bash", "-c", step["bash"]],
+                       env={**env, "SCENARIO_EVIDENCE": str(unsettled_evidence)}, check=True)
+    assert (unsettled_root / "kubeconfig").exists(), "unsettled workflow recovery evidence was deleted"
+
+    late_tools = tmp_path / "late-tools"
+    late_tools.mkdir()
+    shutil.copyfile(wrapper, late_tools / "az")
+    (late_tools / "az").chmod(0o755)
+    (late_tools / "az.real").write_text(str(real), encoding="utf-8")
+    late_profile = tmp_path / ".azclitask-late"
+    late_profile.mkdir()
+    late_ready = tmp_path / "late-ready"
+    late_evidence = tmp_path / "late-evidence"
+    late_evidence.mkdir()
+    late_env = {**env, "SCENARIO_TOOLS": str(late_tools), "SCENARIO_EVIDENCE": str(late_evidence),
+                "AZURE_CONFIG_DIR": str(late_profile), "RUNNER_READY": str(late_ready),
+                "CANCEL_RUN": "no", "PATH": str(late_tools) + os.pathsep + os.environ["PATH"]}
+    subprocess.run([str(late_tools / "az"), "login", "--federated-token", assertion],
+                   env=late_env, check=True)
+    assert subprocess.run(["bash", "-c", gate["bash"]], env=late_env,
+                          capture_output=True, timeout=10).returncode == 0
+    late = subprocess.run(["bash", "-c", runner["inputs"]["inlineScript"]],
+                          env=late_env, capture_output=True, timeout=10)
+    failures = []
+    if late.returncode == 0 or late_ready.exists():
+        failures.append("cleanup allowed a late runner to start")
+
+    fake_python.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, signal, sys, time\n"
+        "if sys.argv[1] == '-c': print('test-run'); sys.exit()\n"
+        "def stop(*_):\n"
+        "    print('settling TestKube after interruption', flush=True)\n"
+        "    pathlib.Path(os.environ['RUNNER_STOPPED']).touch()\n"
+        "    sys.exit()\n"
+        "signal.signal(signal.SIGTERM, stop)\n"
+        "pathlib.Path(os.environ['RUNNER_READY']).touch()\n"
+        "while True: time.sleep(0.1)\n", encoding="utf-8")
+    (tools / ".scenario-closed").unlink(missing_ok=True)
+    output_profile = tmp_path / ".azclitask-output"
+    output_profile.mkdir()
+    output_ready = tmp_path / "output-ready"
+    output_stopped = tmp_path / "output-stopped"
+    output_evidence = tmp_path / "output-evidence"
+    output_evidence.mkdir()
+    output_env = {**env, "AZURE_CONFIG_DIR": str(output_profile), "SCENARIO_EVIDENCE": str(output_evidence),
+                  "RUNNER_READY": str(output_ready), "RUNNER_STOPPED": str(output_stopped)}
+    subprocess.run([str(wrapper), "login", "--federated-token", assertion], env=output_env, check=True)
+    parent = subprocess.Popen(
+        [sys.executable, "-c",
+         "import subprocess,sys,time; subprocess.Popen(['bash', sys.argv[1]]); time.sleep(60)",
+         str(tmp_path / "scenario.sh")],
+        env=output_env, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 10
+        while not output_ready.exists() and parent.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert output_ready.exists(), "runner did not start"
+        parent.stdout.close()
+        parent.terminate()
+        parent.wait(timeout=10)
+        deadline = time.monotonic() + 10
+        while not output_stopped.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        if not output_stopped.exists():
+            failures.append("closed task output interrupted TestKube settlement")
+    finally:
+        try:
+            os.killpg(parent.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        parent.wait(timeout=10)
+    assert not failures, "; ".join(failures)
+
+
 def test_execute_unsettled_workflow_keeps_hold_and_skips_restoration():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     execute = runpy.run_path(str(script))["execute"]
@@ -2295,6 +2816,26 @@ def test_scenario_package_feed_auth_precedes_pip_install():
     install_index = next(index for index, step in enumerate(steps)
                          if " -m pip install" in step.get("bash", ""))
     assert auth_index < install_index
+
+
+def test_sre_image_tags_follow_normal_pipeline_rules():
+    if os.name == "nt":
+        raise SkipTest("The image-tag step runs on Linux")
+    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(
+        encoding="utf-8"))
+    build = next(stage for stage in pipeline["extends"]["parameters"]["stages"] if stage.get("stage") == "Build")
+    job = next(item for item in build["jobs"] if item.get("job") == "Image_Tags_and_Ev2_Artifacts")
+    script = next(step["bash"] for step in job["steps"] if step.get("name") == "setup")
+    script = script[script.index("SEMVER=$VERSION"):script.index("LINUX_IMAGE_TAG=$SEMVER")]
+    for key, value in {"Build.BuildId": "123", "System.StageAttempt": "1"}.items():
+        script = script.replace(f"$({key})", value)
+    tags = []
+    for sre in ("True", "False"):
+        command = script.replace("$(IS_SRE_BRANCH)", sre) + '\nprintf "%s" "$SEMVER"'
+        tags.append(subprocess.run(["bash", "-c", command], check=True, capture_output=True, text=True,
+                                   env={**os.environ, "VERSION": "1.0", "BRANCH_NAME": "sre-example",
+                                        "DATE": "date", "COMMIT_SHA": "abcdef12"}).stdout)
+    assert tags[0] == tags[1], "SRE builds use a special image-tag format"
 
 
 def test_windows_push_and_manifest_recovery(tmp_path):
@@ -2589,6 +3130,7 @@ if __name__ == "__main__":
         test_aggregate_uses_only_authoritative_attempts,
         test_scenario_resolves_only_the_producer_manifest,
         test_retained_supported_aks_patch_is_reused,
+        test_proxy_update_waits_for_new_exclusions,
         test_linux_qualys_removes_containers_holding_scan_volume_after_failure,
         test_linux_qualys_rejects_non_amd64_producer,
         test_windows_qualys_scanner_uses_process_isolation_without_capturing_output,
@@ -2608,6 +3150,9 @@ if __name__ == "__main__":
             test(Path(directory))
     for test in (
         test_scenario_budget_starts_before_image_resolution,
+        test_deployment_polls_its_own_operation,
+        test_aks_upgrade_waits_for_requested_version,
+        test_timed_out_resource_update_polls_without_resubmitting,
         test_registry_retries_respect_scenario_budget,
         test_annotation_negative_controls_expose_metrics,
         test_compare_reports_open_new_and_absent_findings,
@@ -2638,3 +3183,9 @@ if __name__ == "__main__":
     if os.name == "nt":
         with TemporaryDirectory() as directory:
             test_windows_push_and_manifest_recovery(Path(directory))
+    else:
+        for test in (test_scenario_azure_cli_refresh_serialization,
+                     test_scenario_azure_cli_refresh_stops_on_exit_and_cancel):
+            with TemporaryDirectory() as directory:
+                test(Path(directory))
+        test_sre_image_tags_follow_normal_pipeline_rules()
