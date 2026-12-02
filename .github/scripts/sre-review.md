@@ -4,6 +4,9 @@ The hourly `SRE hardening review` workflow handles same-repository `sre-agent/*`
 and `sre/*` PRs. Drafts aren't assigned, and neither are PRs until the
 `Azure.prometheus-collector` Azure Pipelines run (build plus deploy/validate tests)
 succeeds on the head commit. Skipped, neutral, pending or missing runs don't count.
+`sre-agent/*` CI builds also deploy and run TestKube; when the
+`Azure.prometheus-collector (Deploy Test: AKS testkube tests)` check exists on the
+head commit it must succeed, otherwise the PR build (build plus Helm dry run) decides.
 The rotation order is the `reviewers` list in `sre-review.js`.
 GitHub's native round robin was not enabled because it affects all team reviews.
 

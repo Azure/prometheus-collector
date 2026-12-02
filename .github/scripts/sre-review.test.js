@@ -19,6 +19,7 @@ const review = {
   submitted_at: '2026-12-02T19:00:00Z',
 };
 const ci = {name: 'Azure.prometheus-collector', app: {slug: 'azure-pipelines'}, conclusion: 'success'};
+const testkube = {...ci, name: 'Azure.prometheus-collector (Deploy Test: AKS testkube tests)'};
 const release = {name: 'prometheus-collector-release', app: {slug: 'azure-pipelines'},
   conclusion: 'neutral'};
 
@@ -111,11 +112,11 @@ test('sweep is read-only in dry run; assignments wait for CI; notifications dedu
   assert.deepEqual(writes, []);
   for (checks of [[], [release], [{...ci, conclusion: 'skipped'}, release],
     [{...ci, conclusion: 'neutral'}], [{...ci, conclusion: null}], [ci, {...release, conclusion: null}],
-    [{...ci, app: {slug: 'github-actions'}}]]) {
+    [{...ci, app: {slug: 'github-actions'}}], [ci, {...testkube, conclusion: 'skipped'}]]) {
     await run({...options, dryRun: false});
     assert.deepEqual(writes, [], JSON.stringify(checks));
   }
-  checks = [ci, release];
+  checks = [ci, testkube, release];
   prs.push(...[43, 44, 45].map(number =>
     ({...prs[0], number, head: {...pr.head, ref: 'sre/hardening'}})));
   await run({...options, dryRun: false});

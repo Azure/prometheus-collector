@@ -46,13 +46,17 @@ async function load(api) {
   return {prs, history, timelines};
 }
 
-// The build pipeline run (Build + Deploy/Validate test stages) must succeed on the exact head SHA;
-// neutral/skipped runs (e.g. [skip ci], release pipelines) never count as passing.
+// The build pipeline run must succeed on the exact head SHA; neutral/skipped runs (e.g. [skip ci],
+// release pipelines) never count. sre-agent/* CI builds also deploy and run TestKube, which PR
+// builds skip; once that job exists it must succeed, otherwise the PR build is the fallback.
 async function ciPassed(api, sha) {
   const checks = await api('GET', `/commits/${sha}/check-runs?per_page=100`);
   const status = await api('GET', `/commits/${sha}/status`);
-  return checks.some(check => check.name === 'Azure.prometheus-collector'
-      && check.app?.slug === 'azure-pipelines' && check.conclusion === 'success')
+  const pipeline = name => checks.filter(check => check.name === name
+    && check.app?.slug === 'azure-pipelines');
+  const testkube = pipeline('Azure.prometheus-collector (Deploy Test: AKS testkube tests)');
+  return pipeline('Azure.prometheus-collector').some(check => check.conclusion === 'success')
+    && (!testkube.length || testkube.some(check => check.conclusion === 'success'))
     && checks.every(check => ['success', 'neutral', 'skipped'].includes(check.conclusion))
     && (!status.statuses.length || status.state === 'success');
 }
