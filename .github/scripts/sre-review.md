@@ -2,14 +2,22 @@
 
 The hourly `SRE hardening review` workflow handles same-repository `sre-agent/*`
 and `sre/*` PRs. Drafts and PRs without successful CI are not newly assigned.
-The reviewer roster in `sre-review.js` mirrors CODEOWNERS'
-`Azure/prometheus-collector-devs` (check with
-`gh api orgs/Azure/teams/prometheus-collector-devs/members --jq '.[].login'`);
-update it when team membership changes.
+The rotation order is the `reviewers` list in `sre-review.js`.
 GitHub's native round robin was not enabled because it affects all team reviews.
 
-One reviewer is requested in round-robin order after the last individual request
-on an agent PR, excluding the PR author. Existing SME requests are preserved.
+Each agent PR gets one reviewer: the roster entry after whoever was most recently
+requested on any agent PR (wrapping, skipping the PR author). GitHub's review
+requests are the only rotation state, so any assigner that follows this rule
+advances the same rotation. Existing SME requests are preserved.
+
+The SRE agent should assign after its tests pass with:
+
+```bash
+GITHUB_REPOSITORY=Azure/prometheus-collector node .github/scripts/sre-review.js --assign <pr> --apply
+```
+
+It prints the chosen reviewer (omit `--apply` to preview). If the agent does not
+call it, the hourly sweep assigns once CI succeeds.
 The first human submitted review (including comments or requested changes)
 satisfies the initial-review SLA; this automation does not approve or merge.
 

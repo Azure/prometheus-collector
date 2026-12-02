@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {reviewers, chooseReviewer, overdue, message, run} = require('./sre-review');
+const {reviewers, chooseReviewer, overdue, message, run, assign} = require('./sre-review');
 
 const now = Date.parse('2026-12-02T20:00:00Z');
 const request = {
@@ -46,6 +46,20 @@ test('SLA uses assignment time and ignores drafts, prior reviews, bots, and auth
     user: {login: 'agent', type: 'User'}}], now), [reviewers[0]]);
   assert.match(message(pr, [reviewers[0]]), /Hardening PR #42.*24 hours/);
   assert.ok(message(pr, [reviewers[0]]).includes(pr.html_url));
+});
+
+test('agent assign shares the rotation and keeps an existing SME', async () => {
+  const writes = [];
+  const prs = [pr, {...pr, number: 43, requested_reviewers: []}];
+  const api = async (method, path, body) => method === 'GET'
+    ? (path.startsWith('/pulls?') ? prs : path.includes('/issues/42/') ? [request] : [])
+    : (writes.push(body), {});
+  const log = () => {};
+  assert.equal(await assign({api, number: 43, dryRun: false, log}), reviewers[1]);
+  assert.deepEqual(writes, [{reviewers: [reviewers[1]]}]);
+  assert.equal(await assign({api, number: 42, dryRun: false, log}), reviewers[0]);
+  assert.equal(writes.length, 1);
+  await assert.rejects(assign({api, number: 99, dryRun: true, log}), /not a same-repo/);
 });
 
 test('sweep is read-only in dry run; assignments wait for CI; notifications deduplicate', async () => {

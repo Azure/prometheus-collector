@@ -1,11 +1,8 @@
 const {execFileSync} = require('node:child_process');
 
-// ponytail: snapshot of CODEOWNERS' Azure/prometheus-collector-devs (verified 2026-12-02 via
-// `gh api orgs/Azure/teams/prometheus-collector-devs/members`); GITHUB_TOKEN can't read org teams.
-const reviewers = [
-  'bragi92', 'gracewehner', 'joby-thomas', 'mthompson83',
-  'rashmichandrashekar', 'suyadav1', 'vishiy', 'zanejohnson-azure',
-];
+// Rotation order. The next reviewer follows whoever was last requested on any agent PR,
+// so the Action and the SRE agent (via --assign) share one rotation without stored state.
+const reviewers = ['gracewehner', 'bragi92', 'rashmichandrashekar', 'suyadav1', 'zanejohnson-azure'];
 const notifiedLabel = 'sre-review-sla-notified';
 const isAgent = pr => /^(sre-agent|sre)\//.test(pr.head.ref)
   && pr.head.repo?.full_name === pr.base.repo.full_name;
@@ -36,8 +33,7 @@ function message(pr, names) {
     + `Reviewers: ${names.map(name => `@${name}`).join(', ')}\n${pr.html_url}`;
 }
 
-async function run({api, notify, dryRun, now = Date.now(), log = console.log}) {
-  // ponytail: serialize the hourly sweep; GitHub review requests are the rotation state.
+async function load(api) {
   const prs = (await api('GET', '/pulls?state=all&per_page=100')).filter(isAgent);
   const history = [];
   const timelines = new Map();
@@ -46,6 +42,25 @@ async function run({api, notify, dryRun, now = Date.now(), log = console.log}) {
     timelines.set(pr.number, events);
     history.push(...events.filter(event => event.event === 'review_requested'));
   }
+  return {prs, history, timelines};
+}
+
+// Agent entry point: request the next reviewer on one agent PR unless an SME is already requested.
+async function assign({api, number, dryRun, log = console.log}) {
+  const {prs, history} = await load(api);
+  const pr = prs.find(pr => pr.number === number);
+  if (!pr) throw new Error(`#${number} is not a same-repo sre-agent/* or sre/* PR`);
+  const existing = pr.requested_reviewers.find(user => reviewers.includes(user.login));
+  if (existing) return log(`#${number}: already assigned @${existing.login}`), existing.login;
+  const reviewer = chooseReviewer(history, pr.user.login);
+  log(`#${number}: ${dryRun ? 'would request' : 'requesting'} review from @${reviewer}`);
+  if (!dryRun) await api('POST', `/pulls/${number}/requested_reviewers`, {reviewers: [reviewer]});
+  return reviewer;
+}
+
+async function run({api, notify, dryRun, now = Date.now(), log = console.log}) {
+  // ponytail: serialize the hourly sweep; GitHub review requests are the rotation state.
+  const {prs, history, timelines} = await load(api);
   for (const pr of prs.filter(pr => pr.state === 'open' && !pr.draft)
     .sort((a, b) => a.number - b.number)) {
     const reviews = await api('GET', `/pulls/${pr.number}/reviews?per_page=100`);
@@ -100,7 +115,14 @@ async function main() {
     if (path.includes('/check-runs?')) return result.flatMap(page => page.check_runs);
     return Array.isArray(result[0]) ? result.flat() : result[0];
   };
-  await run({api, dryRun: !process.argv.includes('--apply'), notify: async text => {
+  const dryRun = !process.argv.includes('--apply');
+  const assignIndex = process.argv.indexOf('--assign');
+  if (assignIndex > -1) {
+    const number = Number(process.argv[assignIndex + 1]);
+    if (!Number.isInteger(number) || number < 1) throw new Error('--assign requires a PR number');
+    return assign({api, number, dryRun});
+  }
+  await run({api, dryRun, notify: async text => {
     const webhook = process.env.SRE_REVIEW_TEAMS_WEBHOOK;
     if (!webhook) {
       console.log('Teams webhook not configured; skipping notification.');
@@ -131,7 +153,7 @@ async function main() {
   }});
 }
 
-module.exports = {reviewers, chooseReviewer, overdue, message, run};
+module.exports = {reviewers, chooseReviewer, overdue, message, run, assign};
 if (require.main === module) main().catch(error => {
   console.error(error.message);
   process.exitCode = 1;
