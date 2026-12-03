@@ -12,6 +12,11 @@ pr:
     include:
     - main
 
+parameters:
+- name: proxyOnly
+  type: boolean
+  default: false
+
 variables:
   HELM_CHART_NAME: 'prometheus-collector'
   AKS_ARC_HELM_CHART_NAME: 'ama-metrics'
@@ -3331,3 +3336,5 @@ extends:
           env:
             TEAMS_WEBHOOK_URL: $(TEAMS_WEBHOOK_URL)
     - template: /.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml@self
+      parameters:
+        proxyOnly: ${{ parameters.proxyOnly }}

@@ -2878,6 +2878,18 @@ def test_sre_branch_names_cannot_enable_shared_deployments():
         "$[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]")
 
 
+def test_proxy_only_selection_keeps_full_matrix_validation():
+    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(
+        encoding="utf-8"))
+    assert next(p for p in pipeline["parameters"] if p["name"] == "proxyOnly")["default"] is False
+    template_call = next(stage for stage in pipeline["extends"]["parameters"]["stages"]
+                         if stage.get("template") == "/.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml@self")
+    assert template_call["parameters"]["proxyOnly"] == "${{ parameters.proxyOnly }}"
+    stages = (Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml").read_text(encoding="utf-8")
+    assert stages.count("each scenario in split(iif(parameters.proxyOnly, 'proxy', parameters.scenarios), ',')") == 3
+    assert "scenarios: ${{ parameters.scenarios }}" in stages
+
+
 def test_sre_image_tags_follow_normal_pipeline_rules():
     if os.name == "nt":
         raise SkipTest("The image-tag step runs on Linux")

@@ -6,6 +6,9 @@ and runs the cluster scenarios in
 The SRE branch stages are appended through `templates/azure-template-e2e-stages.yml`;
 config-tests is not involved. The template's `scenarios` parameter lists the
 stage IDs and must match the runnable rows in `matrix.json`.
+For an isolated proxy check, queue with `proxyOnly: true` and skip
+`VulnerabilityScan` and `ScenarioApproval`. This does not satisfy full-matrix
+acceptance; the aggregate still requires every runnable scenario.
 
 ## Layout
 
