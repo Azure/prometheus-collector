@@ -176,6 +176,12 @@ Ginkgo can be used for any tests written in golang, whether they are unit, integ
   ginkgo -p -r --keep-going --label-filter='!/./' -ldflags="-s -X github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring.GroupName=azmonitoring.coreos.com" 
   ```
 - `AMW_QUERY_ENDPOINT` points to the query API of the AMW connected to the cluster.
+- CRD ingestion tests require both a successful scrape (`up=1`) and fresh `myapp_temperature` samples from each monitor in the AMW. The TestKube runner renders the monitor fixtures with a unique `CRD_TEST_RUN_ID` and passes it to `querymetrics`, so previous runs cannot satisfy these checks. Tests retry for up to 10 minutes for config propagation and ingestion.
+- For manual runs, render and apply the monitors with the same run ID passed to Ginkgo (Bash, from the repository root):
+  ```bash
+  export CRD_TEST_RUN_ID="manual-$(date +%s)"
+  envsubst '${CRD_TEST_RUN_ID}' < otelcollector/test/test-cluster-yamls/customresources/prometheus-reference-app.yaml | kubectl apply -f -
+  ```
 - `-ldflags="-s -X github.com/prometheus-operator/prometheus-operator/pkg/apis/monitoring.GroupName=azmonitoring.coreos.com"` allows use of the Prometheus Operator client package to get info about PodMonitors and ServiceMonitors under our group name instead of the OSS Prometheus group.
 - You can customize which tests are run with `--label-filter`:
   - `--label-filter='!/./` is an expression that runs all tests that don't have a label.
