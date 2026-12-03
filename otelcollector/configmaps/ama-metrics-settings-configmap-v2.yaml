@@ -102,6 +102,8 @@ data:
     secrets_access_namespaces = ""
     # Set to true to drop ServiceMonitor/PodMonitor scrape configs that read local files (bearerTokenFile, ca/cert/key files)
     deny_fs_access_through_sms = false
+    # Set to true to keep '$' literal in all custom scrape config values (no ${...} variable expansion)
+    disable_custom_config_variable_expansion = false
   # Note that below section (ksm-config) is a yaml configuration, the settings override the configuration provided by optional parameters during 
   # onboarding for kube-state-metrics, only uncomment and use them if the collection needs to be customized.
   # Default settings - https://github.com/Azure/prometheus-collector/blob/e40947f3eaee8843021c90bd8645ce7875ad1fcf/otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/values-template.yaml#L2

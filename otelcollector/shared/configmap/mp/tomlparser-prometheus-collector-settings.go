@@ -90,6 +90,14 @@ func (cp *ConfigProcessor) PopulateSettingValuesFromConfigMap(metricsConfigBySec
 		}
 	}
 
+	// Populate disabling of ${...} variable expansion in custom scrape config string values (opt-in)
+	if settings, ok := metricsConfigBySection["prometheus-collector-settings"]; ok {
+		if value, ok := settings["disable_custom_config_variable_expansion"]; ok {
+			cp.DisableCustomConfigVariableExpansion = strings.ToLower(strings.TrimSpace(value)) == "true"
+			log.Printf("Configmap setting disable_custom_config_variable_expansion: %t\n", cp.DisableCustomConfigVariableExpansion)
+		}
+	}
+
 	if operatorHttpsEnabled := os.Getenv("OPERATOR_TARGETS_HTTPS_ENABLED"); operatorHttpsEnabled != "" && strings.ToLower(operatorHttpsEnabled) == "true" {
 		cp.TargetallocatorHttpsEnabledChartSetting = true
 		cp.TargetallocatorHttpsEnabled = true
@@ -130,6 +138,9 @@ func (fcw *FileConfigWriter) WriteConfigToFile(filename string, configParser *Co
 	}
 	if configParser.DenyFSAccessThroughSMs {
 		file.WriteString("AZMON_DENY_FS_ACCESS_THROUGH_SMS=true\n")
+	}
+	if configParser.DisableCustomConfigVariableExpansion {
+		file.WriteString("AZMON_DISABLE_CUSTOM_CONFIG_VARIABLE_EXPANSION=true\n")
 	}
 	return nil
 }

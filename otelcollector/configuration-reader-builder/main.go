@@ -127,6 +127,11 @@ func updateTAConfigFile(configFilePath string, httpsEnabled bool) {
 		}
 	}
 
+	// Reverse the opt-in escaping applied by promconfigvalidator to the remaining string values.
+	if shared.IsCustomConfigVariableExpansionDisabled() {
+		shared.UnescapePromConfigStringValues(promScrapeConfig)
+	}
+
 	var targetAllocatorConfig shared.Config
 
 	// Determine secrets access namespaces.

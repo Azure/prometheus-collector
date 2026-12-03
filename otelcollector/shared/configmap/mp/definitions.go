@@ -107,6 +107,7 @@ type ConfigProcessor struct {
 	TargetallocatorHttpsEnabledChartSetting bool
 	SecretsAccessNamespaces                 []string
 	DenyFSAccessThroughSMs                  bool
+	DisableCustomConfigVariableExpansion    bool
 
 	Kubelet                    string
 	Coredns                    string

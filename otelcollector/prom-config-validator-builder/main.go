@@ -83,6 +83,12 @@ func generateOtelConfig(promFilePath string, outputFilePath string, otelConfigTe
 		return err
 	}
 
+	// Opt-in: keep '$' literal in every string value, not only in the relabel fields handled below.
+	if shared.IsCustomConfigVariableExpansionDisabled() {
+		shared.EscapePromConfigStringValues(prometheusConfig)
+		log.Printf("prom-config-validator::Variable expansion disabled for scrape config string values\n")
+	}
+
 	scrapeConfigs := prometheusConfig["scrape_configs"]
 	if scrapeConfigs != nil {
 		var sc = scrapeConfigs.([]interface{})

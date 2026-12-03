@@ -62,3 +62,42 @@ var _ = ginkgo.Describe("When parsing the deny_fs_access_through_sms setting", f
 		gomega.Expect(cp.ClusterAlias).To(gomega.Equal("my_cluster"))
 	})
 })
+
+var _ = ginkgo.Describe("When parsing the disable_custom_config_variable_expansion setting", func() {
+	populate := func(settings map[string]string) *ConfigProcessor {
+		cp := &ConfigProcessor{}
+		cp.PopulateSettingValuesFromConfigMap(map[string]map[string]string{
+			"prometheus-collector-settings": settings,
+		})
+		return cp
+	}
+
+	writeEnvFile := func(cp *ConfigProcessor) string {
+		path := filepath.Join(ginkgo.GinkgoT().TempDir(), "prometheus-collector-settings-env")
+		gomega.Expect((&FileConfigWriter{}).WriteConfigToFile(path, cp)).To(gomega.Succeed())
+		content, err := os.ReadFile(path)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		return string(content)
+	}
+
+	ginkgo.DescribeTable("populating the setting",
+		func(settings map[string]string, expected bool) {
+			gomega.Expect(populate(settings).DisableCustomConfigVariableExpansion).To(gomega.Equal(expected))
+		},
+		ginkgo.Entry("is disabled when the key is absent", map[string]string{"cluster_alias": "x"}, false),
+		ginkgo.Entry("is disabled when set to false", map[string]string{"disable_custom_config_variable_expansion": "false"}, false),
+		ginkgo.Entry("is disabled for a non-boolean value", map[string]string{"disable_custom_config_variable_expansion": "yes"}, false),
+		ginkgo.Entry("is enabled when set to true", map[string]string{"disable_custom_config_variable_expansion": "true"}, true),
+		ginkgo.Entry("is enabled when set to TRUE with whitespace", map[string]string{"disable_custom_config_variable_expansion": " TRUE "}, true),
+	)
+
+	ginkgo.It("exports AZMON_DISABLE_CUSTOM_CONFIG_VARIABLE_EXPANSION=true when enabled", func() {
+		cp := populate(map[string]string{"disable_custom_config_variable_expansion": "true"})
+		gomega.Expect(writeEnvFile(cp)).To(gomega.ContainSubstring("AZMON_DISABLE_CUSTOM_CONFIG_VARIABLE_EXPANSION=true\n"))
+	})
+
+	ginkgo.It("does not export AZMON_DISABLE_CUSTOM_CONFIG_VARIABLE_EXPANSION by default", func() {
+		cp := populate(map[string]string{})
+		gomega.Expect(writeEnvFile(cp)).NotTo(gomega.ContainSubstring("AZMON_DISABLE_CUSTOM_CONFIG_VARIABLE_EXPANSION"))
+	})
+})
