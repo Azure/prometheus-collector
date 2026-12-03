@@ -57,9 +57,11 @@ stage IDs and must match the runnable rows in `matrix.json`.
    A single Azure CLI command can still fail if it outlives its initial credentials.
    Private and AMPLS scenarios require pre-existing protected fixtures; private
    scenarios also require direct private API access.
-   They do not open SSH ingress. Until VNet agents are available, they fail if
-   the pipeline agent cannot reach the cluster. After cancellation, cleanup waits
-   for the runner and retains private files if it does not stop.
+   They do not open SSH ingress. The three private scenarios use matching
+   `ama-e2e-private-<scenario>` VNet agent pools. After cancellation, cleanup
+   waits for the runner and leaves private files on the agent if it does not
+   stop. Stateless agents can discard those files when the job ends; the
+   cluster hold must remain until the execution and fixture state are resolved.
    Network probe ServiceMonitors use per-run names; cleanup removes the legacy
    fixed-name test monitor and the monitor created by that execution.
    Published scenario artifacts contain sanitized JSON/XML only; raw YAML,

@@ -3014,6 +3014,11 @@ def test_pipeline_evidence_jobs_use_build_jobs():
     assert lock["templateContext"] == {"type": "releaseJob", "isProduction": False}
     assert lock["environment"] == "Prometheus-Collector-${{ scenario }}"
     assert scenario["dependsOn"] == lock["deployment"]
+    private_pool = scenario["pool"]["${{ if or(eq(scenario, 'proxy'), eq(scenario, 'proxy-custom-ca'), eq(scenario, 'ampls-proxy')) }}"]
+    for name in ("proxy", "proxy-custom-ca", "ampls-proxy"):
+        assert private_pool["name"].replace("${{ scenario }}", name) == f"ama-e2e-private-{name}"
+    assert private_pool["image"] == "ci-1es-managed-ubuntu-2204"
+    assert scenario["pool"]["${{ else }}"]["name"] == "Azure-Pipelines-CI-Test-EO"
     handoff = lock["strategy"]["runOnce"]["deploy"]["steps"][0]
     assert handoff["name"] == "lockedEnvironment"
     assert '[[ "$ENVIRONMENT_NAME" == "Prometheus-Collector-${{ scenario }}" ]]' in handoff["bash"]

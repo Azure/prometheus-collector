@@ -41,7 +41,7 @@ steps:
     # The managed host image lacks unzip for HelmInstaller, and az/Bicep for AzureCLI tasks and the harness.
     echo 'DPkg::Lock::Timeout "300";' | sudo tee /etc/apt/apt.conf.d/99ama-metrics-lock-timeout >/dev/null
     sudo apt-get update
-    sudo apt-get install -y --no-install-recommends unzip jq gettext-base libicu70
+    sudo apt-get install -y --no-install-recommends unzip jq gettext-base libicu70 dnsutils
     command -v az || curl --fail --silent --show-error --location --retry 3 https://aka.ms/InstallAzureCLIDeb | sudo bash
     if ! command -v bicep >/dev/null; then
       AZURE_BICEP_USE_BINARY_FROM_PATH=false az bicep install
@@ -56,7 +56,7 @@ steps:
       echo "29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634  $AGENT_TEMPDIRECTORY/kubectl" | sha256sum --check
       sudo install -m 0755 "$AGENT_TEMPDIRECTORY/kubectl" /usr/local/bin/kubectl
     fi
-    for tool in unzip az kubectl jq envsubst; do command -v "$tool"; done
+    for tool in unzip az kubectl jq envsubst dig; do command -v "$tool"; done
   displayName: "Install scenario host prerequisites"
 
 - task: HelmInstaller@1

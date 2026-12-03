@@ -3253,10 +3253,34 @@ def verify_ampls_public_denial(host, outputs, proof):
              "https://" + proof["hosts"]["ingestion"] + "/dataCollectionRules/"
              + proof["immutableDcrId"] + "/streams/Microsoft-PrometheusMetrics/api/v1/write?api-version=2023-04-24")):
         hostname = urlsplit(url).hostname
-        addresses = sorted({row[4][0] for row in socket.getaddrinfo(
-            hostname, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)})
+        if "private-api" in host.scenario["clusterFeatures"]:
+            current, seen = hostname, set()
+            addresses = []
+            while current and current not in seen and len(seen) < 10:
+                if not re.fullmatch(r"[a-zA-Z0-9.-]+", current):
+                    raise RuntimeError("AMPLS public DNS returned an invalid hostname")
+                seen.add(current)
+                answer = host.commands.run(
+                    ["dig", "-4", "+trace", "+time=2", "+tries=1", "+noall", "+answer", current, "A"],
+                    private=True, timeout_seconds=60)
+                records = [line.split() for line in answer.splitlines() if not line.startswith(";")]
+                records = [row for row in records if len(row) == 5 and row[0].rstrip(".").casefold() == current.casefold()
+                           and row[2:4] in (["IN", "A"], ["IN", "CNAME"])]
+                addresses = sorted({row[4] for row in records if row[3] == "A"})
+                aliases = {row[4].rstrip(".").lower() for row in records if row[3] == "CNAME"}
+                if addresses and not aliases:
+                    break
+                if not addresses and len(aliases) == 1:
+                    current = aliases.pop()
+                else:
+                    raise RuntimeError(f"AMPLS public DNS returned no unambiguous answer for {current}")
+            else:
+                raise RuntimeError("AMPLS public DNS alias chain is cyclic or too long")
+        else:
+            addresses = sorted({row[4][0] for row in socket.getaddrinfo(
+                hostname, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)})
         if not addresses or any(not ipaddress.ip_address(ip).is_global for ip in addresses):
-            raise RuntimeError("AMPLS public-bypass proof requires a public-DNS orchestrator")
+            raise RuntimeError("AMPLS public-bypass proof requires public DNS addresses")
         if kind == "ingestion":
             # The runner has query-only RBAC; use the collector's existing ingestion identity.
             secret = host.kube("get", "secret/aad-msi-auth-token", "-n", "kube-system",
@@ -3292,7 +3316,10 @@ def verify_ampls_public_denial(host, outputs, proof):
                 raise RuntimeError(f"AMPLS public {kind} bypass did not return an explicit network denial: "
                                    f"HTTP {status.strip()} {body[:1000]}")
             attempts.append({"address": address, "httpStatus": 403, "body": body})
-        evidence[kind] = {"host": hostname, "origin": "public-DNS pipeline orchestrator",
+        evidence[kind] = {"host": hostname,
+                          "origin": ("pipeline agent using authoritative public DNS"
+                                     if "private-api" in host.scenario["clusterFeatures"]
+                                     else "public-DNS pipeline orchestrator"),
                           "addressFamily": "IPv4", "attempts": attempts}
     return evidence
 

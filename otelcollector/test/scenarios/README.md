@@ -32,6 +32,7 @@ subscription selected by the service connection.
 ## Run
 
 Requires Python 3.11+, Azure CLI with Bicep, kubectl, Helm and the TestKube CLI.
+The AMPLS-proxy scenario also requires `dig` for its public DNS denial proof.
 
 ```powershell
 python -m pip install -r otelcollector\test\scenarios\requirements.txt
@@ -75,9 +76,11 @@ Settings fixture namespaces and runner RBAC are unique to each
 run. Each settings slot snapshots and restores its resources and refuses to reuse
 an existing run-scoped namespace. Only one run may use a cluster at a time
 (`kube-system/ama-e2e-workflow-hold`). The runner does not restore fixtures until
-TestKube termination is confirmed. If a run is cancelled, stop any leftover
-execution before clearing its stale hold and letting the next run reset test
-resources. Never clear an active run's hold.
+TestKube termination is confirmed. If a stateless agent is discarded, reacquire
+the kubeconfig from an agent with cluster access, verify the prior execution stopped,
+and reconcile fixture resources against a trusted baseline before clearing its
+hold. If the baseline cannot be verified, keep the hold. Never clear an active
+run's hold.
 
 ## Add a scenario
 

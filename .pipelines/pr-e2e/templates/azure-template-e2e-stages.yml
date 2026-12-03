@@ -247,9 +247,14 @@ stages:
         scenarioTools: $(Agent.TempDirectory)/scenario-tools-$(scenarioAttempt)
         scenarioPython: $(Agent.TempDirectory)/scenario-python-$(scenarioAttempt)
       pool:
-        name: Azure-Pipelines-CI-Test-EO
-        image: ci-1es-managed-ubuntu-2204
-        os: linux
+        ${{ if or(eq(scenario, 'proxy'), eq(scenario, 'proxy-custom-ca'), eq(scenario, 'ampls-proxy')) }}:
+          name: ama-e2e-private-${{ scenario }}
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+        ${{ else }}:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
       steps:
       - bash: |
           echo "##vso[task.setvariable variable=attempt;isOutput=true]$(scenarioAttempt)"

@@ -1,3 +1,4 @@
+import base64
 import json
 from pathlib import Path
 import runpy
@@ -89,3 +90,38 @@ def test_unsettled_workflow_retains_recovery_kubeconfig(tmp_path):
     host.workflow_unsettled = False
     host.retain()
     assert not host.kubeconfig.exists()
+
+
+def test_ampls_public_denial_traces_public_dns_from_private_vnet():
+    verify = runpy.run_path(str(RUNNER))["verify_ampls_public_denial"]
+    answers = {
+        "query.example": "query.example. 300 IN CNAME query-alias.example.\n",
+        "query-alias.example": "query-alias.example. 30 IN A 8.8.8.8\n",
+        "ingest.example": "ingest.example. 30 IN A 1.1.1.1\n",
+    }
+
+    def run(args, **kwargs):
+        if args[0] == "dig":
+            return answers[args[-2]]
+        if args[0] == "az":
+            return "query-token"
+        assert args[0] == "bash"
+        assert kwargs["data"].strip() in {"query-token", "ingestion-token"}
+        return "public network access denied\n403"
+
+    host = SimpleNamespace(
+        scenario={"clusterFeatures": ["private-api", "ampls"]},
+        commands=SimpleNamespace(run=Mock(side_effect=run)),
+        kube=Mock(return_value={"data": {"token": base64.b64encode(
+            b'{"access_token":"ingestion-token"}').decode()}}),
+    )
+    proof = {"hosts": {"ingestion": "ingest.example"}, "immutableDcrId": "dcr"}
+    result = verify(host, {"queryEndpoint": "https://query.example"}, proof)
+    assert result["query"]["attempts"][0]["address"] == "8.8.8.8"
+    assert result["ingestion"]["attempts"][0]["address"] == "1.1.1.1"
+    answers["query-alias.example"] = "query-alias.example. 30 IN A 10.1.2.3\n"
+    with pytest.raises(RuntimeError, match="requires public DNS addresses"):
+        verify(host, {"queryEndpoint": "https://query.example"}, proof)
+    answers["query-alias.example"] = "query-alias.example. 30 IN CNAME query.example.\n"
+    with pytest.raises(RuntimeError, match="cyclic or too long"):
+        verify(host, {"queryEndpoint": "https://query.example"}, proof)

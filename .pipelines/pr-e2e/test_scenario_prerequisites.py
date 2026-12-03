@@ -41,6 +41,7 @@ kubectl() { :; }
 unzip() { :; }
 jq() { :; }
 envsubst() { :; }
+dig() { :; }
 """
     setup += f"\nMOCK_AZ_FAIL={int(install_fails)}\n"
     setup += (
