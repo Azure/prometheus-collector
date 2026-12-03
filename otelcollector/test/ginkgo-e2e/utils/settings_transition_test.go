@@ -172,11 +172,16 @@ func TestWaitForCollectorsSettledWithoutFollowOnRestart(t *testing.T) {
 					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: started}},
 				})
 			}
+			var windowsRestarting atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
+				podStatuses := statuses
+				if windowsRestarting.Load() && strings.Contains(r.URL.Query().Get("labelSelector"), "dsName") {
+					podStatuses = []corev1.ContainerStatus{{Name: "prometheus-collector"}}
+				}
 				var response any = corev1.PodList{
 					TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "PodList"},
-					Items:    []corev1.Pod{{Status: corev1.PodStatus{ContainerStatuses: statuses}}},
+					Items:    []corev1.Pod{{Status: corev1.PodStatus{ContainerStatuses: podStatuses}}},
 				}
 				if r.URL.Path == "/api/v1/namespaces/kube-system/configmaps/ama-metrics-settings-configmap" {
 					config := corev1.ConfigMap{
@@ -208,6 +213,8 @@ func TestWaitForCollectorsSettledWithoutFollowOnRestart(t *testing.T) {
 			utils.WaitForCollectorsSettled(since)
 			utils.ReplaceSettings(map[string]string{"config-version": "changed"})
 			utils.WaitForCollectorsSettled(time.Time{})
+			windowsRestarting.Store(true)
+			utils.WaitForReplicaSetSettled(time.Time{})
 		})
 	})
 	ginkgo.RunSpecs(t, "Collector settling")

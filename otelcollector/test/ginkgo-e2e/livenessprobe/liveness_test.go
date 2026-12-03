@@ -51,7 +51,8 @@ var _ = Describe("When replicaset prometheus-collector container liveness probe 
 			},
 		)
 		Expect(err).NotTo(HaveOccurred())
-		time.Sleep(120 * time.Second)
+		// config-reader also reloads and rotates the client TLS Secret; its reprojection restarts the collector again.
+		utils.WaitForReplicaSetSettled(time.Time{})
 	})
 
 	Specify("the TokenConfig.json file has updated from mdsd, the container should restart", Label(utils.MDSDLabel), func() {
