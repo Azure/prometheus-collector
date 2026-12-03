@@ -89,16 +89,40 @@ test('assign accepts a pure revert of the tested TEMP commit and refuses anythin
   const tempPr = {...pr, number: 43, requested_reviewers: [], head: {...pr.head, sha: 'head'}};
   const revert = {message: 'Revert "TEMP: run TestKube"\n\nThis reverts commit x.',
     parents: [{sha: 'x'}], tree: {sha: 'base-tree'}};
-  let commits, checks;
+  // Shaped like the real TEMP commit fcf67bb04.
+  const oldPipeline = ['trigger:', '  branches:', '    include:', '    - main', 'pr:', '  branches:',
+    '    include:', '    - main', 'stages:', '- stage: Deploy', '  jobs:',
+    '  - deployment: Deploy_AKS_Chart', '    condition: eq(variables.IS_MAIN_BRANCH, true)',
+    '    steps:', '    - bash: |', '        ./testkube/run-testkube-workflow.sh \\', '          "AKS"',
+    '      condition: succeeded()', '      continueOnError: true', '  - deployment: Other',
+    '    condition: succeeded()'].join('\n');
+  const file = (filename, ...hunks) => ({filename, status: 'modified', patch: hunks.join('\n')});
+  const pipelinePatch = (...hunks) => file('.pipelines/azure-pipeline-build.yml', ...hunks);
+  const genuine = [
+    pipelinePatch('@@ -3,2 +3,3 @@', '     include:', '     - main', '+    - sre-agent/hardening',
+      '@@ -12,6 +13,8 @@', '   - deployment: Deploy_AKS_Chart',
+      '-    condition: eq(variables.IS_MAIN_BRANCH, true)',
+      '+    # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE. Run deploy on this branch.',
+      "+    condition: or(eq(variables['Build.SourceBranchName'], 'hardening'), eq(variables.IS_MAIN_BRANCH, true))",
+      '     steps:', '     - bash: |', '         ./testkube/run-testkube-workflow.sh \\',
+      '-          "AKS"', '+          "AKS" \\', '+          "sre-agent/hardening"'),
+    file('otelcollector/test/testkube/testkube-test-crs.yaml', '@@ -10,1 +10,1 @@',
+      '-      revision: main', '+      revision: $BRANCH_NAME'),
+  ];
+  let commits, checks, files;
   const reset = () => {
     commits = {head: revert, x: {message: 'TEMP', parents: [{sha: 'base'}], tree: {sha: 'temp-tree'}},
-      base: {message: 'fix', parents: [{sha: 'p'}], tree: {sha: 'base-tree'}}};
+      base: {sha: 'base', message: 'fix', parents: [{sha: 'p'}], tree: {sha: 'base-tree'}}};
     checks = {head: [ci], x: [ci, deploy, testkube]};
+    files = [...genuine];
   };
   const api = async (method, path) => method !== 'GET' ? {}
     : path.startsWith('/pulls?') ? [tempPr] : path.startsWith('/git/commits/') ? commits[path.slice(13)]
-      : path.includes('/check-runs?') ? checks[path.split('/')[2]] : path.endsWith('/status')
-        ? {statuses: []} : [];
+      : path === '/compare/base...x' ? {files}
+        : path.startsWith('/contents/') && path.endsWith('?ref=base') ? {encoding: 'base64',
+          content: Buffer.from(path.includes('pipeline') ? oldPipeline : '').toString('base64')}
+          : path.includes('/check-runs?') ? checks[path.split('/')[2]] : path.endsWith('/status')
+            ? {statuses: []} : [];
   const log = () => {};
   reset();
   assert.equal(await assign({api, number: 43, dryRun: true, log}), reviewers[0]);
@@ -113,6 +137,34 @@ test('assign accepts a pure revert of the tested TEMP commit and refuses anythin
     () => { checks.head = [{...ci, conclusion: 'failure'}]; },
     () => { checks.head = [ci, {...release, conclusion: null}]; },
     () => { checks.head = []; },
+    // Unsafe TEMP commits: anything that could change what was tested, then be reverted.
+    () => { files.push(file('otelcollector/main.go', '@@ -1 +1 @@', '-a', '+b')); },
+    () => { files.push(file('otelcollector/main.go', '@@ -1,1 +1,2 @@', ' package main',
+      '+# TEMP-E2E-VALIDATION: REVERT BEFORE MERGE')); },
+    () => { files = []; },
+    () => { files[1] = {...files[1], status: 'added'}; },
+    () => { files[1] = {...files[1], patch: undefined}; },
+    () => { files[1] = file(files[1].filename, '@@ -10 +10 @@', '-      revision: main',
+      '+      revision: other-branch'); },
+    () => { files[1] = file(files[1].filename, '@@ -20 +20 @@', '-      - go test ./...',
+      '+      - true'); },
+    () => { files[0] = pipelinePatch('@@ -18 +18 @@', '-      condition: succeeded()',
+      '+      condition: false'); },
+    () => { files[0] = pipelinePatch('@@ -21 +21 @@', '-    condition: succeeded()',
+      '+    condition: false'); },
+    () => { files[0] = pipelinePatch('@@ -19 +19 @@', '-      continueOnError: true',
+      '+      continueOnError: false'); },
+    () => { files[0] = pipelinePatch('@@ -16,2 +16,3 @@', '         ./testkube/run-testkube-workflow.sh \\',
+      '-          "AKS"', '+          "AKS" \\', '+          "main"'); },
+    () => { files[0] = pipelinePatch('@@ -16,2 +16,3 @@', '         ./testkube/run-testkube-workflow.sh \\',
+      '+          # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE', '           "AKS"'); },
+    () => { files[0] = pipelinePatch('@@ -16,2 +16,4 @@', '         ./testkube/run-testkube-workflow.sh \\',
+      '-          "AKS"', '+          "AKS" \\', '+          # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE',
+      '+          "sre-agent/hardening"'); },
+    () => { files[0] = pipelinePatch('@@ -7,2 +7,3 @@', '     include:', '     - main',
+      '+    - feature/x'); },
+    () => { files[0] = pipelinePatch('@@ -14,1 +14,2 @@', '     steps:',
+      '+    timeoutInMinutes: 1'); },
   ]) {
     reset();
     change();

@@ -15,7 +15,12 @@ CI builds produce (PR builds skip deploy and TestKube, so they never qualify).
 Skipped, neutral, pending or missing runs don't count. If head has no deploy or TestKube
 check, its parent X's deploy and TestKube checks are used only when head's message says
 `This reverts commit X.` and head's tree equals X^'s tree, i.e. head undoes the agent's TEMP
-pipeline commit. Head's own build and other checks must still pass.
+pipeline commit. Head's own build and other checks must still pass. X's diff must touch
+only `.pipelines/azure-pipeline-build.yml` and `otelcollector/test/testkube/testkube-test-crs.yaml`,
+and each changed line must be a TEMP gate edit: `# TEMP-E2E-VALIDATION` notes, trigger
+branch entries, `condition:` lines on the `Deploy_AKS_Chart`, `Deploy_AKS_Chart_Test_Cluster`
+or `Testkube` jobs, the PR's own branch as the TestKube workflow argument after `"AKS"`, or
+`revision: main` → `revision: $BRANCH_NAME`. Any other change refuses.
 API pages are requested as `repos/<owner>/<repo>/...&page=N`; the script doesn't follow
 GitHub's `repositories/<id>` Link headers, which the agent's proxy rejects.
 GitHub's native round robin was not enabled because it affects all team reviews.

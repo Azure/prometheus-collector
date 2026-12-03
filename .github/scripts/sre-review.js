@@ -60,7 +60,74 @@ async function passed(api, sha, checks, names = requiredChecks) {
     && (!status.statuses.length || status.state === 'success');
 }
 const checkRuns = (api, sha) => api('GET', `/commits/${sha}/check-runs?per_page=100`);
-async function ciPassed(api, sha) {
+
+// A TEMP commit may only make the skill's trigger/condition/test-pinning edits (see fcf67bb04).
+// Anything else in X^..X could have changed what was tested and then been reverted, so refuse it.
+const pipeline = '.pipelines/azure-pipeline-build.yml';
+const crs = 'otelcollector/test/testkube/testkube-test-crs.yaml';
+const note = /^\s*# TEMP-E2E-VALIDATION: REVERT BEFORE MERGE\b/;
+const noteSuffix = String.raw`(?:\s+# TEMP-E2E-VALIDATION: REVERT BEFORE MERGE.*)?$`;
+const gatedJobs = ['Deploy_AKS_Chart', 'Deploy_AKS_Chart_Test_Cluster', 'Testkube'];
+function changeBlocks(patch) {
+  const blocks = [];
+  let old = 0, block = null;
+  for (const line of patch.split('\n')) {
+    const hunk = line.match(/^@@ -(\d+)/);
+    if (hunk || line[0] === ' ') {
+      block = null;
+      old = hunk ? Number(hunk[1]) : old + 1;
+    } else if (line[0] === '-' || line[0] === '+') {
+      if (!block) blocks.push(block = {at: old, removed: [], added: []});
+      line[0] === '-' ? (block.removed.push(line.slice(1)), old++) : block.added.push(line.slice(1));
+    }
+  }
+  return blocks;
+}
+function tempEdit(file, {at, removed, added: raw}, oldLines, branch) {
+  const added = raw.filter(line => !note.test(line));
+  // A note after a `\` line would be joined into the shell command and cut it short.
+  if (added.length < raw.length && /\\\s*$/.test(oldLines[at - 2] ?? '')) return false;
+  if (!removed.length && !added.length) return true;
+  if (file === crs) {
+    return removed.length === added.length && removed.every((line, i) => {
+      const indent = line.match(/^(\s*)revision: main$/)?.[1];
+      return indent !== undefined && new RegExp(`^${indent}revision: \\$BRANCH_NAME${noteSuffix}`)
+        .test(added[i]);
+    });
+  }
+  const above = oldLines.slice(0, at - 1).reverse();
+  if (!removed.length) {
+    const end = above.findIndex(line => !/^\s*- /.test(line));
+    return added.every(line => new RegExp(String.raw`^\s*- [\w./*-]+${noteSuffix}`).test(line))
+      && /^\s*include:\s*$/.test(above[end]) && /^\s*branches:\s*$/.test(above[end + 1])
+      && /^trigger:\s*$/.test(above[end + 2]);
+  }
+  const indent = removed[0].match(/^(\s*)/)[1];
+  if (removed.length === 1 && added.length === 1 && removed[0].startsWith(`${indent}condition: `)) {
+    const job = above.map(line => line.match(/^(\s*)- (?:deployment|job): (\S+)\s*$/)).find(Boolean);
+    return Boolean(job) && gatedJobs.includes(job[2]) && indent.length === job[1].length + 2
+      && added[0].startsWith(`${indent}condition: `);
+  }
+  return removed.length === 1 && added.length === 2 && removed[0] === `${indent}"AKS"`
+    && added[0] === `${indent}"AKS" \\` && added[1] === `${indent}"${branch}"`
+    && above.slice(0, 8).some(line => line.trim().startsWith('./testkube/run-testkube-workflow.sh'));
+}
+async function tempOnly(api, base, x, branch) {
+  const {files} = await api('GET', `/compare/${base}...${x}`);
+  if (!files.length) return false;
+  for (const file of files) {
+    if (![pipeline, crs].includes(file.filename) || file.status !== 'modified' || !file.patch) return false;
+    const source = await api('GET', `/contents/${file.filename}?ref=${base}`);
+    if (source.encoding !== 'base64') return false;
+    const oldLines = Buffer.from(source.content, 'base64').toString('utf8').split(/\r?\n/);
+    if (!changeBlocks(file.patch).every(block => tempEdit(file.filename, block, oldLines, branch))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function ciPassed(api, sha, branch) {
   const checks = await checkRuns(api, sha);
   if (requiredChecks.slice(1).some(name => checks.some(check => check.name === name))) {
     return passed(api, sha, checks);
@@ -73,7 +140,8 @@ async function ciPassed(api, sha) {
   const tested = await api('GET', `/git/commits/${x}`);
   if (tested.parents.length !== 1) return false;
   const base = await api('GET', `/git/commits/${tested.parents[0].sha}`);
-  return base.tree.sha === head.tree.sha && await passed(api, sha, checks, requiredChecks.slice(0, 1))
+  return base.tree.sha === head.tree.sha && await tempOnly(api, base.sha, x, branch)
+    && await passed(api, sha, checks, requiredChecks.slice(0, 1))
     && passed(api, x, await checkRuns(api, x));
 }
 
@@ -84,7 +152,7 @@ async function assign({api, number, dryRun, log = console.log}) {
   if (!pr) throw new Error(`#${number} is not a same-repo sre-agent/* or sre/* PR`);
   const existing = pr.requested_reviewers.find(user => reviewers.includes(user.login));
   if (existing) return log(`#${number}: already assigned @${existing.login}`), existing.login;
-  if (!await ciPassed(api, pr.head.sha)) {
+  if (!await ciPassed(api, pr.head.sha, pr.head.ref)) {
     throw new Error(`#${number}: waiting for successful build and test checks on ${pr.head.sha}`);
   }
   const reviewer = chooseReviewer(history, pr.user.login);
