@@ -10,8 +10,7 @@ spec:
   content:
     git:
       uri: https://github.com/Azure/prometheus-collector
-      # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE
-      revision: $BRANCH_NAME
+      revision: main
       paths: 
       - otelcollector/test/ginkgo-e2e
   steps:
@@ -41,8 +40,7 @@ spec:
   content:
     git:
       uri: https://github.com/Azure/prometheus-collector
-      # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE
-      revision: $BRANCH_NAME
+      revision: main
       paths: 
       - otelcollector/test/ginkgo-e2e
   steps:
@@ -72,8 +70,7 @@ spec:
   content:
     git:
       uri: https://github.com/Azure/prometheus-collector
-      # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE
-      revision: $BRANCH_NAME
+      revision: main
       paths: 
       - otelcollector/test/ginkgo-e2e
   steps:
@@ -103,8 +100,7 @@ spec:
   content:
     git:
       uri: https://github.com/Azure/prometheus-collector
-      # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE
-      revision: $BRANCH_NAME
+      revision: main
       paths: 
       - otelcollector/test/ginkgo-e2e
   steps:
@@ -134,8 +130,7 @@ spec:
   content:
     git:
       uri: https://github.com/Azure/prometheus-collector
-      # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE
-      revision: $BRANCH_NAME
+      revision: main
       paths: 
       - otelcollector/test/ginkgo-e2e
   steps:
