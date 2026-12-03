@@ -2,9 +2,54 @@
 
 This document describes how the `kube-state-metrics` (KSM) image shipped with the
 Azure Monitor Metrics addon is versioned, how to upgrade it, and it records the
-most recent upgrade (**v2.19.1-2 → v2.20.0-4**).
+most recent upgrade (**v2.20.0-4 -> v2.20.0-14**).
 
 ## TL;DR — what this upgrade changed
+
+| | Before | After |
+|---|---|---|
+| Image tag | `v2.20.0-4` | `v2.20.0-14` |
+| Upstream KSM version | `v2.20.0` | `v2.20.0` (unchanged) |
+| dalec build revision | `-4` | `-14` |
+| prometheus-community Helm chart mapping | `8.4.0` | `8.4.0` (unchanged) |
+
+Image: `mcr.microsoft.com/oss/v2/kubernetes/kube-state-metrics:v2.20.0-14`
+
+### Revision-only upgrade: v2.20.0-4 -> v2.20.0-14
+
+Verified on 2026-12-03: `-14` is the highest published MCR revision for
+`v2.20.0` and matches the dalec spec's `REVISION: 14`. The source commit remains
+`4ffeda2ef866b0fef372849825a803296483b336`. The matrix records the initial
+revision (`1`); the version-specific spec and MCR carry the current revision.
+
+**Upstream changes:** none (`v2.20.0...v2.20.0`: 0 commits, 0 files).
+There are no new upstream [CHANGE], [FEATURE], [ENHANCEMENT], or [BUGFIX] entries,
+nor new upstream cardinality or breaking changes in this revision-only upgrade.
+The `app.kubernetes.io/version` labels remain `2.20.0`.
+
+**Microsoft build patches:** the dalec changelog since `-4` records Go stdlib,
+OpenSSL, gRPC, OpenTelemetry, and `golang.org/x/crypto` / `golang.org/x/net`
+security fixes. The latest entry (2026-12-02) addresses OpenSSL
+CVE-2026-107493, CVE-2026-107496, CVE-2026-88822, CVE-2026-88823, and
+CVE-2026-95692. Earlier entries cover gRPC CVE-2026-84304 / CVE-2026-84445,
+OpenTelemetry CVE-2026-81870 / CVE-2026-128085, crypto GO-2026-5932 and SSH
+denial-of-service fixes, and Go stdlib / HTTP/2 / OpenSSL fixes listed in the
+[dalec spec changelog](https://github.com/Azure/dalec-build-defs/blob/main/specs/kube-state-metrics/kube-state-metrics-2.20.0.yml).
+Current module replacements are:
+
+- `github.com/google/cel-go`: `v0.29.0` (unchanged from `-4`)
+- `go.opentelemetry.io/otel/exporters/otlp/otlptrace` and `otlptrace/otlptracegrpc`: `v1.45.0`
+- `go.opentelemetry.io/otel/sdk` and `go.opentelemetry.io/otel/trace`: `v1.47.0`
+- `golang.org/x/crypto`: `v0.58.1-0.20261009181718-2f1f834330b2`
+- `golang.org/x/net`: `v0.62.0`
+- `google.golang.org/grpc`: `v1.83.2`
+
+**Helm chart delta:** no app-version boundary is crossed; chart mapping stays
+`8.4.0`. Rechecked the previous `8.3.1 -> 8.4.0` boundary: only `Chart.yaml`
+changed; `role.yaml` and `deployment.yaml` were unchanged. No RBAC, collector,
+argument, probe, or port changes are required.
+
+## Previous upstream upgrade: v2.19.1-2 -> v2.20.0-4
 
 | | Before | After |
 |---|---|---|
