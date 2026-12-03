@@ -46,17 +46,17 @@ async function load(api) {
   return {prs, history, timelines};
 }
 
-// The build pipeline run must succeed on the exact head SHA; neutral/skipped runs (e.g. [skip ci],
-// release pipelines) never count. sre-agent/* CI builds also deploy and run TestKube, which PR
-// builds skip; once that job exists it must succeed, otherwise the PR build is the fallback.
+// The sre-agent/* CI build must build, deploy to AKS and pass TestKube on the exact head SHA; PR
+// builds skip deploy/TestKube so never qualify. Neutral/skipped runs (e.g. [skip ci], release
+// pipelines) don't count as these required checks.
+const requiredChecks = ['Azure.prometheus-collector',
+  'Azure.prometheus-collector (Deploy Deploy/Validate: AKS tests cluster)',
+  'Azure.prometheus-collector (Deploy Test: AKS testkube tests)'];
 async function ciPassed(api, sha) {
   const checks = await api('GET', `/commits/${sha}/check-runs?per_page=100`);
   const status = await api('GET', `/commits/${sha}/status`);
-  const pipeline = name => checks.filter(check => check.name === name
-    && check.app?.slug === 'azure-pipelines');
-  const testkube = pipeline('Azure.prometheus-collector (Deploy Test: AKS testkube tests)');
-  return pipeline('Azure.prometheus-collector').some(check => check.conclusion === 'success')
-    && (!testkube.length || testkube.some(check => check.conclusion === 'success'))
+  return requiredChecks.every(name => checks.some(check => check.name === name
+    && check.app?.slug === 'azure-pipelines' && check.conclusion === 'success'))
     && checks.every(check => ['success', 'neutral', 'skipped'].includes(check.conclusion))
     && (!status.statuses.length || status.state === 'success');
 }
@@ -96,24 +96,29 @@ async function run({api, notify, dryRun, now = Date.now(), log = console.log}) {
   }
 }
 
+// Pages by repo-name URL with &page=N: gh --paginate follows Link headers pointing at
+// repositories/<id>/... URLs, which the SRE agent's proxy rejects with 401.
+function ghApi(repo, exec = execFileSync) {
+  return async (method, path, body) => {
+    const call = (url, jq) => JSON.parse(exec('gh', ['api', '--method', method, `repos/${repo}${url}`,
+      ...(body ? ['--input', '-'] : []), ...(jq ? ['--jq', jq] : [])],
+    {input: body ? JSON.stringify(body) : undefined, encoding: 'utf8', maxBuffer: 1 << 28}));
+    if (body || !path.includes('per_page=')) return call(path);
+    const items = [];
+    for (let page = 1; ; page++) {
+      const data = call(`${path}&page=${page}`, path.startsWith('/pulls?')
+        ? '{n: length, items: [.[] | select(.head.ref | test("^(sre-agent|sre)/"))]}' : undefined);
+      const list = data.items ?? data.check_runs ?? data;
+      items.push(...list);
+      if ((data.n ?? list.length) < 100) return items;
+    }
+  };
+}
+
 async function main() {
   const repo = process.env.GITHUB_REPOSITORY;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo || '')) throw new Error('GITHUB_REPOSITORY is required');
-  const api = async (method, path, body) => {
-    const args = ['api', '--method', method, `repos/${repo}${path}`];
-    if (body) args.push('--input', '-');
-    else if (path.startsWith('/pulls?')) args.push('--paginate', '--jq',
-      '[.[] | select(.head.ref | test("^(sre-agent|sre)/"))] | @json');
-    else args.push('--paginate', '--slurp');
-    const output = execFileSync('gh', args, {
-      input: body ? JSON.stringify(body) : undefined, encoding: 'utf8',
-    });
-    if (path.startsWith('/pulls?')) return output.trim().split('\n').flatMap(line => JSON.parse(line));
-    const result = JSON.parse(output);
-    if (body) return result;
-    if (path.includes('/check-runs?')) return result.flatMap(page => page.check_runs);
-    return Array.isArray(result[0]) ? result.flat() : result[0];
-  };
+  const api = ghApi(repo);
   const dryRun = !process.argv.includes('--apply');
   const assignIndex = process.argv.indexOf('--assign');
   if (assignIndex > -1) {
@@ -152,7 +157,7 @@ async function main() {
   }});
 }
 
-module.exports = {reviewers, chooseReviewer, overdue, message, run, assign};
+module.exports = {reviewers, chooseReviewer, overdue, message, run, assign, ghApi};
 if (require.main === module) main().catch(error => {
   console.error(error.message);
   process.exitCode = 1;

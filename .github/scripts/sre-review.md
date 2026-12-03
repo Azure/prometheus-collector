@@ -7,12 +7,14 @@ PR once its tests pass:
 GITHUB_REPOSITORY=Azure/prometheus-collector node .github/scripts/sre-review.js --assign <pr> --apply
 ```
 
-It prints the chosen reviewer (omit `--apply` to preview) and refuses until the
-`Azure.prometheus-collector` Azure Pipelines run succeeds on the PR's head commit.
+It prints the chosen reviewer (omit `--apply` to preview) and refuses until the PR's
+head commit has successful Azure Pipelines checks `Azure.prometheus-collector`,
+`Azure.prometheus-collector (Deploy Deploy/Validate: AKS tests cluster)` and
+`Azure.prometheus-collector (Deploy Test: AKS testkube tests)`, which only `sre-agent/*`
+CI builds produce (PR builds skip deploy and TestKube, so they never qualify).
 Skipped, neutral, pending or missing runs don't count.
-`sre-agent/*` CI builds also deploy and run TestKube; when the
-`Azure.prometheus-collector (Deploy Test: AKS testkube tests)` check exists on the
-head commit it must succeed, otherwise the PR build (build plus Helm dry run) decides.
+API pages are requested as `repos/<owner>/<repo>/...&page=N`; the script doesn't follow
+GitHub's `repositories/<id>` Link headers, which the agent's proxy rejects.
 GitHub's native round robin was not enabled because it affects all team reviews.
 
 The rotation order is the `reviewers` list in `sre-review.js`. Each PR gets the

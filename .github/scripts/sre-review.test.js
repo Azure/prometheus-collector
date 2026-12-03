@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {reviewers, chooseReviewer, overdue, message, run, assign} = require('./sre-review');
+const {reviewers, chooseReviewer, overdue, message, run, assign, ghApi} = require('./sre-review');
 
 const now = Date.parse('2026-12-02T20:00:00Z');
 const request = {
@@ -20,6 +20,7 @@ const review = {
 };
 const ci = {name: 'Azure.prometheus-collector', app: {slug: 'azure-pipelines'}, conclusion: 'success'};
 const testkube = {...ci, name: 'Azure.prometheus-collector (Deploy Test: AKS testkube tests)'};
+const deploy = {...ci, name: 'Azure.prometheus-collector (Deploy Deploy/Validate: AKS tests cluster)'};
 const release = {name: 'prometheus-collector-release', app: {slug: 'azure-pipelines'},
   conclusion: 'neutral'};
 
@@ -56,7 +57,7 @@ test('SLA uses assignment time and ignores drafts, prior reviews, bots, and auth
 
 test('agent assign shares the rotation, keeps an existing SME, and waits for CI', async () => {
   const writes = [];
-  let checks = [ci, release];
+  let checks = [ci, deploy, testkube, release];
   const prs = [pr, {...pr, number: 43, requested_reviewers: []}];
   const api = async (method, path, body) => method !== 'GET' ? (writes.push(body), {})
     : path.startsWith('/pulls?') ? prs : path.includes('/issues/42/') ? [request]
@@ -70,11 +71,12 @@ test('agent assign shares the rotation, keeps an existing SME, and waits for CI'
   assert.equal(writes.length, 1);
   for (checks of [[], [release], [{conclusion: 'failure'}], [{...ci, conclusion: 'neutral'}],
     [{...ci, conclusion: null}], [ci, {...release, conclusion: null}],
-    [{...ci, app: {slug: 'github-actions'}}], [ci, {...testkube, conclusion: 'skipped'}]]) {
+    [{...ci, app: {slug: 'github-actions'}}], [ci, {...testkube, conclusion: 'skipped'}],
+    [ci, release], [ci, deploy], [ci, testkube], [ci, deploy, {...testkube, conclusion: 'failure'}]]) {
     await assert.rejects(assign({api, number: 43, dryRun: false, log}), /waiting/,
       JSON.stringify(checks));
   }
-  checks = [ci, testkube, release];
+  checks = [ci, deploy, testkube, release];
   assert.equal(await assign({api, number: 43, dryRun: false, log}), reviewers[1]);
   assert.equal(writes.length, 2);
   assert.equal(await assign({api, number: 42, dryRun: false, log}), reviewers[0]);
@@ -117,4 +119,20 @@ test('SLA sweep is read-only in dry run, never assigns, and deduplicates notific
   await run({...options, dryRun: false});
   assert.deepEqual(writes, []);
   assert.equal(notifications.length, 2);
+});
+
+test('gh wrapper pages by repo-name URL instead of following Link headers', async () => {
+  const calls = [];
+  const exec = (cmd, args) => {
+    calls.push(args);
+    const page = Number(args[3].match(/page=(\d+)$/)?.[1]);
+    return JSON.stringify(args.includes('--jq') ? {n: page === 1 ? 100 : 1, items: [{page}]}
+      : {check_runs: Array(page === 1 ? 100 : 2).fill({page})});
+  };
+  const api = ghApi('Azure/prometheus-collector', exec);
+  assert.deepEqual(await api('GET', '/pulls?state=all&per_page=100'), [{page: 1}, {page: 2}]);
+  assert.equal((await api('GET', '/commits/abc/check-runs?per_page=100')).length, 102);
+  assert.ok(calls.every(args => !args.includes('--paginate')
+    && args[3].startsWith('repos/Azure/prometheus-collector/')));
+  assert.equal(calls[1][3], 'repos/Azure/prometheus-collector/pulls?state=all&per_page=100&page=2');
 });
