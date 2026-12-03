@@ -12,7 +12,10 @@ head commit has successful Azure Pipelines checks `Azure.prometheus-collector`,
 `Azure.prometheus-collector (Deploy Deploy/Validate: AKS tests cluster)` and
 `Azure.prometheus-collector (Deploy Test: AKS testkube tests)`, which only `sre-agent/*`
 CI builds produce (PR builds skip deploy and TestKube, so they never qualify).
-Skipped, neutral, pending or missing runs don't count.
+Skipped, neutral, pending or missing runs don't count. If head has no deploy or TestKube
+check, its parent X's deploy and TestKube checks are used only when head's message says
+`This reverts commit X.` and head's tree equals X^'s tree, i.e. head undoes the agent's TEMP
+pipeline commit. Head's own build and other checks must still pass.
 API pages are requested as `repos/<owner>/<repo>/...&page=N`; the script doesn't follow
 GitHub's `repositories/<id>` Link headers, which the agent's proxy rejects.
 GitHub's native round robin was not enabled because it affects all team reviews.

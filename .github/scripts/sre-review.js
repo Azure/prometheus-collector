@@ -52,13 +52,29 @@ async function load(api) {
 const requiredChecks = ['Azure.prometheus-collector',
   'Azure.prometheus-collector (Deploy Deploy/Validate: AKS tests cluster)',
   'Azure.prometheus-collector (Deploy Test: AKS testkube tests)'];
-async function ciPassed(api, sha) {
-  const checks = await api('GET', `/commits/${sha}/check-runs?per_page=100`);
+async function passed(api, sha, checks, names = requiredChecks) {
   const status = await api('GET', `/commits/${sha}/status`);
-  return requiredChecks.every(name => checks.some(check => check.name === name
+  return names.every(name => checks.some(check => check.name === name
     && check.app?.slug === 'azure-pipelines' && check.conclusion === 'success'))
     && checks.every(check => ['success', 'neutral', 'skipped'].includes(check.conclusion))
     && (!status.statuses.length || status.state === 'success');
+}
+const checkRuns = (api, sha) => api('GET', `/commits/${sha}/check-runs?per_page=100`);
+async function ciPassed(api, sha) {
+  const checks = await checkRuns(api, sha);
+  if (requiredChecks.slice(1).some(name => checks.some(check => check.name === name))) {
+    return passed(api, sha, checks);
+  }
+  // The agent tests on a TEMP pipeline commit X, then reverts it. Head must still build cleanly;
+  // X's deploy/TestKube count only when head reverts X and restores X^'s tree exactly.
+  const head = await api('GET', `/git/commits/${sha}`);
+  const x = head.parents[0]?.sha;
+  if (head.parents.length !== 1 || !head.message.includes(`This reverts commit ${x}.`)) return false;
+  const tested = await api('GET', `/git/commits/${x}`);
+  if (tested.parents.length !== 1) return false;
+  const base = await api('GET', `/git/commits/${tested.parents[0].sha}`);
+  return base.tree.sha === head.tree.sha && await passed(api, sha, checks, requiredChecks.slice(0, 1))
+    && passed(api, x, await checkRuns(api, x));
 }
 
 // Agent entry point: request the next reviewer on one agent PR unless an SME is already requested.

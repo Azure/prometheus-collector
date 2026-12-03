@@ -61,7 +61,8 @@ test('agent assign shares the rotation, keeps an existing SME, and waits for CI'
   const prs = [pr, {...pr, number: 43, requested_reviewers: []}];
   const api = async (method, path, body) => method !== 'GET' ? (writes.push(body), {})
     : path.startsWith('/pulls?') ? prs : path.includes('/issues/42/') ? [request]
-      : path.includes('/check-runs?') ? checks : path.endsWith('/status') ? {statuses: []} : [];
+      : path.includes('/check-runs?') ? checks : path.endsWith('/status') ? {statuses: []}
+        : path.startsWith('/git/commits/') ? {message: 'fix', parents: [{sha: 'p'}], tree: {sha: 't'}} : [];
   const log = () => {};
   assert.equal(await assign({api, number: 43, dryRun: false, log}), reviewers[1]);
   assert.deepEqual(writes, [{reviewers: [reviewers[1]]}]);
@@ -82,6 +83,41 @@ test('agent assign shares the rotation, keeps an existing SME, and waits for CI'
   assert.equal(await assign({api, number: 42, dryRun: false, log}), reviewers[0]);
   assert.equal(writes.length, 2);
   await assert.rejects(assign({api, number: 99, dryRun: true, log}), /not a same-repo/);
+});
+
+test('assign accepts a pure revert of the tested TEMP commit and refuses anything else', async () => {
+  const tempPr = {...pr, number: 43, requested_reviewers: [], head: {...pr.head, sha: 'head'}};
+  const revert = {message: 'Revert "TEMP: run TestKube"\n\nThis reverts commit x.',
+    parents: [{sha: 'x'}], tree: {sha: 'base-tree'}};
+  let commits, checks;
+  const reset = () => {
+    commits = {head: revert, x: {message: 'TEMP', parents: [{sha: 'base'}], tree: {sha: 'temp-tree'}},
+      base: {message: 'fix', parents: [{sha: 'p'}], tree: {sha: 'base-tree'}}};
+    checks = {head: [ci], x: [ci, deploy, testkube]};
+  };
+  const api = async (method, path) => method !== 'GET' ? {}
+    : path.startsWith('/pulls?') ? [tempPr] : path.startsWith('/git/commits/') ? commits[path.slice(13)]
+      : path.includes('/check-runs?') ? checks[path.split('/')[2]] : path.endsWith('/status')
+        ? {statuses: []} : [];
+  const log = () => {};
+  reset();
+  assert.equal(await assign({api, number: 43, dryRun: true, log}), reviewers[0]);
+  for (const change of [
+    () => { commits.head = {...revert, message: 'Revert "TEMP"\n\nThis reverts commit y.'}; },
+    () => { commits.head = {...revert, message: 'Undo TEMP'}; },
+    () => { commits.head = {...revert, tree: {sha: 'other-tree'}}; },
+    () => { commits.head = {...revert, parents: [{sha: 'x'}, {sha: 'y'}]}; },
+    () => { checks.x = [ci, deploy, {...testkube, conclusion: 'failure'}]; },
+    () => { checks.x = [ci, deploy]; },
+    () => { checks.head = [ci, {...testkube, conclusion: 'failure'}]; },
+    () => { checks.head = [{...ci, conclusion: 'failure'}]; },
+    () => { checks.head = [ci, {...release, conclusion: null}]; },
+    () => { checks.head = []; },
+  ]) {
+    reset();
+    change();
+    await assert.rejects(assign({api, number: 43, dryRun: true, log}), /waiting/, change.toString());
+  }
 });
 
 test('SLA sweep is read-only in dry run, never assigns, and deduplicates notifications', async () => {
