@@ -7,20 +7,25 @@ PR once its tests pass:
 GITHUB_REPOSITORY=Azure/prometheus-collector node .github/scripts/sre-review.js --assign <pr> --apply
 ```
 
-It prints the chosen reviewer (omit `--apply` to preview) and refuses until the PR's
-head commit has successful Azure Pipelines checks `Azure.prometheus-collector`,
-`Azure.prometheus-collector (Deploy Deploy/Validate: AKS tests cluster)` and
-`Azure.prometheus-collector (Deploy Test: AKS testkube tests)`, which only `sre-agent/*`
-CI builds produce (PR builds skip deploy and TestKube, so they never qualify).
-Skipped, neutral, pending or missing runs don't count. If head has no deploy or TestKube
-check, its parent X's deploy and TestKube checks are used only when head's message says
+It prints the chosen reviewer (omit `--apply` to preview) and refuses until one Azure
+Pipelines build for the PR's head commit has successful checks `Azure.prometheus-collector`,
+`Azure.prometheus-collector (Deploy Deploy/Validate: AKS dev cluster)` (the deploy
+TestKube depends on) and `Azure.prometheus-collector (Deploy Test: AKS testkube tests)`.
+Only `sre-agent/*` CI builds produce all three (PR builds skip TestKube and only validate
+the deploy, so they never qualify). Skipped, neutral, pending or missing runs don't count.
+If head has no TestKube check, its parent X's checks are used only when head's message says
 `This reverts commit X.` and head's tree equals X^'s tree, i.e. head undoes the agent's TEMP
-pipeline commit. Head's own build and other checks must still pass. X's diff must touch
-only `.pipelines/azure-pipeline-build.yml` and `otelcollector/test/testkube/testkube-test-crs.yaml`,
-and each changed line must be a TEMP gate edit: `# TEMP-E2E-VALIDATION` notes, trigger
-branch entries, `condition:` lines on the `Deploy_AKS_Chart`, `Deploy_AKS_Chart_Test_Cluster`
-or `Testkube` jobs, the PR's own branch as the TestKube workflow argument after `"AKS"`, or
-`revision: main` → `revision: $BRANCH_NAME`. Any other change refuses.
+pipeline commit. Head's own build and other checks must still pass. X may modify only
+`.pipelines/azure-pipeline-build.yml` and `otelcollector/test/testkube/testkube-test-crs.yaml`.
+Undoing these TEMP edits on X's files must give X^'s files back:
+- a `# TEMP-E2E-VALIDATION: REVERT BEFORE MERGE` note line directly above a TEMP-edited line
+  (trigger entry, `condition:`, `revision: $BRANCH_NAME` or `./testkube/run-testkube-workflow.sh \`);
+- the PR branch added to the top-level `trigger:`;
+- `"AKS"` → `"AKS" \` plus the PR branch (optionally with a trailing TEMP note);
+- `revision: main` → `revision: $BRANCH_NAME` in the CRs file.
+The `Deploy_AKS_Chart` and `Testkube` job `condition:` lines may differ only by adding
+`eq(variables['Build.SourceBranchName'], '<branch>')`: off that branch, the new condition must
+match the old one for every input. Any other change refuses.
 API pages are requested as `repos/<owner>/<repo>/...&page=N`; the script doesn't follow
 GitHub's `repositories/<id>` Link headers, which the agent's proxy rejects.
 GitHub's native round robin was not enabled because it affects all team reviews.

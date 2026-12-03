@@ -46,92 +46,141 @@ async function load(api) {
   return {prs, history, timelines};
 }
 
-// The sre-agent/* CI build must build, deploy to AKS and pass TestKube on the exact head SHA; PR
-// builds skip deploy/TestKube so never qualify. Neutral/skipped runs (e.g. [skip ci], release
-// pipelines) don't count as these required checks.
+// The sre-agent/* CI build must build, deploy the AKS dev cluster that Testkube dependsOn, and pass
+// TestKube on the exact head SHA; PR builds skip deploy/TestKube so never qualify. Neutral/skipped
+// runs (e.g. [skip ci], release pipelines) don't count as these required checks.
 const requiredChecks = ['Azure.prometheus-collector',
-  'Azure.prometheus-collector (Deploy Deploy/Validate: AKS tests cluster)',
+  'Azure.prometheus-collector (Deploy Deploy/Validate: AKS dev cluster)',
   'Azure.prometheus-collector (Deploy Test: AKS testkube tests)'];
 async function passed(api, sha, checks, names = requiredChecks) {
   const status = await api('GET', `/commits/${sha}/status`);
-  return names.every(name => checks.some(check => check.name === name
-    && check.app?.slug === 'azure-pipelines' && check.conclusion === 'success'))
+  const builds = name => checks.filter(check => check.name === name
+    && check.app?.slug === 'azure-pipelines' && check.conclusion === 'success')
+    .map(check => check.external_id);
+  // One build must pass them all, so TestKube ran after that build's own deploy.
+  return builds(names[0]).some(build => names.every(name => builds(name).includes(build)))
     && checks.every(check => ['success', 'neutral', 'skipped'].includes(check.conclusion))
     && (!status.statuses.length || status.state === 'success');
 }
 const checkRuns = (api, sha) => api('GET', `/commits/${sha}/check-runs?per_page=100`);
 
-// A TEMP commit may only make the skill's trigger/condition/test-pinning edits (see fcf67bb04).
-// Anything else in X^..X could have changed what was tested and then been reverted, so refuse it.
+// X may only make the skill's TEMP edits (see 057400ef and fcf67bb04): notes, this branch in
+// `trigger`, branch-only Deploy_AKS_Chart/Testkube conditions, and TestKube pinned to this branch.
+// Undoing those on X's files must give back X^'s files, so nothing else was tested and reverted.
 const pipeline = '.pipelines/azure-pipeline-build.yml';
 const crs = 'otelcollector/test/testkube/testkube-test-crs.yaml';
-const note = /^\s*# TEMP-E2E-VALIDATION: REVERT BEFORE MERGE\b/;
-const noteSuffix = String.raw`(?:\s+# TEMP-E2E-VALIDATION: REVERT BEFORE MERGE.*)?$`;
-const gatedJobs = ['Deploy_AKS_Chart', 'Deploy_AKS_Chart_Test_Cluster', 'Testkube'];
-function changeBlocks(patch) {
-  const blocks = [];
-  let old = 0, block = null;
-  for (const line of patch.split('\n')) {
-    const hunk = line.match(/^@@ -(\d+)/);
-    if (hunk || line[0] === ' ') {
-      block = null;
-      old = hunk ? Number(hunk[1]) : old + 1;
-    } else if (line[0] === '-' || line[0] === '+') {
-      if (!block) blocks.push(block = {at: old, removed: [], added: []});
-      line[0] === '-' ? (block.removed.push(line.slice(1)), old++) : block.added.push(line.slice(1));
+const note = '# TEMP-E2E-VALIDATION: REVERT BEFORE MERGE';
+const gatedJobs = ['Deploy_AKS_Chart', 'Testkube'];
+const escape = text => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function undoTemp(lines, isCrs, branch) {
+  const labels = new RegExp(String.raw`^\s*(- ${escape(branch)}|condition: .*|revision: \$BRANCH_NAME|`
+    + String.raw`\./testkube/run-testkube-workflow\.sh \\)$`);
+  const pin = new RegExp(`^(\\s*)"${escape(branch)}"(?: ${escape(note)}.*)?$`);
+  const out = [];
+  let trigger = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (/^\S/.test(line)) trigger = line === 'trigger:';
+    const indent = lines[i + 1]?.match(pin)?.[1];
+    if (line.trim().startsWith(note)) {
+      if (!labels.test(lines[i + 1] ?? '')) return null;
+    } else if (trigger && line.trim() === `- ${branch}`) {
+      continue;
+    } else if (indent !== undefined && line === `${indent}"AKS" \\`) {
+      out.push(`${indent}"AKS"`);
+      i++;
+    } else {
+      out.push(isCrs ? line.replace(/^(\s*)revision: \$BRANCH_NAME$/, '$1revision: main') : line);
     }
   }
-  return blocks;
+  return out;
 }
-function tempEdit(file, {at, removed, added: raw}, oldLines, branch) {
-  const added = raw.filter(line => !note.test(line));
-  // A note after a `\` line would be joined into the shell command and cut it short.
-  if (added.length < raw.length && /\\\s*$/.test(oldLines[at - 2] ?? '')) return false;
-  if (!removed.length && !added.length) return true;
-  if (file === crs) {
-    return removed.length === added.length && removed.every((line, i) => {
-      const indent = line.match(/^(\s*)revision: main$/)?.[1];
-      return indent !== undefined && new RegExp(`^${indent}revision: \\$BRANCH_NAME${noteSuffix}`)
-        .test(added[i]);
-    });
-  }
-  const above = oldLines.slice(0, at - 1).reverse();
-  if (!removed.length) {
-    const end = above.findIndex(line => !/^\s*- /.test(line));
-    return added.every(line => new RegExp(String.raw`^\s*- [\w./*-]+${noteSuffix}`).test(line))
-      && /^\s*include:\s*$/.test(above[end]) && /^\s*branches:\s*$/.test(above[end + 1])
-      && /^trigger:\s*$/.test(above[end + 2]);
-  }
-  const indent = removed[0].match(/^(\s*)/)[1];
-  if (removed.length === 1 && added.length === 1 && removed[0].startsWith(`${indent}condition: `)) {
-    const job = above.map(line => line.match(/^(\s*)- (?:deployment|job): (\S+)\s*$/)).find(Boolean);
-    return Boolean(job) && gatedJobs.includes(job[2]) && indent.length === job[1].length + 2
-      && added[0].startsWith(`${indent}condition: `);
-  }
-  return removed.length === 1 && added.length === 2 && removed[0] === `${indent}"AKS"`
-    && added[0] === `${indent}"AKS" \\` && added[1] === `${indent}"${branch}"`
-    && above.slice(0, 8).some(line => line.trim().startsWith('./testkube/run-testkube-workflow.sh'));
-}
-async function tempOnly(api, base, x, branch) {
-  const {files} = await api('GET', `/compare/${base}...${x}`);
-  if (!files.length) return false;
-  for (const file of files) {
-    if (![pipeline, crs].includes(file.filename) || file.status !== 'modified' || !file.patch) return false;
-    const source = await api('GET', `/contents/${file.filename}?ref=${base}`);
-    if (source.encoding !== 'base64') return false;
-    const oldLines = Buffer.from(source.content, 'base64').toString('utf8').split(/\r?\n/);
-    if (!changeBlocks(file.patch).every(block => tempEdit(file.filename, block, oldLines, branch))) {
-      return false;
+
+// Azure Pipelines conditions as and/or/not trees over opaque leaf calls such as eq(...).
+function parseCondition(text) {
+  let i = 0;
+  const call = () => {
+    const match = /^\s*(\w+)\(/.exec(text.slice(i));
+    if (!match) throw new Error(`unsupported condition: ${text}`);
+    const start = i + match[0].length - match[1].length - 1;
+    i += match[0].length;
+    if (!['and', 'or', 'not'].includes(match[1])) {
+      for (let depth = 1, quoted = false; depth; i++) {
+        if (i >= text.length) throw new Error(`unbalanced condition: ${text}`);
+        if (text[i] === "'") quoted = !quoted;
+        else if (!quoted) depth += text[i] === '(' ? 1 : text[i] === ')' ? -1 : 0;
+      }
+      return text.slice(start, i);
     }
+    const args = [];
+    for (let separator = ','; separator === ',';) {
+      args.push(call());
+      separator = /^\s*([,)])/.exec(text.slice(i))?.[1];
+      if (!separator) throw new Error(`unsupported condition: ${text}`);
+      i = text.indexOf(separator, i) + 1;
+    }
+    if (match[1] === 'not' && args.length !== 1) throw new Error(`unsupported condition: ${text}`);
+    return {op: match[1], args};
+  };
+  const tree = call();
+  if (text.slice(i).trim()) throw new Error(`unsupported condition: ${text}`);
+  return tree;
+}
+const leaves = node => typeof node === 'string' ? [node] : node.args.flatMap(leaves);
+const evaluate = (node, value) => typeof node === 'string' ? value(node)
+  : node.op === 'not' ? !evaluate(node.args[0], value)
+    : node.args[node.op === 'and' ? 'every' : 'some'](arg => evaluate(arg, value));
+
+// TEMP may only add this branch: off the branch, the condition must match the original for every
+// truth assignment of its other leaves.
+function branchOnly(before, after, branch) {
+  const branchLeaf = `eq(variables['Build.SourceBranchName'], '${branch.split('/').at(-1)}')`;
+  try {
+    [before, after] = [before, after].map(parseCondition);
+  } catch {
+    return false;
+  }
+  const names = [...new Set([...leaves(before), ...leaves(after)])].filter(leaf => leaf !== branchLeaf);
+  if (names.length > 16) return false;
+  for (let bits = 0; bits < 2 ** names.length; bits++) {
+    const value = leaf => leaf !== branchLeaf && Boolean(bits & 2 ** names.indexOf(leaf));
+    if (evaluate(before, value) !== evaluate(after, value)) return false;
   }
   return true;
 }
 
+function sameExceptConditions(before, after, branch) {
+  return Boolean(after) && after.length === before.length && before.every((line, i) => {
+    if (line === after[i]) return true;
+    const [was, now] = [line, after[i]].map(text => text.match(/^(\s*)condition: (.+)$/));
+    const job = before.slice(0, i).reverse()
+      .map(text => text.match(/^(\s*)- (?:deployment|job): (\S+)\s*$/)).find(Boolean);
+    return Boolean(was && now && job) && was[1] === now[1] && gatedJobs.includes(job[2])
+      && was[1].length === job[1].length + 2 && branchOnly(was[2], now[2], branch);
+  });
+}
+
+async function tempOnly(api, base, x, branch) {
+  const {files} = await api('GET', `/compare/${base}...${x}`);
+  const read = async (file, ref) => {
+    const source = await api('GET', `/contents/${file}?ref=${ref}`);
+    return source.encoding === 'base64' ? Buffer.from(source.content, 'base64').toString('utf8').split('\n')
+      : null;
+  };
+  if (!files.length) return false;
+  for (const {filename, status} of files) {
+    if (![pipeline, crs].includes(filename) || status !== 'modified') return false;
+    const [before, after] = [await read(filename, base), await read(filename, x)];
+    if (!before || !after
+      || !sameExceptConditions(before, undoTemp(after, filename === crs, branch), branch)) return false;
+  }
+  return true;
+}
 async function ciPassed(api, sha, branch) {
   const checks = await checkRuns(api, sha);
-  if (requiredChecks.slice(1).some(name => checks.some(check => check.name === name))) {
-    return passed(api, sha, checks);
-  }
+  // PR builds also post a validate-only deploy check, but never TestKube (it requires IS_PR false).
+  if (checks.some(check => check.name === requiredChecks[2])) return passed(api, sha, checks);
   // The agent tests on a TEMP pipeline commit X, then reverts it. Head must still build cleanly;
   // X's deploy/TestKube count only when head reverts X and restores X^'s tree exactly.
   const head = await api('GET', `/git/commits/${sha}`);
