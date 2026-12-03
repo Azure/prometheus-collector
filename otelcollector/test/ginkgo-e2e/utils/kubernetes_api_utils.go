@@ -796,10 +796,18 @@ func ValidateContainerSettled(pod corev1.Pod, container string, since, now time.
 	return fmt.Errorf("%s has no %s container status", pod.Name, container)
 }
 
-func WaitForCollectorsSettled(since time.Time) {
+func WaitForCollectorsSettled(since time.Time) { waitForSettled(since, "") }
+
+// WaitForReplicaSetSettled ignores the Windows DaemonSet, which parallel liveness specs restart on purpose.
+func WaitForReplicaSetSettled(since time.Time) { waitForSettled(since, "rsName") }
+
+func waitForSettled(since time.Time, key string) {
 	Eventually(func(g Gomega) {
 		now := time.Now()
 		for _, source := range settledContainers {
+			if key != "" && source.key != key {
+				continue
+			}
 			pods, err := GetPodsWithLabel(K8sClient, "kube-system", source.key, source.label)
 			if source.optional && err != nil && strings.HasPrefix(err.Error(), "no pods found") {
 				continue
