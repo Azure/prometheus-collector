@@ -1,7 +1,10 @@
 package livenessprobe
 
 import (
+	"errors"
 	"go/ast"
+	"io/fs"
+	"os"
 	"go/parser"
 	"go/token"
 	"path/filepath"
@@ -13,7 +16,12 @@ import (
 
 func TestTerminationMessagesMatchHealthHandler(t *testing.T) {
 	_, file, _, _ := runtime.Caller(0)
-	source, err := parser.ParseFile(token.NewFileSet(), filepath.Join(filepath.Dir(file), "..", "..", "..", "main", "main.go"), nil, 0)
+	mainGo := filepath.Join(filepath.Dir(file), "..", "..", "..", "main", "main.go")
+	// TestKube checks out only otelcollector/test/ginkgo-e2e, so the collector source is absent there.
+	if _, err := os.Stat(mainGo); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("collector source not checked out")
+	}
+	source, err := parser.ParseFile(token.NewFileSet(), mainGo, nil, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
