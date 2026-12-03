@@ -18,6 +18,9 @@ import (
 	"time"
 )
 
+// ponytail: diagnostic for the collector restart investigation; remove afterwards.
+var inotifyWatchedDirs = []string{"/etc/config/settings", "/etc/prometheus/certs", "/etc/operator-targets/client/certs"}
+
 func main() {
 
 	// Handle SIGTERM
@@ -220,6 +223,7 @@ func main() {
 				log.Printf("Error starting inotify for watching targetallocator certs: %v\n", err)
 			}
 		}
+		log.Printf("inotify-diag baseline:\n%s", shared.WatchedPathsSnapshot(inotifyWatchedDirs...))
 	} else {
 		_, err := shared.StartCommandWithOutputFile("/opt/microsoft/otelcollector/otelcollector", []string{"--config", collectorConfig}, "/opt/microsoft/otelcollector/collector-log.txt")
 		if err != nil {
@@ -431,6 +435,12 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 		if shared.HasConfigChanged("/opt/inotifyoutput.txt") {
 			status = http.StatusServiceUnavailable
 			message = "inotifyoutput.txt has been updated - config changed"
+			events, _ := os.ReadFile("/opt/inotifyoutput.txt")
+			message += "\ninotify-diag events:\n" + string(events) + "inotify-diag snapshot:\n" + shared.WatchedPathsSnapshot(inotifyWatchedDirs...)
+			// ponytail: kubelet caps termination messages at 4096 bytes.
+			if len(message) > 4000 {
+				message = message[:4000]
+			}
 			log.Println(message)
 			goto response
 		}

@@ -3,6 +3,7 @@ package shared
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func PrintMdsdVersion() {
@@ -159,7 +161,8 @@ func Inotify(outputFile string, location string) error {
 		"--outfile", outputFile,
 		"--event", "create",
 		"--event", "delete",
-		"--format", "%e : %T",
+		// ponytail: diagnostic, %w%f records which watched path changed.
+		"--format", "%e %w%f : %T",
 		"--timefmt", "+%s",
 	)
 
@@ -171,6 +174,42 @@ func Inotify(outputFile string, location string) error {
 	}
 
 	return nil
+}
+
+// WatchedPathsSnapshot describes the projected version of each watched dir
+// (..data target, file mtimes, short sha256) without exposing file contents.
+// ponytail: diagnostic for the collector restart investigation; remove afterwards.
+func WatchedPathsSnapshot(dirs ...string) string {
+	var b strings.Builder
+	for _, dir := range dirs {
+		if target, err := os.Readlink(filepath.Join(dir, "..data")); err == nil {
+			fmt.Fprintf(&b, "%s/..data -> %s\n", dir, target)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			fmt.Fprintf(&b, "%s: %v\n", dir, err)
+			continue
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), "..") {
+				continue
+			}
+			p := filepath.Join(dir, e.Name())
+			fi, err := os.Stat(p)
+			if err != nil {
+				fmt.Fprintf(&b, "%s: %v\n", p, err)
+				continue
+			}
+			data, err := os.ReadFile(p)
+			if err != nil {
+				fmt.Fprintf(&b, "%s mtime=%s read error: %v\n", p, fi.ModTime().UTC().Format(time.RFC3339Nano), err)
+				continue
+			}
+			sum := sha256.Sum256(data)
+			fmt.Fprintf(&b, "%s mtime=%s sha256=%x\n", p, fi.ModTime().UTC().Format(time.RFC3339Nano), sum[:6])
+		}
+	}
+	return b.String()
 }
 
 func InotifyCCP(outputFile string, location string) error {
