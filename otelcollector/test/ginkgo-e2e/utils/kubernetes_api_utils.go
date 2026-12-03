@@ -763,12 +763,15 @@ func SettingsChanged(variant, file string) bool {
 const CollectorSettleQuietPeriod = 3 * time.Minute
 
 var settledContainers = []struct {
-	label, container string
-	reloads          bool // restarts on every settings change
+	key, label, container string
+	reloads               bool // restarts on every settings change
+	optional              bool // absent on clusters without that node pool
 }{
-	{"ama-metrics", "prometheus-collector", true},
-	{"ama-metrics-operator-targets", "config-reader", true},
-	{"ama-metrics-operator-targets", "targetallocator", false},
+	{"rsName", "ama-metrics", "prometheus-collector", true, false},
+	{"rsName", "ama-metrics-operator-targets", "config-reader", true, false},
+	{"rsName", "ama-metrics-operator-targets", "targetallocator", false, false},
+	// Run 134189: Windows collectors reloaded after the ReplicaSet settled and killed a spec's exec.
+	{"dsName", "ama-metrics-win-node", "prometheus-collector", true, true},
 }
 
 func ValidateContainerSettled(pod corev1.Pod, container string, since, now time.Time, quiet time.Duration) error {
@@ -797,7 +800,10 @@ func WaitForCollectorsSettled(since time.Time) {
 	Eventually(func(g Gomega) {
 		now := time.Now()
 		for _, source := range settledContainers {
-			pods, err := GetPodsWithLabel(K8sClient, "kube-system", "rsName", source.label)
+			pods, err := GetPodsWithLabel(K8sClient, "kube-system", source.key, source.label)
+			if source.optional && err != nil && strings.HasPrefix(err.Error(), "no pods found") {
+				continue
+			}
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(pods).NotTo(BeEmpty(), "no %s pods", source.label)
 			reloadSince := time.Time{}
