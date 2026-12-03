@@ -2870,6 +2870,14 @@ def test_scenario_package_feed_auth_precedes_pip_install():
     assert auth_index < install_index
 
 
+def test_sre_branch_names_cannot_enable_shared_deployments():
+    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(
+        encoding="utf-8"))
+    assert pipeline["variables"]["IS_MAIN_BRANCH"] == "$[eq(variables['Build.SourceBranch'], 'refs/heads/main')]"
+    assert pipeline["variables"]["IS_OTEL_UPGRADE_BRANCH"] == (
+        "$[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]")
+
+
 def test_sre_image_tags_follow_normal_pipeline_rules():
     if os.name == "nt":
         raise SkipTest("The image-tag step runs on Linux")

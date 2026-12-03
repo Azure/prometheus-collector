@@ -740,7 +740,7 @@ class Host:
         existing = self.persistent_state(env, expected_pools)
         if existing:
             if {"private-api", "ampls"} & set(self.scenario["clusterFeatures"]):
-                self.protect_private_host()
+                self.protect_private_host(existing)
             if principal_type == "ServicePrincipal":
                 self.wait_for_rbac(principal, retained=True)
             self.grant_sre_read()
@@ -849,19 +849,68 @@ class Host:
         self.verify_sre_managed_groups(outputs, principal, principal_type)
         return outputs
 
-    def protect_private_host(self):
+    def protect_private_host(self, outputs=None):
+        if outputs is not None:
+            self.protection_outputs = outputs
         self.assert_owned()
         group = self.receipt["resourceGroup"]
+        group_id = f"/subscriptions/{self.args.subscription}/resourceGroups/{group}"
+        lock_suffix = "/providers/Microsoft.Authorization/locks/scenario-retain"
         locks = self.az("lock", "list", "--resource-group", group, json_output=True)
-        if not any(row.get("level") == "CanNotDelete" and row.get("name") == "scenario-retain"
-                   for row in locks):
-            raise RuntimeError("Private scenario deletion protection is missing")
-        observed = self.az("lock", "show", "--resource-group", group, "--name", "scenario-retain",
-                           json_output=True)
-        if observed.get("level") != "CanNotDelete":
-            raise RuntimeError("Private scenario deletion protection was not confirmed")
-        save(self.args.evidence / "deletion-protection.json",
-             {"status": "PASS", "id": observed["id"], "level": observed["level"]})
+        valid = {row["id"].casefold() for row in locks
+                 if isinstance(row, dict) and isinstance(row.get("id"), str)
+                 and row.get("level") == "CanNotDelete"}
+        if (group_id + lock_suffix).casefold() in valid:
+            observed = self.az("lock", "show", "--resource-group", group, "--name", "scenario-retain",
+                               json_output=True)
+            if (observed.get("level") != "CanNotDelete"
+                    or observed.get("id", "").casefold() != (group_id + lock_suffix).casefold()):
+                raise RuntimeError("Private scenario deletion protection was not confirmed")
+        else:
+            outputs = outputs or getattr(self, "protection_outputs", None)
+            if outputs is None and (self.args.evidence / "deployment.json").exists():
+                outputs = load(self.args.evidence / "deployment.json")
+            if not isinstance(outputs, dict):
+                raise RuntimeError("Private scenario deletion protection is missing deployment outputs")
+            keys = ["clusterId", "workspaceId", "dcrId", "dceId"]
+            expected = []
+            if "http-proxy" in self.scenario["clusterFeatures"]:
+                cluster = outputs.get("clusterName")
+                if not isinstance(cluster, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", cluster):
+                    raise RuntimeError("Private scenario deletion protection has invalid cluster name")
+                keys += ["proxyVmId", "proxyNatGatewayId"]
+                expected.append(f"{group_id}/providers/Microsoft.Network/publicIPAddresses/{cluster}-proxy-egress")
+            if "ampls" in self.scenario["clusterFeatures"]:
+                keys += ["amplsId", "monitorPrivateEndpointId", "queryPrivateEndpointId"]
+                zones = outputs.get("privateDnsZoneNames")
+                if not isinstance(zones, list) or len(zones) != 6 or not all(isinstance(z, str) and z for z in zones):
+                    raise RuntimeError("Private scenario deletion protection is missing DNS zones")
+            else:
+                zones = []
+            expected += [outputs.get(key) for key in keys]
+            expected += [f"{group_id}/providers/Microsoft.Network/privateDnsZones/{zone}" for zone in zones]
+            if any(not isinstance(value, str) or not value.casefold().startswith(
+                    (group_id + "/providers/").casefold()) for value in expected):
+                raise RuntimeError("Private scenario deletion protection has invalid deployment outputs")
+            types = {
+                "microsoft.containerservice/managedclusters", "microsoft.monitor/accounts",
+                "microsoft.insights/datacollectionrules", "microsoft.insights/datacollectionendpoints",
+                "microsoft.managedidentity/userassignedidentities", "microsoft.network/natgateways",
+                "microsoft.network/publicipaddresses", "microsoft.network/privatednszones",
+                "microsoft.insights/privatelinkscopes", "microsoft.network/privateendpoints",
+            }
+            resources = self.az("resource", "list", "--resource-group", group, json_output=True)
+            protected = [row for row in resources if row.get("type", "").casefold() in types
+                         or (row.get("type", "").casefold() == "microsoft.compute/virtualmachines"
+                             and row.get("name", "").casefold().endswith("-proxy"))]
+            ids = [row.get("id", "") for row in protected]
+            if (not {value.casefold() for value in expected} <= {value.casefold() for value in ids}
+                    or any(not resource_id.casefold().startswith((group_id + "/providers/").casefold())
+                           or (resource_id + lock_suffix).casefold() not in valid for resource_id in ids)):
+                raise RuntimeError("Private scenario deletion protection is missing")
+            observed = {"level": "CanNotDelete", "locks": [resource_id + lock_suffix for resource_id in ids]}
+        save(self.args.evidence / "deletion-protection.json", {"status": "PASS", **observed})
+        return observed
 
     def persistent_state(self, env, expected_pools, supported_versions=None):
         if not expected_pools:
@@ -3325,10 +3374,7 @@ def verify_ampls_public_denial(host, outputs, proof):
 
 
 def verify_ampls(host, outputs):
-    protection = host.az("lock", "show", "--name", "scenario-retain",
-                         "--resource-group", host.receipt["resourceGroup"], json_output=True)
-    if protection.get("level") != "CanNotDelete":
-        raise RuntimeError("AMPLS retained resource group has no confirmed deletion lock")
+    protection = host.protect_private_host(outputs)
     print("AMPLS_DELETION_PROTECTION " + json.dumps(protection), flush=True)
     proof = verify_ampls_control_plane(host, outputs)
     proof["deletionProtection"] = protection
