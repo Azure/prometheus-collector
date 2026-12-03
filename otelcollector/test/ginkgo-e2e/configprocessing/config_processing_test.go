@@ -1356,3 +1356,81 @@ var _ = Describe("deny_fs_access_through_sms setting", Label(utils.ConfigProcess
 		}, 5*time.Minute, 15*time.Second).Should(ContainSubstring("deny_fs_access_through_sms: true"))
 	})
 })
+
+/*
+ * When the settings configmap sets kubelet_scrape_tls_verify = true, the default kubelet and cadvisor
+ * scrape jobs must verify the kubelet serving certificate (insecure_skip_verify: false, cluster CA kept),
+ * and the kubelet/cadvisor targets must still be scraped successfully. The target check requires the test
+ * cluster's kubelet serving certificates to be signed by the cluster CA (AKS kubelet serving certificate
+ * rotation); on nodes with self-signed kubelet certificates the targets fail with an x509 error.
+ */
+var _ = Describe("kubelet_scrape_tls_verify setting", Label(utils.ConfigProcessingKubeletScrapeTLSVerify), func() {
+	kubeletJobs := []string{"kubelet", "cadvisor"}
+
+	getScrapeConfigs := func(labelKey, labelValue string) (map[string]*config.ScrapeConfig, error) {
+		var apiResponse utils.APIResponse
+		if err := utils.QueryPromUIFromPod(K8sClient, Cfg, "kube-system", labelKey, labelValue, "prometheus-collector", "/api/v1/status/config", true, &apiResponse); err != nil {
+			return nil, err
+		}
+		var configResult v1.ConfigResult
+		if err := json.Unmarshal([]byte(apiResponse.Data), &configResult); err != nil {
+			return nil, err
+		}
+		promConfig, err := config.Load(configResult.YAML, nil)
+		if err != nil {
+			return nil, err
+		}
+		jobs := map[string]*config.ScrapeConfig{}
+		for _, sc := range promConfig.ScrapeConfigs {
+			jobs[sc.JobName] = sc
+		}
+		return jobs, nil
+	}
+
+	It("enables kubelet serving certificate verification for the default kubelet and cadvisor jobs on ama-metrics-node", func() {
+		Eventually(func(g Gomega) {
+			jobs, err := getScrapeConfigs("dsName", "ama-metrics-node")
+			g.Expect(err).NotTo(HaveOccurred())
+			for _, jobName := range kubeletJobs {
+				job, ok := jobs[jobName]
+				g.Expect(ok).To(BeTrue(), "expected job %s in ama-metrics-node config", jobName)
+				g.Expect(job.HTTPClientConfig.TLSConfig.InsecureSkipVerify).To(BeFalse(), "job %s should verify the kubelet serving certificate", jobName)
+				g.Expect(job.HTTPClientConfig.TLSConfig.CAFile).To(Equal("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"), "job %s should verify against the cluster CA", jobName)
+			}
+		}, 10*time.Minute, 30*time.Second).Should(Succeed())
+	})
+
+	It("does not disable kubelet serving certificate verification for any kubelet or cadvisor job on the ama-metrics replicaset", func() {
+		Eventually(func(g Gomega) {
+			jobs, err := getScrapeConfigs("rsName", "ama-metrics")
+			g.Expect(err).NotTo(HaveOccurred())
+			for _, jobName := range kubeletJobs {
+				if job, ok := jobs[jobName]; ok {
+					g.Expect(job.HTTPClientConfig.TLSConfig.InsecureSkipVerify).To(BeFalse(), "job %s should verify the kubelet serving certificate", jobName)
+				}
+			}
+		}, 10*time.Minute, 30*time.Second).Should(Succeed())
+	})
+
+	It("still scrapes the kubelet and cadvisor targets successfully on ama-metrics-node", func() {
+		Eventually(func(g Gomega) {
+			var targetsResponse utils.APIResponse
+			err := utils.QueryPromUIFromPod(K8sClient, Cfg, "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", "/api/v1/targets", true, &targetsResponse)
+			g.Expect(err).NotTo(HaveOccurred())
+			var targetsResult v1.TargetsResult
+			g.Expect(json.Unmarshal([]byte(targetsResponse.Data), &targetsResult)).To(Succeed())
+			for _, jobName := range kubeletJobs {
+				found := false
+				for _, target := range targetsResult.Active {
+					if target.ScrapePool != jobName {
+						continue
+					}
+					found = true
+					GinkgoWriter.Printf("[KubeletScrapeTLSVerify] %s target %s health=%s lastError=%q\n", jobName, target.ScrapeURL, target.Health, target.LastError)
+					g.Expect(target.Health).To(Equal(v1.HealthGood), "%s target %s should be up with certificate verification enabled, lastError: %s", jobName, target.ScrapeURL, target.LastError)
+				}
+				g.Expect(found).To(BeTrue(), "expected an active %s target on ama-metrics-node", jobName)
+			}
+		}, 10*time.Minute, 30*time.Second).Should(Succeed())
+	})
+})
