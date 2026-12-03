@@ -2273,6 +2273,58 @@ def restore(host, originals, preserve_settings=False, settings_identity=None):
         raise RuntimeError(f"Restoration failed; no next variant allowed: {details}") from restore_failures[0][2]
 
 
+def verify_ksm_settings(host, original):
+    original = original or {}
+    config = original.get("data", {}).get("ksm-config")
+    binary_config = original.get("binaryData", {}).get("ksm-config")
+    if config is not None and binary_config is not None:
+        raise ValueError("KSM config appears in both data and binaryData")
+    contents = (config.encode("utf-8") if config is not None else
+                base64.b64decode(binary_config, validate=True) if binary_config is not None else None)
+    expected = (int.from_bytes(hashlib.md5(contents, usedforsecurity=False).digest()[:6], "little")
+                if contents is not None else None)
+
+    def wait_for_config():
+        consecutive = 0
+        for attempt in range(8):
+            pods = host.kube("get", "pods", "-n", "kube-system", "-l", "app.kubernetes.io/name=ama-metrics-ksm",
+                             "-o", "json", json_output=True, private=True)["items"]
+            pods = [pod for pod in pods if not pod["metadata"].get("deletionTimestamp")]
+            if len(pods) == 1 and any(item["name"] == "ama-metrics-ksm" and item.get("ready")
+                                      for item in pods[0]["status"].get("containerStatuses", [])):
+                name = pods[0]["metadata"]["name"]
+                metrics = host.kube("get", "--raw",
+                                    f"/api/v1/namespaces/kube-system/pods/{name}:8081/proxy/metrics", private=True)
+                values = {}
+                for line in metrics.splitlines():
+                    if 'filename="/etc/config/settings/ksm-config"' in line and 'type="config"' in line:
+                        parts = line.split()
+                        if len(parts) == 2:
+                            values[parts[0].split("{", 1)[0]] = float(parts[1])
+                match = "kube_state_metrics_build_info{" in metrics and values.get("kube_state_metrics_config_hash") == expected
+                if expected is not None:
+                    match = match and values.get("kube_state_metrics_last_config_reload_successful") == 1
+                else:
+                    logs = host.kube("logs", name, "-n", "kube-system", "-c", "ama-metrics-ksm", private=True)
+                    match = (match and not values and
+                             "stat /etc/config/settings/ksm-config: no such file or directory" in logs and
+                             "Restarting: kube-state-metrics" not in logs)
+                consecutive = consecutive + 1 if match else 0
+                if consecutive == 2:
+                    return True
+            else:
+                consecutive = 0
+            if attempt < 7:
+                time.sleep(15)
+        return False
+
+    if not wait_for_config():
+        host.kube("rollout", "restart", "deployment/ama-metrics-ksm", "-n", "kube-system")
+        host.kube("rollout", "status", "deployment/ama-metrics-ksm", "-n", "kube-system", "--timeout=5m")
+        if not wait_for_config():
+            raise RuntimeError("KSM did not load the restored settings")
+
+
 def restart_collectors(host):
     allocator = "deployment/ama-metrics-operator-targets"
     host.kube("rollout", "restart", allocator, "-n", "kube-system")
@@ -2460,6 +2512,15 @@ def settings_slot(host, variant, lifecycle):
         if identity not in identities:
             identities.append(identity)
     originals = snapshot(host, identities)
+    ksm_config_touched = (
+        any("ksm-config" in (originals.get(settings_identity) or {}).get(field, {})
+            for field in ("data", "binaryData"))
+        or any(
+            (doc["kind"], doc["metadata"]["name"], doc["metadata"].get("namespace", "default"))
+            == settings_identity and any("ksm-config" in doc.get(field, {}) for field in ("data", "binaryData"))
+            for doc in documents
+        )
+    )
     namespaces = {doc["metadata"]["name"] for doc in documents if doc["kind"] == "Namespace"}
     if not namespaces <= {name + suffix for name in FIXTURE_NAMESPACES}:
         raise ValueError("Fixture namespace is not run-scoped")
@@ -2536,6 +2597,8 @@ def settings_slot(host, variant, lifecycle):
                     cleanup_failures.append(f"Monitor cleanup failed: {failure}")
             try:
                 restore(host, originals, preserve_settings, settings_identity)
+                if ksm_config_touched:
+                    verify_ksm_settings(host, originals.get(settings_identity))
             except (RuntimeError, ValueError, OSError, KeyError) as failure:
                 cleanup_failures.append(f"Restoration failed: {failure}")
             for name, original in reversed(list(istio_deployments.items())):
@@ -4304,6 +4367,8 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
                         restore(host, baseline, preserve_settings=ampls_proxy,
                                 settings_identity=("ConfigMap", lifecycle["settingsConfigMap"],
                                                    lifecycle["namespace"]))
+                        verify_ksm_settings(host, baseline.get(("ConfigMap", lifecycle["settingsConfigMap"],
+                                                                 lifecycle["namespace"])))
                     finally:
                         commands.deadline = None
             finally:

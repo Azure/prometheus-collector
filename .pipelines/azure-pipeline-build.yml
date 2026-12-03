@@ -16,6 +16,9 @@ parameters:
 - name: proxyOnly
   type: boolean
   default: false
+- name: defaultOnly
+  type: boolean
+  default: false
 
 variables:
   HELM_CHART_NAME: 'prometheus-collector'
@@ -3338,3 +3341,4 @@ extends:
     - template: /.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml@self
       parameters:
         proxyOnly: ${{ parameters.proxyOnly }}
+        defaultOnly: ${{ parameters.defaultOnly }}

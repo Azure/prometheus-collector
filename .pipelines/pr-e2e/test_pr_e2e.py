@@ -1831,6 +1831,7 @@ def test_reused_ampls_runs_private_and_me_proofs():
         ingestion = Mock(return_value={"status": "fresh"})
         clock = [100]
         restore = Mock()
+        verify_ksm = Mock()
         def verify_disablement(_host, _cluster, predicate, _description):
             assert not predicate({})
             assert not predicate({"azureMonitorProfile": {"metrics": {"enabled": True}}})
@@ -1854,7 +1855,8 @@ def test_reused_ampls_runs_private_and_me_proofs():
             "wait_for_aks": wait_for_aks,
             "render_chart": lambda *_args, **_kwargs: Path("chart"), "enable_otlp_settings": lambda *_: "",
             "audit_images": lambda *_: [], "verify_ampls": proof, "verify_me_configuration": me,
-            "verify_proxy": proxy, "restore": restore, "mark_health_monitors": lambda monitors, *_: monitors,
+            "verify_proxy": proxy, "restore": restore, "verify_ksm_settings": verify_ksm,
+            "mark_health_monitors": lambda monitors, *_: monitors,
             "run_suite": lambda *_: (clock.__setitem__(0, 200) or {"status": "passed"}),
             "network_probe_monitor": lambda *_: clock.__setitem__(0, 300),
             "verify_ingestion": ingestion,
@@ -1866,6 +1868,7 @@ def test_reused_ampls_runs_private_and_me_proofs():
                 redirect_stdout(StringIO()):
             result = execute(args, scenario, {}, lifecycle, {"containerRoles": {}}, ["containerstatus"], commands)
         assert result["status"] == "PASS"
+        verify_ksm.assert_called_once_with(restore.call_args.args[0], None)
         assert wait_for_aks.call_count == int(managed_enabled)
         if "ampls" in features:
             proof.assert_called_once()
@@ -2066,7 +2069,8 @@ def test_settings_restored_after_terminal_workflow_or_failed_write(tmp_path):
                              "uid": "original", "resourceVersion": "1"},
                 "data": {"config": "original"}}
     fixture = tmp_path / "settings.yaml"
-    fixture.write_text(yaml.safe_dump({**original, "data": {"config": "fixture"}}))
+    fixture.write_text(yaml.safe_dump({
+        **original, "data": {"config": "fixture", "ksm-config": "resources:\n  pods: {}"}}))
     lifecycle = {"resetConfigMaps": [identity[1]], "settingsConfigMap": identity[1], "namespace": identity[2]}
     variant = {"id": "transition", "configmaps": [fixture], "customResources": [],
                "ginkgoLabels": []}
@@ -2077,6 +2081,7 @@ def test_settings_restored_after_terminal_workflow_or_failed_write(tmp_path):
             self.args = SimpleNamespace(run_id="123e4567-e89b-12d3-a456-426614174000", evidence=tmp_path)
             self.scenario = {"clusterFeatures": [], "platforms": ["linux"]}
             self.commands = SimpleNamespace(deadline=None)
+            self.rollouts = []
 
         def kube(self, *args, data=None, json_output=False, **_):
             if args[0] == "get":
@@ -2097,24 +2102,91 @@ def test_settings_restored_after_terminal_workflow_or_failed_write(tmp_path):
         host.current["metadata"]["resourceVersion"] = "3"
         return {"status": "passed"}
 
+    def verify_ksm(host, baseline):
+        assert module["clean_resource"](host.current) == module["clean_resource"](baseline)
+        host.rollouts.append(("verified",))
+        if mode == "verify-failure":
+            raise RuntimeError("KSM verification failed")
+
     slot = module["settings_slot"]
     with patch.dict(slot.__globals__, {
         "save": lambda *_: None, "settings_workflow": lambda _: ("file", "workflow"),
-        "label_filter": lambda *_: "selected", "restart_collectors": lambda *_: None, "run_suite": run_suite,
+        "label_filter": lambda *_: "selected", "restart_collectors": lambda *_: None,
+        "run_suite": run_suite, "verify_ksm_settings": verify_ksm,
     }):
-        for mode in ("workflow-mutation", "write-response-lost"):
+        for mode in ("workflow-mutation", "write-response-lost", "verify-failure"):
             host = FakeHost()
-            if mode == "write-response-lost":
+            if mode in ("write-response-lost", "verify-failure"):
                 try:
                     slot(host, variant, lifecycle)
                 except RuntimeError as failure:
-                    assert "fixture write response lost" in str(failure)
+                    assert {"write-response-lost": "fixture write response lost",
+                            "verify-failure": "KSM verification failed"}[mode] in str(failure)
                 else:
-                    raise AssertionError("A failed fixture write was accepted")
+                    raise AssertionError("A failed fixture operation was accepted")
             else:
                 assert slot(host, variant, lifecycle)["status"] == "passed"
             assert module["clean_resource"](host.current) == module["clean_resource"](original)
-            assert host.cleanup_failed is False
+            assert host.rollouts == [("verified",)]
+            assert host.cleanup_failed is (mode == "verify-failure")
+
+
+def test_ksm_restoration_verifies_effective_config():
+    module = runpy.run_path(str(Path(__file__).resolve().parents[2] /
+                                "otelcollector" / "test" / "scenarios" / "run-scenario.py"))
+    pod = {"metadata": {"name": "ksm-pod"},
+           "status": {"containerStatuses": [{"name": "ama-metrics-ksm", "ready": True}]}}
+    labels = '{filename="/etc/config/settings/ksm-config",type="config"}'
+    config = "resources:\n  pods: {}"
+    expected_hash = 97548868298624
+    build = 'kube_state_metrics_build_info{version="test"} 1\n'
+    success = (build + f"kube_state_metrics_config_hash{labels} {expected_hash}\n"
+               f"kube_state_metrics_last_config_reload_successful{labels} 1\n")
+
+    class FakeHost:
+        def __init__(self, metrics, logs=""):
+            self.metrics, self.logs, self.rollouts, self.reads = metrics, logs, [], 0
+
+        def kube(self, *args, **_kwargs):
+            if args[:2] == ("get", "pods"):
+                return {"items": [copy.deepcopy(pod)]}
+            if args[:2] == ("get", "--raw"):
+                result = self.metrics[min(self.reads, len(self.metrics) - 1)]
+                self.reads += 1
+                return result
+            if args[0] == "logs":
+                return self.logs
+            if args[0] == "rollout":
+                self.rollouts.append(args[1])
+                return ""
+            raise AssertionError(args)
+
+    verify = module["verify_ksm_settings"]
+    missing = "stat /etc/config/settings/ksm-config: no such file or directory"
+    with patch.object(time, "sleep"):
+        for baseline in ({"data": {"ksm-config": config}},
+                         {"binaryData": {"ksm-config": base64.b64encode(config.encode()).decode()}}):
+            host = FakeHost([success])
+            verify(host, baseline)
+            assert host.reads == 2 and not host.rollouts
+        host = FakeHost([build], missing)
+        verify(host, None)
+        assert host.reads == 2 and not host.rollouts
+        stale = success.replace(str(expected_hash), "42")
+        host = FakeHost([stale] * 8 + [build], missing)
+        verify(host, None)
+        assert host.reads == 10 and host.rollouts == ["restart", "status"]
+        host = FakeHost([stale] * 8 + [success])
+        verify(host, {"data": {"ksm-config": config}})
+        assert host.reads == 10 and host.rollouts == ["restart", "status"]
+        host = FakeHost([stale])
+        try:
+            verify(host, {"data": {"ksm-config": config}})
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Stale KSM configuration was accepted")
+        assert host.rollouts == ["restart", "status"]
 
 
 def test_workflow_hold_and_unsettled_cleanup_fail_closed():
@@ -2878,15 +2950,18 @@ def test_sre_branch_names_cannot_enable_shared_deployments():
         "$[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]")
 
 
-def test_proxy_only_selection_keeps_full_matrix_validation():
+def test_isolated_scenario_selection_keeps_full_matrix_validation():
     pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(
         encoding="utf-8"))
     assert next(p for p in pipeline["parameters"] if p["name"] == "proxyOnly")["default"] is False
+    assert next(p for p in pipeline["parameters"] if p["name"] == "defaultOnly")["default"] is False
     template_call = next(stage for stage in pipeline["extends"]["parameters"]["stages"]
                          if stage.get("template") == "/.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml@self")
     assert template_call["parameters"]["proxyOnly"] == "${{ parameters.proxyOnly }}"
+    assert template_call["parameters"]["defaultOnly"] == "${{ parameters.defaultOnly }}"
     stages = (Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml").read_text(encoding="utf-8")
-    assert stages.count("each scenario in split(iif(parameters.proxyOnly, 'proxy', parameters.scenarios), ',')") == 3
+    assert stages.count("each scenario in split(iif(parameters.proxyOnly, 'proxy', "
+                        "iif(parameters.defaultOnly, 'default', parameters.scenarios)), ',')") == 3
     assert "scenarios: ${{ parameters.scenarios }}" in stages
 
 
