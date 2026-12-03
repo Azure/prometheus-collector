@@ -10,7 +10,7 @@ import pytest
 RUNNER = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
 
 
-def test_private_api_uses_direct_private_endpoint(tmp_path):
+def test_private_api_uses_direct_private_endpoint(tmp_path, capsys):
     verify = runpy.run_path(str(RUNNER))["verify_private_api"]
     kubeconfig = tmp_path / "kubeconfig"
     kubeconfig.write_text("clusters:\n- cluster:\n    server: https://cluster.private.azmk8s.io\n")
@@ -29,6 +29,11 @@ def test_private_api_uses_direct_private_endpoint(tmp_path):
     socket = SimpleNamespace(SOCK_STREAM=1, getaddrinfo=Mock(
         return_value=[(2, 1, 6, "", ("10.224.0.5", 443))]))
     with patch.dict(verify.__globals__, {"socket": socket}):
+        socket.getaddrinfo.side_effect = OSError("DNS lookup failed")
+        with pytest.raises(OSError, match="DNS lookup failed"):
+            verify(host, {"clusterName": "cluster"})
+        assert "Resolving private AKS API: cluster.private.azmk8s.io" in capsys.readouterr().out
+        socket.getaddrinfo.side_effect = None
         verify(host, {"clusterName": "cluster"})
         host.kube.assert_called_once_with("get", "--raw=/readyz", "--request-timeout=10s")
         assert json.loads((tmp_path / "private-api.json").read_text())["addresses"] == ["10.224.0.5"]

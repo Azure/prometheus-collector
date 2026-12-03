@@ -1292,6 +1292,7 @@ def verify_private_api(host, outputs):
             or len(config["clusters"]) != 1
             or urlparse(config["clusters"][0]["cluster"]["server"]).hostname != fqdn):
         raise RuntimeError("Private API requires a private-only AKS API and its exact kubeconfig")
+    print(f"Resolving private AKS API: {fqdn}", flush=True)
     addresses = sorted({row[4][0] for row in socket.getaddrinfo(fqdn, 443, type=socket.SOCK_STREAM)})
     if not addresses or any(not ipaddress.ip_address(address).is_private for address in addresses):
         raise RuntimeError("Private AKS API must resolve to private addresses on the scenario agent")
