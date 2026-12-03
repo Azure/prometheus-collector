@@ -4,6 +4,8 @@ trigger:
     - main
     - bot/otelcollector-upgrade-*
     - dependabot*
+    # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE. Push-triggered CI build for this branch so it deploys to ci-dev-aks-mac-eus and runs TestKube.
+    - sre-agent/upgrade-me-mdsd-embedded-libs
     
 pr:
   autoCancel: true
@@ -2423,7 +2425,8 @@ extends:
       - deployment: Deploy_AKS_Chart
         displayName: "Deploy/Validate: AKS dev cluster"
         environment: Prometheus-Collector
-        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart')), eq(variables['System.StageAttempt'], 1))))
+        # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE. Allows this branch's CI build to deploy to ci-dev-aks-mac-eus.
+        condition: or(eq(variables['Build.SourceBranchName'], 'upgrade-me-mdsd-embedded-libs'), eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart')), eq(variables['System.StageAttempt'], 1))))
         variables:
           HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
           HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
@@ -2782,7 +2785,8 @@ extends:
         timeoutInMinutes: 90
         environment: Prometheus-Collector
         dependsOn: Deploy_AKS_Chart
-        condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
+        # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE. Allows this branch's CI build to run TestKube on ci-dev-aks-mac-eus.
+        condition: and(succeeded(), eq(variables.IS_PR, false), or(eq(variables['Build.SourceBranchName'], 'upgrade-me-mdsd-embedded-libs'), eq(variables.IS_MAIN_BRANCH, true)))
         variables:
           HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
           HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
@@ -2820,7 +2824,8 @@ extends:
                     "testkube-test-crs-ci-dev-aks-mac-eus.yaml" \
                     "" \
                     "" \
-                    "AKS"
+                    "AKS" \
+                    "sre-agent/upgrade-me-mdsd-embedded-libs" # TEMP-E2E-VALIDATION: REVERT BEFORE MERGE. Run TestKube tests from this branch.
                 workingDirectory: $(Pipeline.Workspace)
                 displayName: "Run TestKube workflow"
                 continueOnError: true
