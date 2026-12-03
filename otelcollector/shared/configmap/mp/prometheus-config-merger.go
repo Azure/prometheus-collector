@@ -257,7 +257,45 @@ func AppendRelabelConfig(yamlConfigFile string, relabelConfig []map[string]inter
 	}
 }
 
+// kubeletScrapeTLSFiles are the default scrape configs that authenticate to the kubelet endpoint (port 10250)
+// with the collector's ServiceAccount bearer token.
+var kubeletScrapeTLSFiles = []string{
+	kubeletDefaultFileRsSimple,
+	kubeletDefaultFileRsAdvanced,
+	kubeletDefaultFileDs,
+	kubeletDefaultFileRsAdvancedWindowsDaemonset,
+	cadvisorDefaultFileRsSimple,
+	cadvisorDefaultFileRsAdvanced,
+	cadvisorDefaultFileDs,
+}
+
+// applyKubeletScrapeTLSVerify turns on kubelet serving-certificate verification (against the cluster CA already
+// configured in ca_file) for the given default scrape config files when the opt-in setting
+// kubelet_scrape_tls_verify is enabled (AZMON_KUBELET_SCRAPE_TLS_VERIFY=true). The default behavior is unchanged.
+func applyKubeletScrapeTLSVerify(files []string) {
+	if strings.ToLower(strings.TrimSpace(os.Getenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY"))) != "true" {
+		return
+	}
+	for _, file := range files {
+		contents, err := os.ReadFile(file)
+		if err != nil {
+			log.Printf("Unable to read %s to enable kubelet scrape TLS verification: %v\n", file, err)
+			continue
+		}
+		updated := strings.ReplaceAll(string(contents), "insecure_skip_verify: true", "insecure_skip_verify: false")
+		if updated == string(contents) {
+			continue
+		}
+		if err := os.WriteFile(file, []byte(updated), 0644); err != nil {
+			log.Printf("Unable to write %s to enable kubelet scrape TLS verification: %v\n", file, err)
+			continue
+		}
+		log.Printf("Enabled kubelet serving certificate verification in %s\n", file)
+	}
+}
+
 func populateDefaultPrometheusConfig() {
+	applyKubeletScrapeTLSVerify(kubeletScrapeTLSFiles)
 	defaultConfigs := []string{}
 	currentControllerType := strings.TrimSpace(strings.ToLower(os.Getenv("CONTROLLER_TYPE")))
 
@@ -818,6 +856,7 @@ func populateDefaultPrometheusConfig() {
 }
 
 func populateDefaultPrometheusConfigWithOperator() {
+	applyKubeletScrapeTLSVerify(kubeletScrapeTLSFiles)
 	defaultConfigs := []string{}
 
 	envControllerType := os.Getenv("CONTROLLER_TYPE")
