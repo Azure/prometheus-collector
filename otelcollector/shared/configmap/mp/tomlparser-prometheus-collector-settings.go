@@ -136,7 +136,9 @@ func (fcw *FileConfigWriter) WriteConfigToFile(filename string, configParser *Co
 	if len(configParser.SecretsAccessNamespaces) > 0 {
 		file.WriteString(fmt.Sprintf("AZMON_SECRETS_ACCESS_NAMESPACES=%s\n", strings.Join(configParser.SecretsAccessNamespaces, ",")))
 	}
-	if configParser.DenyFSAccessThroughSMs {
+	// deny_arbitrary_fs_access covers every scrape config source, so it also turns on the
+	// ServiceMonitor/PodMonitor file restriction.
+	if configParser.DenyFSAccessThroughSMs || configParser.DenyArbitraryFSAccess {
 		file.WriteString("AZMON_DENY_FS_ACCESS_THROUGH_SMS=true\n")
 	}
 	file.WriteString(fmt.Sprintf("AZMON_DENY_ARBITRARY_FS_ACCESS=%t\n", configParser.DenyArbitraryFSAccess))

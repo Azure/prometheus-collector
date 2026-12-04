@@ -1666,11 +1666,12 @@ func dropScrapeConfigsWithFileAccess(prometheusConfigString string) string {
 
 	filtered, dropped, err := shared.DropScrapeConfigsWithFileRefs(prometheusConfigString)
 	if err != nil {
-		shared.EchoError(fmt.Sprintf("Error checking custom config for credential file references: %v", err))
-		return prometheusConfigString
+		// Fail closed: with the restriction enabled, custom config that cannot be checked is not used.
+		shared.EchoError(fmt.Sprintf("deny_arbitrary_fs_access is enabled and the custom Prometheus config could not be checked (%v). Dropping all custom scrape configuration; only default scrape targets are used.", err))
+		return ""
 	}
-	for _, job := range dropped {
-		shared.EchoError(fmt.Sprintf("Dropping custom scrape job %s: deny_arbitrary_fs_access is enabled and this job reads credentials from the collector filesystem. Supply the credentials inline instead.", job))
+	for _, item := range dropped {
+		shared.EchoError(fmt.Sprintf("Dropping custom Prometheus config %s: deny_arbitrary_fs_access is enabled and it reads files from the collector filesystem. Supply credentials inline instead.", item))
 	}
 	return filtered
 }

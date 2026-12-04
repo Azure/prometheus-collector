@@ -114,6 +114,32 @@ func CheckContainerLogsContainKeyValue(clientset *kubernetes.Clientset, namespac
 }
 
 /*
+ * Checks that the logs of the given container contain the given text in every pod with the given label.
+ */
+func CheckContainerLogsContainString(clientset *kubernetes.Clientset, namespace, labelName, labelValue, containerName, text string) error {
+	pods, err := GetPodsWithLabel(clientset, namespace, labelName, labelValue)
+	if err != nil {
+		return err
+	}
+
+	ansiRegex := regexp.MustCompile(`\x1b\[[0-9;]*[a-zA-Z]`)
+	var missing []string
+	for _, pod := range pods {
+		logs, err := getContainerLogs(clientset, pod.Namespace, pod.Name, containerName)
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(ansiRegex.ReplaceAllString(logs, ""), text) {
+			missing = append(missing, fmt.Sprintf("pod=%s container=%s", pod.Name, containerName))
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("logs do not contain %q for: %s", text, strings.Join(missing, "; "))
+	}
+	return nil
+}
+
+/*
  * Convenience wrapper that ensures MINIMAL_INGESTION_PROFILE is logged as true for all containers
  * in all pods matching the provided label selector. This is expected to be true regardless of
  * whether a settings/config ConfigMap is present (the defaulting logic in the agent forces it to true
