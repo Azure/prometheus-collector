@@ -60,6 +60,9 @@ func TestTerminationMessagesMatchHealthHandler(t *testing.T) {
 }
 
 func TestLivenessCallersUseSpecificMarkers(t *testing.T) {
+	if windowsRestartTimeout <= 300+3*60 {
+		t.Error("Windows restart timeout must exceed the probe's 480-second detection budget")
+	}
 	_, file, _, _ := runtime.Caller(0)
 	source, err := parser.ParseFile(token.NewFileSet(), filepath.Join(filepath.Dir(file), "liveness_test.go"), nil, 0)
 	if err != nil {
@@ -94,6 +97,13 @@ func TestLivenessCallersUseSpecificMarkers(t *testing.T) {
 			if process == "otelcollector" && (label == nil || label.Value != `"ama-metrics-win-node"`) {
 				return true
 			}
+			if label != nil && label.Value == `"ama-metrics-win-node"` {
+				if len(call.Args) < 8 {
+					t.Errorf("Windows process %s is missing its timeout", process)
+				} else if timeout, ok := call.Args[7].(*ast.Ident); !ok || timeout.Name != "windowsRestartTimeout" {
+					t.Errorf("Windows process %s must use windowsRestartTimeout", process)
+				}
+			}
 			marker, ok := call.Args[5].(*ast.Ident)
 			if !ok || marker.Name != want {
 				t.Errorf("process %s must use %s", process, want)
@@ -103,6 +113,10 @@ func TestLivenessCallersUseSpecificMarkers(t *testing.T) {
 		if selector, ok := call.Fun.(*ast.SelectorExpr); ok && selector.Sel.Name == "WatchForPodRestart" && len(call.Args) >= 8 {
 			label, ok := call.Args[3].(*ast.BasicLit)
 			if ok && label.Value == `"ama-metrics-win-node"` {
+				timeout, ok := call.Args[4].(*ast.Ident)
+				if !ok || timeout.Name != "windowsRestartTimeout" {
+					t.Error("Windows config watch must use windowsRestartTimeout")
+				}
 				marker, ok := call.Args[6].(*ast.Ident)
 				if !ok || marker.Name != "windowsConfigMessage" {
 					t.Error("Windows config watch must use windowsConfigMessage")
