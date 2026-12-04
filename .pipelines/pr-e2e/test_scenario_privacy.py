@@ -165,8 +165,8 @@ def test_replica_scrape_job_mismatch_is_reported_without_raw_failure(tmp_path, c
             "State": "failed", "Failure": {
                 "Location": {"FileName": "otelcollector/test/ginkgo-e2e/configprocessing/config_processing_test.go",
                              "LineNumber": 204},
-                "Message": "SCENARIO_REPLICA_JOBS expected=[kube-state-metrics local-csi-driver] "
-                           "actual=[kube-state-metrics]\nunrelated private failure text",
+                "Message": "SCENARIO_REPLICA_JOBS expected=[kube-state-metrics local-csi-driver private-expected] "
+                           "actual=[kube-state-metrics private-token]\nunrelated private failure text",
             },
         }],
     }]))
@@ -176,11 +176,15 @@ def test_replica_scrape_job_mismatch_is_reported_without_raw_failure(tmp_path, c
     output = capsys.readouterr().out
     assert "expected=[kube-state-metrics local-csi-driver]" in output
     assert "actual=[kube-state-metrics]" in output
+    assert "expected_unknown=1" in output and "actual_unknown=1" in output
+    assert "private-expected" not in output and "private-token" not in output
     assert "unrelated private failure text" not in output
     for path in (tmp_path / "published" / "ginkgo.json", tmp_path / "published" / "junit.xml"):
         published = path.read_text()
         assert "expected=[kube-state-metrics local-csi-driver]" in published
         assert "actual=[kube-state-metrics]" in published
+        assert "expected_unknown=1" in published and "actual_unknown=1" in published
+        assert "private-expected" not in published and "private-token" not in published
         assert "unrelated private failure text" not in published
     template = yaml.safe_load((RUNNER.parents[3] / ".pipelines" / "pr-e2e" / "templates" /
                                "azure-template-scenario.yml").read_text(encoding="utf-8"))
@@ -219,6 +223,45 @@ def test_acns_failure_reports_only_controlled_expected_actual_diagnostic(tmp_pat
         published = path.read_text()
         assert "expected=reference_service_ready actual=connection_refused" in published
         assert "unrelated private failure text" not in published
+
+
+@pytest.mark.parametrize(("error", "category"), [
+    ("context deadline exceeded", "deadline"),
+    ("dial tcp: lookup example.invalid: no such host", "dns"),
+    ("server returned HTTP status 429 Too Many Requests", "throttled"),
+    ("client_error: client error: 429", "throttled"),
+    ("proxyconnect tcp: 407 Proxy Authentication Required", "proxy-auth"),
+    ("proxyconnect tcp: Proxy Authentication Required", "proxy-auth"),
+    ("proxyconnect tcp: 502 Bad Gateway", "bad-gateway"),
+    ("proxyconnect tcp: Bad Gateway", "bad-gateway"),
+    ("server_error: server error: 502", "bad-gateway"),
+    ("x509: certificate signed by unknown authority", "tls"),
+    ("dial tcp: connect: connection refused", "connection-refused"),
+    ("unexpected response", "other"),
+])
+def test_query_failure_reports_category_without_raw_error(tmp_path, capsys, error, category):
+    reports = tmp_path / "private"
+    reports.mkdir()
+    (reports / "ginkgo.json").write_text(json.dumps([{
+        "SuiteDescription": "Query Metrics Test Suite", "SuiteSucceeded": False,
+        "SpecReports": [{
+            "LeafNodeType": "It", "LeafNodeText": "default job 'cadvisor'",
+            "State": "failed", "Failure": {
+                "Location": {"FileName": "otelcollector/test/ginkgo-e2e/querymetrics/query_metrics_test.go",
+                             "LineNumber": 630},
+                "Message": f"Failed to run query: {error} private-token",
+            },
+        }],
+    }]))
+    (reports / "junit.xml").write_text("<testsuite><testcase><failure/></testcase></testsuite>")
+    public = load_runner()["public_testkube_reports"]
+    assert not public(reports, tmp_path / "published", workflow="querymetrics")
+    for text in (capsys.readouterr().out,
+                 (tmp_path / "published" / "ginkgo.json").read_text(),
+                 (tmp_path / "published" / "junit.xml").read_text()):
+        assert f"Query error: {category}" in text
+        assert "private-token" not in text
+        assert error not in text
 
 
 @pytest.mark.parametrize(("metric", "allowed"), [

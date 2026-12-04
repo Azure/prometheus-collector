@@ -1780,7 +1780,15 @@ def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=Non
                     r"SCENARIO_REPLICA_JOBS expected=(\[[a-zA-Z0-9_./: -]*\]) "
                     r"actual=(\[[a-zA-Z0-9_./: -]*\])", message if isinstance(message, str) else "")
                 if match:
-                    public_diagnostic = f"Replica scrape jobs: expected={match[1]} actual={match[2]}"
+                    allowed_jobs = {"acstor-capacity-provisioner", "acstor-metrics-exporter",
+                                    "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
+                    expected, actual_jobs = (value[1:-1].split() for value in match.groups())
+                    public_diagnostic = (
+                        f"Replica scrape jobs: expected=[{' '.join(job for job in expected if job in allowed_jobs)}] "
+                        f"actual=[{' '.join(job for job in actual_jobs if job in allowed_jobs)}] "
+                        f"expected_unknown={sum(job not in allowed_jobs for job in expected)} "
+                        f"actual_unknown={sum(job not in allowed_jobs for job in actual_jobs)}"
+                    )
             if (workflow == "querymetrics" and actual == "failed"
                     and "ingests managed ACNS node and pod metrics after controlled DNS and forward traffic" in groups
                     and failure_location
@@ -1803,6 +1811,18 @@ def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=Non
                     source = (REPO / failure_location["FileName"]).read_text(encoding="utf-8")
                     if re.search(r'"' + re.escape(match[1]) + r'"', source):
                         public_diagnostic = f"Missing metric: {match[1]}"
+                elif isinstance(message, str) and "Failed to run query:" in message:
+                    query_error = message.split("Failed to run query:", 1)[1]
+                    category = next((name for name, pattern in (
+                        ("deadline", r"\bcontext deadline exceeded\b"),
+                        ("dns", r"\bno such host\b"),
+                        ("throttled", r"\b(?:status(?: code)?|client error)\s*[:=]?\s*429\b|\b429 too many requests\b"),
+                        ("proxy-auth", r"\bproxy authentication required\b"),
+                        ("bad-gateway", r"\bbad gateway\b|\bserver error\s*:\s*502\b"),
+                        ("tls", r"\b(?:x509|tls handshake)\b"),
+                        ("connection-refused", r"\bconnection refused\b"),
+                    ) if re.search(pattern, query_error, re.IGNORECASE)), "other")
+                    public_diagnostic = f"Query error: {category}"
             if public_diagnostic:
                 safe_spec["Failure"]["Message"] = public_diagnostic
                 scenario_diagnostics.append(public_diagnostic)

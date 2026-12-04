@@ -73,6 +73,7 @@ still requires every runnable scenario. If both are true, proxy takes precedence
    Failed container-log assertions report the pod, container, timestamp and an
    allowlisted error category, not the rejected log line. Replica scrape-job and
    ACNS failures include bounded expected/actual diagnostics in the published reports.
+   Query failures report an allowlisted error category, not the raw response.
    Raw TestKube responses stay in a private temporary directory. Qualys wrapper
    logs are private, temporary and not published. CoMET failures retain only
    allowlisted diagnostic categories, never raw scanner text. Trivy retains vulnerability results
