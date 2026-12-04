@@ -35,7 +35,7 @@ gem install deep_merge
 gem install re2 -v 2.11.0
 
 echo "Installing mdsd..."
-sudo tdnf install -y azure-mdsd-1.40.3
+sudo tdnf install -y azure-mdsd-1.44.2
 
 cp -f $TMPDIR/envmdsd /etc/mdsd.d
 # Create the following directory for mdsd logs
@@ -46,7 +46,7 @@ cp /etc/cron.daily/logrotate /etc/cron.hourly/
 
 # Install ME
 echo "Installing Metrics Extension..."
-sudo tdnf install -y metricsext2-2.2026.227.1509
+sudo tdnf install -y metricsext2-2.2026.1116.1949
 
 sudo tdnf list installed | grep metricsext2 | awk '{print $2}' > metricsextversion.txt
 
