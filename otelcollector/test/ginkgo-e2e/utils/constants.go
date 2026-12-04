@@ -28,6 +28,8 @@ var (
 		"connection reset by peer",
 		// Config reader
 		"AZMON_OPERATOR_HTTPS_ENABLED is not set/false or error in cert creation",
+		// MDSD - transient server-side HTTP 500 from the ingestion/config endpoint logged to mdsd.err
+		"HTTP/1.1 500 Internal Server Error",
 		// ReplicaSet
 		"Failed to reach Target Allocator endpoint with HTTPS",
 		"tls: failed to verify certificate: x509",
