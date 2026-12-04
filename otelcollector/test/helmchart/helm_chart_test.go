@@ -202,117 +202,75 @@ func TestKSMArguments(t *testing.T) {
 	}
 }
 
-func TestKSMNetworkPolicyIsOptIn(t *testing.T) {
-	for _, tt := range []struct {
-		name       string
-		value      interface{}
-		set        bool
-		wantPolicy bool
-	}{
-		{name: "values template default", wantPolicy: false},
-		{name: "unset", set: true, value: nil, wantPolicy: false},
-		{name: "false", set: true, value: false, wantPolicy: false},
-		{name: "true", set: true, value: true, wantPolicy: true},
-		{name: "string true", set: true, value: "true", wantPolicy: true},
+// kube-state-metrics' optional auth_filter (enabled through ksm-config) checks callers of its
+// metrics endpoints with TokenReview and SubjectAccessReview, so its ClusterRole must allow
+// creating both with the default chart values.
+func TestKSMClusterRoleAllowsAuthFilterReviews(t *testing.T) {
+	chart := t.TempDir()
+	if err := os.Mkdir(filepath.Join(chart, "templates"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"_ama-metrics-helpers.tpl", "_arc-extension-helpers.tpl", "ama-metrics-ksm-role.yaml"} {
+		data, err := os.ReadFile(filepath.Join(chartDirectory(), "templates", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(chart, "templates", name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(chart, "Chart.yaml"), []byte("apiVersion: v2\nname: chart-regression-tests\nversion: 0.1.0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defaults, err := os.ReadFile(filepath.Join(chartDirectory(), "values-template.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]interface{}
+	if err := yaml.Unmarshal(defaults, &values); err != nil {
+		t.Fatal(err)
+	}
+	values["AzureMonitorMetrics"].(map[string]interface{})["IncludeDependentCharts"] = false
+	data, err := yaml.Marshal(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chart, "values.yaml"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := exec.Command("helm", "template", "ama-metrics", chart, "--show-only", "templates/ama-metrics-ksm-role.yaml").CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template: %v\n%s", err, rendered)
+	}
+	var role struct {
+		Kind  string `json:"kind"`
+		Rules []struct {
+			APIGroups []string `json:"apiGroups"`
+			Resources []string `json:"resources"`
+			Verbs     []string `json:"verbs"`
+		} `json:"rules"`
+	}
+	if err := yaml.Unmarshal(rendered, &role); err != nil {
+		t.Fatalf("decode ClusterRole: %v\n%s", err, rendered)
+	}
+	if role.Kind != "ClusterRole" {
+		t.Fatalf("unexpected kind %q\n%s", role.Kind, rendered)
+	}
+	for _, want := range []struct{ group, resource string }{
+		{"authentication.k8s.io", "tokenreviews"},
+		{"authorization.k8s.io", "subjectaccessreviews"},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			chart := t.TempDir()
-			if err := os.Mkdir(filepath.Join(chart, "templates"), 0700); err != nil {
-				t.Fatal(err)
-			}
-			data, err := os.ReadFile(filepath.Join(chartDirectory(), "templates", "ama-metrics-ksm-networkpolicy.yaml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(chart, "templates", "ama-metrics-ksm-networkpolicy.yaml"), data, 0600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(chart, "Chart.yaml"), []byte("apiVersion: v2\nname: chart-regression-tests\nversion: 0.1.0\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			defaults, err := os.ReadFile(filepath.Join(chartDirectory(), "values-template.yaml"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var values map[string]interface{}
-			if err := yaml.Unmarshal(defaults, &values); err != nil {
-				t.Fatal(err)
-			}
-			ksm := values["AzureMonitorMetrics"].(map[string]interface{})["KubeStateMetrics"].(map[string]interface{})
-			if tt.set {
-				if tt.value == nil {
-					delete(ksm, "RestrictMetricsEndpoint")
-				} else {
-					ksm["RestrictMetricsEndpoint"] = tt.value
+		found := false
+		for _, rule := range role.Rules {
+			if slices.Contains(rule.APIGroups, want.group) && slices.Contains(rule.Resources, want.resource) {
+				found = true
+				if !slices.Equal(rule.Verbs, []string{"create"}) {
+					t.Errorf("%s/%s verbs = %q, want only create", want.group, want.resource, rule.Verbs)
 				}
 			}
-			data, err = yaml.Marshal(values)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(chart, "values.yaml"), data, 0600); err != nil {
-				t.Fatal(err)
-			}
-			rendered, err := exec.Command("helm", "template", "ama-metrics", chart).CombinedOutput()
-			if err != nil {
-				t.Fatalf("helm template: %v\n%s", err, rendered)
-			}
-			hasPolicy := strings.Contains(string(rendered), "kind: NetworkPolicy")
-			if hasPolicy != tt.wantPolicy {
-				t.Fatalf("NetworkPolicy rendered = %v, want %v\n%s", hasPolicy, tt.wantPolicy, rendered)
-			}
-			if !tt.wantPolicy {
-				return
-			}
-			var policy struct {
-				Metadata struct {
-					Name      string `json:"name"`
-					Namespace string `json:"namespace"`
-				} `json:"metadata"`
-				Spec struct {
-					PodSelector struct {
-						MatchLabels map[string]string `json:"matchLabels"`
-					} `json:"podSelector"`
-					Ingress []struct {
-						From []struct {
-							PodSelector *struct {
-								MatchLabels map[string]string `json:"matchLabels"`
-							} `json:"podSelector"`
-						} `json:"from"`
-						Ports []struct {
-							Port int `json:"port"`
-						} `json:"ports"`
-					} `json:"ingress"`
-				} `json:"spec"`
-			}
-			doc := string(rendered)
-			if i := strings.Index(doc, "apiVersion:"); i >= 0 {
-				doc = doc[i:]
-			}
-			if err := yaml.Unmarshal([]byte(doc), &policy); err != nil {
-				t.Fatalf("decode NetworkPolicy: %v\n%s", err, rendered)
-			}
-			if policy.Metadata.Name != "ama-metrics-ksm" || policy.Metadata.Namespace != "kube-system" {
-				t.Fatalf("unexpected metadata: %+v", policy.Metadata)
-			}
-			if policy.Spec.PodSelector.MatchLabels["app.kubernetes.io/name"] != "ama-metrics-ksm" {
-				t.Fatalf("unexpected podSelector: %+v", policy.Spec.PodSelector)
-			}
-			metricsPortRestricted := false
-			for _, rule := range policy.Spec.Ingress {
-				for _, port := range rule.Ports {
-					if port.Port != 8080 {
-						continue
-					}
-					if len(rule.From) != 1 || rule.From[0].PodSelector == nil || rule.From[0].PodSelector.MatchLabels["rsName"] != "ama-metrics" {
-						t.Fatalf("port 8080 must only admit ama-metrics replicaset pods: %+v", rule.From)
-					}
-					metricsPortRestricted = true
-				}
-			}
-			if !metricsPortRestricted {
-				t.Fatalf("port 8080 rule missing: %+v", policy.Spec.Ingress)
-			}
-		})
+		}
+		if !found {
+			t.Errorf("ClusterRole has no rule for %s/%s", want.group, want.resource)
+		}
 	}
 }

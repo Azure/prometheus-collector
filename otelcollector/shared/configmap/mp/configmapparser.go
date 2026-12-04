@@ -9,6 +9,10 @@ import (
 	"strings"
 
 	"github.com/prometheus-collector/shared"
+
+	// Same YAML decoder kube-state-metrics uses for its --config options file, so the
+	// collector and kube-state-metrics agree on the value of auth_filter.
+	ksmyaml "sigs.k8s.io/yaml/goyaml.v3"
 )
 
 const (
@@ -156,21 +160,61 @@ func parseOpentelemetryMetricsSettings(metricsConfigBySection map[string]map[str
 
 func parseKSMSettings(metricsConfigBySection map[string]map[string]string) {
 	shared.EchoSectionDivider("Start Processing - parseKSMSettings")
-	if _, ok := metricsConfigBySection["ksm-config"]; ok {
+	_, sectionFound := metricsConfigBySection["ksm-config"]
+	if sectionFound {
 		log.Println("ksm-config section found in metricsConfigBySection")
-		file, err := os.Create(ksmConfigEnvVarPath)
-		if err != nil {
-			shared.EchoError(fmt.Sprintf("Exception while opening file for writing prometheus-collector config environment variables: %v\n", err))
-			return
-		}
-		defer file.Close()
-
-		file.WriteString(fmt.Sprintf("AZMON_KSM_CONFIG_ENABLED=%v\n", "true"))
-		log.Printf("Setting AZMON_KSM_CONFIG_ENABLED environment variable: %v\n", "true")
-		handleEnvFileError(ksmConfigEnvVarPath)
 	} else {
 		log.Println("ksm-config section NOT found in metricsConfigBySection")
 	}
+
+	// kube-state-metrics reads the mounted ksm-config file directly for every settings schema
+	// version, so auth_filter is read from that file rather than from the parsed sections
+	// (schema v2 does not parse ksm-config into sections).
+	authFilter := false
+	if _, statErr := os.Stat(ksmConfigFilePath); statErr == nil {
+		enabled, err := ksmAuthFilterEnabled(ksmConfigFilePath)
+		if err != nil {
+			// kube-state-metrics does not serve metrics while its options file is invalid, so
+			// leaving the scrape job unauthenticated here does not open anything.
+			log.Printf("Unable to read auth_filter from %s, kube-state-metrics scrape will not send credentials: %v\n", ksmConfigFilePath, err)
+		}
+		authFilter = enabled
+	}
+
+	if !sectionFound && !authFilter {
+		return
+	}
+	file, err := os.Create(ksmConfigEnvVarPath)
+	if err != nil {
+		shared.EchoError(fmt.Sprintf("Exception while opening file for writing prometheus-collector config environment variables: %v\n", err))
+		return
+	}
+	defer file.Close()
+
+	if sectionFound {
+		file.WriteString(fmt.Sprintf("AZMON_KSM_CONFIG_ENABLED=%v\n", "true"))
+		log.Printf("Setting AZMON_KSM_CONFIG_ENABLED environment variable: %v\n", "true")
+	}
+	file.WriteString(fmt.Sprintf("AZMON_KSM_AUTH_FILTER_ENABLED=%t\n", authFilter))
+	log.Printf("Setting AZMON_KSM_AUTH_FILTER_ENABLED environment variable: %t\n", authFilter)
+	handleEnvFileError(ksmConfigEnvVarPath)
+}
+
+// ksmAuthFilterEnabled reports whether the kube-state-metrics options file sets auth_filter
+// to true. kube-state-metrics then requires callers of its metrics endpoints to present a
+// Kubernetes token that is allowed to get the /metrics non-resource URL.
+func ksmAuthFilterEnabled(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	var opts struct {
+		AuthFilter bool `yaml:"auth_filter"`
+	}
+	if err := ksmyaml.Unmarshal(data, &opts); err != nil {
+		return false, err
+	}
+	return opts.AuthFilter, nil
 }
 
 func handleEnvFileError(filename string) {

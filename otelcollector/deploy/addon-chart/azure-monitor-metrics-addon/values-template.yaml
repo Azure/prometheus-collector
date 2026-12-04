@@ -4,11 +4,6 @@ AzureMonitorMetrics:
     #MetricLabelsAllowList: "testlabel=[.*]"
     #MetricAnnotationsAllowList: ""
     #MetricAllowList: ""
-    # When true, a NetworkPolicy limits ingress to the kube-state-metrics metrics
-    # port (8080) to the ama-metrics replicaset pods. Off by default because other
-    # in-cluster scrapers of ama-metrics-ksm would be blocked. Enforced only on
-    # clusters that run a network policy engine.
-    RestrictMetricsEndpoint: false
     # Registry comes from the "addon_mcr_repository_base" helper so that sovereign
     # clouds resolve to their own MCR endpoint.
     ImageRepository: "/oss/v2/kubernetes/kube-state-metrics"
