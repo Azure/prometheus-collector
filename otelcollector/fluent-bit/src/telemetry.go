@@ -753,7 +753,21 @@ func PushLogErrorsToAppInsightsTraces(records []map[interface{}]interface{}, sev
 			logEntry = ToString(record["log"])
 		}
 
+		if tag == fluentbitContainerLogsTag {
+			trace, handled := exportFailureTraces.track(logEntry, ToString(record["filepath"]), severityLevel, time.Now())
+			if handled {
+				if trace != nil {
+					TelemetryClient.Track(trace)
+				}
+				continue
+			}
+		}
+
 		logLines = append(logLines, logEntry)
+	}
+
+	if len(logLines) == 0 {
+		return output.FLB_OK
 	}
 
 	traceEntry := strings.Join(logLines, "\n")
