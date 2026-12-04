@@ -1357,6 +1357,83 @@ def test_windows_qualys_does_not_remove_existing_scanner_volume(tmp_path):
     assert any(command[:3] == ["docker", "volume", "rm"] for command in calls)
 
 
+def test_windows_qualys_removes_containers_holding_scan_volume_after_failure(tmp_path, capsys):
+    baseline = "mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:" + "a" * 64
+    candidate = {"os": "windows", "arch": "amd64", "osVersion": "10.0.20348.123",
+                 "ref": "mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images@sha256:" + "b" * 64}
+    calls = []
+    owner = ""
+    attached = set()
+
+    def fake_run(command, **kwargs):
+        nonlocal owner
+        calls.append(command)
+        if "--label" in command:
+            owner = command[command.index("--label") + 1].split("=", 1)[1]
+        if command[:3] == ["docker", "volume", "inspect"]:
+            return SimpleNamespace(stdout=owner)
+        if command[:3] == ["docker", "ps", "--all"]:
+            assert command[-1] == f"volume={owner}"
+            return SimpleNamespace(stdout="\n".join(sorted(attached)))
+        if command[:3] == ["docker", "rm", "--force"]:
+            if fail_removal and command[3] == "failed-one":
+                raise subprocess.CalledProcessError(1, command)
+            attached.remove(command[3])
+        if command[:3] == ["docker", "volume", "rm"] and attached:
+            raise subprocess.CalledProcessError(1, command)
+        return SimpleNamespace(stdout="")
+
+    for fail_removal in (False, True):
+        calls.clear()
+        attached.update(("failed-one", "failed-two"))
+        with patch("scan_qualys.resolve_tag", return_value=[candidate]), \
+                patch("scan_qualys.subprocess.run", side_effect=fake_run), \
+                patch("scan_qualys.scan", side_effect=ValueError("Qualys scan failed with exit code(s): 125")):
+            try:
+                scan_qualys.run_windows(baseline, "sha256:" + "f" * 64, "2022", tmp_path)
+            except ValueError as error:
+                assert "Qualys scan failed" in str(error) and "125" in str(error)
+            else:
+                raise AssertionError("CoMET execution failure was accepted")
+
+        assert attached == ({"failed-one"} if fail_removal else set())
+        first_volume_cleanup = next(i for i, command in enumerate(calls) if command[:3] == ["docker", "volume", "rm"])
+        assert all(calls.index(["docker", "rm", "--force", name]) < first_volume_cleanup
+                   for name in ("failed-one", "failed-two"))
+        assert len([command for command in calls if command[:3] == ["docker", "volume", "rm"]]) == 2
+        if fail_removal:
+            assert "cleanup" in capsys.readouterr().err.lower()
+
+
+def test_windows_cleanup_failure_inside_caller_exception_is_not_accepted(tmp_path):
+    baseline = "mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:" + "a" * 64
+    candidate = {"os": "windows", "arch": "amd64", "osVersion": "10.0.20348.123",
+                 "ref": "mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images@sha256:" + "b" * 64}
+    owner = ""
+
+    def fake_run(command, **kwargs):
+        nonlocal owner
+        if "--label" in command:
+            owner = command[command.index("--label") + 1].split("=", 1)[1]
+        if command[:4] == ["docker", "volume", "rm", "qualys_binaries_volume"]:
+            raise subprocess.CalledProcessError(1, command)
+        return SimpleNamespace(stdout=owner if command[:3] == ["docker", "volume", "inspect"] else "")
+
+    result = {name: {"report": {"OS": "Windows Server 2022"}} for name in ("baseline", "candidate")}
+    with patch("scan_qualys.resolve_tag", return_value=[candidate]), \
+            patch("scan_qualys.subprocess.run", side_effect=fake_run), \
+            patch("scan_qualys.scan"), patch("scan_qualys.compare", return_value=result):
+        try:
+            raise RuntimeError("unrelated caller error")
+        except RuntimeError:
+            try:
+                scan_qualys.run_windows(baseline, "sha256:" + "f" * 64, "2022", tmp_path)
+            except ExceptionGroup as error:
+                assert "cleanup failed" in str(error)
+            else:
+                raise AssertionError("Cleanup failure was accepted")
+
+
 def test_windows_qualys_cli_reports_findings_and_blocks_errors(tmp_path):
     for verdict, expected in (("FINDINGS", 0), ("BLOCKED", 2)):
         output = tmp_path / verdict

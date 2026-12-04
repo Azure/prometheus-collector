@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import uuid
 import xml.etree.ElementTree as ET
@@ -228,6 +229,45 @@ def scan(image, directory, volume, windows=False):
                                stdout=log, stderr=subprocess.STDOUT, check=True)
 
 
+def cleanup_scan(volume, owned_binary_volume=False, primary_failed=False):
+    errors = []
+    try:
+        attached = subprocess.run(
+            ["docker", "ps", "--all", "--quiet", "--filter", f"volume={volume}"],
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+    except (OSError, subprocess.CalledProcessError) as error:
+        errors.append(error)
+        attached = []
+    for container in (container.strip() for container in attached):
+        if container:
+            try:
+                subprocess.run(["docker", "rm", "--force", container],
+                               stdout=subprocess.DEVNULL, check=True)
+            except (OSError, subprocess.CalledProcessError) as error:
+                errors.append(error)
+    if owned_binary_volume:
+        try:
+            label = '{{index .Labels "pr-e2e-owner"}}'
+            actual = subprocess.run(["docker", "volume", "inspect", "--format", label, "qualys_binaries_volume"],
+                                    capture_output=True, text=True, check=True).stdout.strip()
+            if actual != volume:
+                raise ValueError("CoMET volume qualys_binaries_volume changed ownership")
+            subprocess.run(["docker", "volume", "rm", "qualys_binaries_volume"],
+                           stdout=subprocess.DEVNULL, check=True)
+        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+            errors.append(error)
+    try:
+        subprocess.run(["docker", "volume", "rm", volume], stdout=subprocess.DEVNULL, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        errors.append(error)
+    if errors:
+        if not primary_failed:
+            raise ExceptionGroup("CoMET cleanup failed", errors)
+        for error in errors:
+            print(f"CoMET cleanup failed: {error}", file=sys.stderr, flush=True)
+
+
 def run_windows(baseline, manifest_digest, release, directory):
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest):
         raise ValueError("Expected an immutable Windows manifest digest")
@@ -268,17 +308,11 @@ def run_windows(baseline, manifest_digest, release, directory):
                for name in ("baseline", "candidate")):
             raise ValueError(f"Expected Windows Server {release} Qualys reports")
         (directory / "comparison.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-        return result
-    finally:
-        try:
-            if owned:
-                actual = subprocess.run(["docker", "volume", "inspect", "--format", label, binary_volume],
-                                        capture_output=True, text=True, check=True).stdout.strip()
-                if actual != owner:
-                    raise ValueError(f"CoMET volume {binary_volume} changed ownership")
-                subprocess.run(["docker", "volume", "rm", binary_volume], stdout=subprocess.DEVNULL, check=True)
-        finally:
-            subprocess.run(["docker", "volume", "rm", volume], stdout=subprocess.DEVNULL, check=True)
+    except BaseException:
+        cleanup_scan(volume, owned, primary_failed=True)
+        raise
+    cleanup_scan(volume, owned)
+    return result
 
 
 def run(baseline, producer_scan, directory):
@@ -299,17 +333,11 @@ def run(baseline, producer_scan, directory):
         if any("windows" in result[name]["report"]["OS"].lower() for name in ("baseline", "candidate")):
             raise ValueError("Expected Linux Qualys reports")
         (directory / "comparison.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-        return result
-    finally:
-        attached = subprocess.run(
-            ["docker", "ps", "--all", "--quiet", "--filter", f"volume={volume}"],
-            capture_output=True, text=True, check=True,
-        ).stdout.splitlines()
-        for container in (container.strip() for container in attached):
-            if container:
-                subprocess.run(["docker", "rm", "--force", container],
-                               stdout=subprocess.DEVNULL, check=True)
-        subprocess.run(["docker", "volume", "rm", volume], stdout=subprocess.DEVNULL, check=True)
+    except BaseException:
+        cleanup_scan(volume, primary_failed=True)
+        raise
+    cleanup_scan(volume)
+    return result
 
 
 def main():
