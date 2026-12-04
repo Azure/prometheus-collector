@@ -19,6 +19,7 @@
 !mdsd/envmdsd
 !build/linux/rpm-repos/
 !build/windows/scripts/setup.ps1
+!build/windows/scripts/Test-MicrosoftSignature.ps1
 **/.git
 **/.env
 **/.env.*
