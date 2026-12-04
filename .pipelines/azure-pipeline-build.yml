@@ -1727,25 +1727,21 @@ extends:
             .\build\windows\tests\Test-MicrosoftSignature.ps1
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/
           displayName: "Test: Microsoft signature verification guards"
-        - powershell: |
-            $ErrorActionPreference = "Stop"
-            Invoke-WebRequest -Uri "https://go.dev/dl/go$(GOLANG_VERSION).windows-amd64.zip" -OutFile "go.zip"
-            Expand-Archive -Path "go.zip" -DestinationPath "C:\" -Force
-            Write-Host "##vso[task.prependpath]C:\go\bin"
-            & "C:\go\bin\go.exe" version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
+        - task: GoTool@0
+          displayName: "Build: install Microsoft Go $(GOLANG_VERSION)"
+          inputs:
+            version: '$(GOLANG_VERSION)'
+            goDownloadUrl: 'https://aka.ms/golang/release/latest'
           retryCountOnTaskFailure: 3
         - powershell: |
             ./makefile_windows.ps1 -PROMETHEUS_VERSION $(PROMETHEUS_VERSION)
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/opentelemetry-collector-builder/
           displayName: "Build: build otelcollector and promconfigvalidator"
-        - powershell: |
-            $ErrorActionPreference = "Stop"
-            Invoke-WebRequest -Uri "https://go.dev/dl/go$(FLUENTBIT_GOLANG_VERSION).windows-amd64.zip" -OutFile "go-fluentbit.zip"
-            Expand-Archive -Path "go-fluentbit.zip" -DestinationPath "C:\go-fluentbit" -Force
-            Write-Host "##vso[task.prependpath]C:\go-fluentbit\go\bin"
-            & "C:\go-fluentbit\go\bin\go.exe" version
-          displayName: "Build: install fluent-bit golang $(FLUENTBIT_GOLANG_VERSION)"
+        - task: GoTool@0
+          displayName: "Build: install fluent-bit Microsoft Go $(FLUENTBIT_GOLANG_VERSION)"
+          inputs:
+            version: '$(FLUENTBIT_GOLANG_VERSION)'
+            goDownloadUrl: 'https://aka.ms/golang/release/latest'
           retryCountOnTaskFailure: 3
         - powershell: |
             ./makefile_windows.ps1
@@ -1907,25 +1903,21 @@ extends:
             .\build\windows\tests\Test-MicrosoftSignature.ps1
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/
           displayName: "Test: Microsoft signature verification guards"
-        - powershell: |
-            $ErrorActionPreference = "Stop"
-            Invoke-WebRequest -Uri "https://go.dev/dl/go$(GOLANG_VERSION).windows-amd64.zip" -OutFile "go.zip"
-            Expand-Archive -Path "go.zip" -DestinationPath "C:\" -Force
-            Write-Host "##vso[task.prependpath]C:\go\bin"
-            & "C:\go\bin\go.exe" version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
+        - task: GoTool@0
+          displayName: "Build: install Microsoft Go $(GOLANG_VERSION)"
+          inputs:
+            version: '$(GOLANG_VERSION)'
+            goDownloadUrl: 'https://aka.ms/golang/release/latest'
           retryCountOnTaskFailure: 3
         - powershell: |
             ./makefile_windows.ps1 -PROMETHEUS_VERSION $(PROMETHEUS_VERSION)
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/opentelemetry-collector-builder/
           displayName: "Build: build otelcollector and promconfigvalidator"
-        - powershell: |
-            $ErrorActionPreference = "Stop"
-            Invoke-WebRequest -Uri "https://go.dev/dl/go$(FLUENTBIT_GOLANG_VERSION).windows-amd64.zip" -OutFile "go-fluentbit.zip"
-            Expand-Archive -Path "go-fluentbit.zip" -DestinationPath "C:\go-fluentbit" -Force
-            Write-Host "##vso[task.prependpath]C:\go-fluentbit\go\bin"
-            & "C:\go-fluentbit\go\bin\go.exe" version
-          displayName: "Build: install fluent-bit golang $(FLUENTBIT_GOLANG_VERSION)"
+        - task: GoTool@0
+          displayName: "Build: install fluent-bit Microsoft Go $(FLUENTBIT_GOLANG_VERSION)"
+          inputs:
+            version: '$(FLUENTBIT_GOLANG_VERSION)'
+            goDownloadUrl: 'https://aka.ms/golang/release/latest'
           retryCountOnTaskFailure: 3
         - powershell: |
             ./makefile_windows.ps1
