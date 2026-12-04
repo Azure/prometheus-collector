@@ -201,3 +201,76 @@ func TestKSMArguments(t *testing.T) {
 		})
 	}
 }
+
+// kube-state-metrics' optional auth_filter (enabled through ksm-config) checks callers of its
+// metrics endpoints with TokenReview and SubjectAccessReview, so its ClusterRole must allow
+// creating both with the default chart values.
+func TestKSMClusterRoleAllowsAuthFilterReviews(t *testing.T) {
+	chart := t.TempDir()
+	if err := os.Mkdir(filepath.Join(chart, "templates"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"_ama-metrics-helpers.tpl", "_arc-extension-helpers.tpl", "ama-metrics-ksm-role.yaml"} {
+		data, err := os.ReadFile(filepath.Join(chartDirectory(), "templates", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(chart, "templates", name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(chart, "Chart.yaml"), []byte("apiVersion: v2\nname: chart-regression-tests\nversion: 0.1.0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defaults, err := os.ReadFile(filepath.Join(chartDirectory(), "values-template.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values map[string]interface{}
+	if err := yaml.Unmarshal(defaults, &values); err != nil {
+		t.Fatal(err)
+	}
+	values["AzureMonitorMetrics"].(map[string]interface{})["IncludeDependentCharts"] = false
+	data, err := yaml.Marshal(values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(chart, "values.yaml"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := exec.Command("helm", "template", "ama-metrics", chart, "--show-only", "templates/ama-metrics-ksm-role.yaml").CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm template: %v\n%s", err, rendered)
+	}
+	var role struct {
+		Kind  string `json:"kind"`
+		Rules []struct {
+			APIGroups []string `json:"apiGroups"`
+			Resources []string `json:"resources"`
+			Verbs     []string `json:"verbs"`
+		} `json:"rules"`
+	}
+	if err := yaml.Unmarshal(rendered, &role); err != nil {
+		t.Fatalf("decode ClusterRole: %v\n%s", err, rendered)
+	}
+	if role.Kind != "ClusterRole" {
+		t.Fatalf("unexpected kind %q\n%s", role.Kind, rendered)
+	}
+	for _, want := range []struct{ group, resource string }{
+		{"authentication.k8s.io", "tokenreviews"},
+		{"authorization.k8s.io", "subjectaccessreviews"},
+	} {
+		found := false
+		for _, rule := range role.Rules {
+			if slices.Contains(rule.APIGroups, want.group) && slices.Contains(rule.Resources, want.resource) {
+				found = true
+				if !slices.Equal(rule.Verbs, []string{"create"}) {
+					t.Errorf("%s/%s verbs = %q, want only create", want.group, want.resource, rule.Verbs)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("ClusterRole has no rule for %s/%s", want.group, want.resource)
+		}
+	}
+}
