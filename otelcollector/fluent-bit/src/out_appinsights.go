@@ -58,6 +58,7 @@ func FLBPluginInit(ctx unsafe.Pointer) int {
 	processAggregations.Run()
 
 	go PushMEProcessedAndReceivedCountToAppInsightsMetrics()
+	go pushExportFailureTraceSummaries()
 
 	return output.FLB_OK
 }
@@ -105,7 +106,13 @@ func FLBPluginFlush(data unsafe.Pointer, length C.int, tag *C.char) int {
 }
 
 // FLBPluginExit exits the plugin
+//
+//export FLBPluginExit
 func FLBPluginExit() int {
+	flushExportFailureTraceSummaries()
+	if TelemetryClient != nil {
+		TelemetryClient.Channel().Flush()
+	}
 	return output.FLB_OK
 }
 
