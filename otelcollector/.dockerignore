@@ -1,4 +1,4 @@
-# Shared context for Linux, Windows (legacy builder), CCP and config-reader images.
+# Fallback for direct builds; pipelines select the platform-specific filter.
 **
 !fluent-bit/
 !prometheus-ui/

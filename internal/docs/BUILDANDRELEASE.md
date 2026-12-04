@@ -5,9 +5,17 @@
 1. From the [otelcollector/opentelemetry-collector-builder](../opentelemetry-collector-builder/) directory, run `make`. For Windows, run `.\makefile_windows.ps1`.
 2. cd into the [otelcollector](../) directory and run:
 
+    Choose `linux` or `windows` and copy `build/<platform>/.dockerignore` to
+    the context root as `.dockerignore`, then build with that platform's Dockerfile:
+
+    ```powershell
+    Copy-Item .\build\<platform>\.dockerignore .\.dockerignore -Force
+    docker build -t <myregistry>/<myrepository>:<myimagetag> -f .\build\<platform>\Dockerfile .
     ```
-    docker build -t <myregistry>/<myrepository>:<myimagetag> -f .\build\{linux|windows}\Dockerfile .
-    ```
+
+    Copying the filter replaces the tracked root fallback and leaves a local
+    modification. On Linux, use `cp ./build/<platform>/.dockerignore ./.dockerignore`
+    and `-f ./build/<platform>/Dockerfile` instead.
 
     Example :
 
