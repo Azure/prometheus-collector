@@ -95,7 +95,11 @@ func (cp *ConfigProcessor) PopulateSettingValuesFromConfigMap(metricsConfigBySec
 	// skipping verification.
 	if settings, ok := metricsConfigBySection["prometheus-collector-settings"]; ok {
 		if value, ok := settings["kubelet_scrape_tls_verify"]; ok {
-			cp.KubeletScrapeTLSVerify = strings.ToLower(strings.TrimSpace(value)) == "true"
+			normalized := strings.ToLower(strings.TrimSpace(value))
+			cp.KubeletScrapeTLSVerify = normalized == "true"
+			if normalized != "true" && normalized != "false" && normalized != "" {
+				log.Printf("Configmap setting kubelet_scrape_tls_verify has unsupported value %q; expected true or false. Using false\n", value)
+			}
 			log.Printf("Configmap setting kubelet_scrape_tls_verify: %t\n", cp.KubeletScrapeTLSVerify)
 		}
 	}

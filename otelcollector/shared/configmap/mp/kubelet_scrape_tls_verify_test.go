@@ -3,6 +3,7 @@ package configmapsettings
 import (
 	"os"
 	"path/filepath"
+	"strings"
 
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
@@ -80,37 +81,196 @@ var _ = ginkgo.Describe("applyKubeletScrapeTLSVerify", func() {
 		})
 	})
 
-	read := func() string {
-		content, err := os.ReadFile(file)
+	const windowsHTTPJob = `scrape_configs:
+- job_name: windows-exporter
+  scheme: http
+  tls_config:
+    ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    insecure_skip_verify: true
+  bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+  kubernetes_sd_configs:
+  - role: node
+  relabel_configs:
+  - source_labels: [__address__]
+    regex: (.+?)(\:\d+)?
+    replacement: $$1:9182
+    target_label: __address__
+`
+
+	read := func(path string) string {
+		content, err := os.ReadFile(path)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		return string(content)
 	}
 
+	writeTemp := func(name, content string) string {
+		path := filepath.Join(ginkgo.GinkgoT().TempDir(), name)
+		gomega.Expect(os.WriteFile(path, []byte(content), 0644)).To(gomega.Succeed())
+		return path
+	}
+
 	ginkgo.It("leaves the default config unchanged when the setting is not enabled", func() {
 		os.Unsetenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY")
-		applyKubeletScrapeTLSVerify([]string{file})
-		gomega.Expect(read()).To(gomega.Equal(kubeletJob))
+		win := writeTemp("windowsexporterDefaultRsSimple.yml", windowsHTTPJob)
+		gomega.Expect(applyKubeletScrapeTLSVerify([]string{file}, []string{win})).To(gomega.BeEmpty())
+		gomega.Expect(read(file)).To(gomega.Equal(kubeletJob))
+		gomega.Expect(read(win)).To(gomega.Equal(windowsHTTPJob))
 	})
 
 	ginkgo.It("leaves the default config unchanged when the setting is false", func() {
 		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "false")
-		applyKubeletScrapeTLSVerify([]string{file})
-		gomega.Expect(read()).To(gomega.Equal(kubeletJob))
+		gomega.Expect(applyKubeletScrapeTLSVerify([]string{file}, nil)).To(gomega.BeEmpty())
+		gomega.Expect(read(file)).To(gomega.Equal(kubeletJob))
 	})
 
 	ginkgo.It("enables certificate verification and keeps the CA when the setting is true", func() {
 		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
-		applyKubeletScrapeTLSVerify([]string{file})
-		content := read()
+		gomega.Expect(applyKubeletScrapeTLSVerify([]string{file}, nil)).To(gomega.BeEmpty())
+		content := read(file)
 		gomega.Expect(content).To(gomega.ContainSubstring("insecure_skip_verify: false"))
 		gomega.Expect(content).NotTo(gomega.ContainSubstring("insecure_skip_verify: true"))
 		gomega.Expect(content).To(gomega.ContainSubstring("ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt"))
+		gomega.Expect(content).To(gomega.ContainSubstring("bearer_token_file:"))
 	})
 
-	ginkgo.It("skips files that do not exist without failing", func() {
+	ginkgo.It("handles case and whitespace variants of the skip-verify value", func() {
+		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
+		variant := writeTemp("kubeletDefaultRsSimple.yml", strings.Replace(kubeletJob, "insecure_skip_verify: true", "insecure_skip_verify:  True ", 1))
+		gomega.Expect(applyKubeletScrapeTLSVerify([]string{variant}, nil)).To(gomega.BeEmpty())
+		gomega.Expect(verifyKubeletScrapeHardened(read(variant), false)).To(gomega.Succeed())
+	})
+
+	ginkgo.It("removes the bearer token from plain-HTTP node jobs and leaves the rest of the job unchanged", func() {
+		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
+		win := writeTemp("windowsexporterDefaultRsSimple.yml", windowsHTTPJob)
+		gomega.Expect(applyKubeletScrapeTLSVerify(nil, []string{win})).To(gomega.BeEmpty())
+		content := read(win)
+		gomega.Expect(content).NotTo(gomega.ContainSubstring("bearer_token_file"))
+		gomega.Expect(content).To(gomega.ContainSubstring("scheme: http\n"))
+		gomega.Expect(content).To(gomega.ContainSubstring("replacement: $$1:9182"))
+		gomega.Expect(verifyKubeletScrapeHardened(content, true)).To(gomega.Succeed())
+	})
+
+	ginkgo.It("fails closed: reports files it cannot read and still hardens the others", func() {
 		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
 		missing := filepath.Join(ginkgo.GinkgoT().TempDir(), "missing.yml")
-		applyKubeletScrapeTLSVerify([]string{missing, file})
-		gomega.Expect(read()).To(gomega.ContainSubstring("insecure_skip_verify: false"))
+		unhardened := applyKubeletScrapeTLSVerify([]string{missing, file}, nil)
+		gomega.Expect(unhardened).To(gomega.Equal(map[string]bool{missing: true}))
+		gomega.Expect(read(file)).To(gomega.ContainSubstring("insecure_skip_verify: false"))
+	})
+
+	ginkgo.It("fails closed: reports files that do not parse and leaves them unwritten", func() {
+		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
+		broken := writeTemp("cadvisorDefaultDs.yml", "scrape_configs: [\n  insecure_skip_verify: true\n")
+		unhardened := applyKubeletScrapeTLSVerify([]string{broken}, nil)
+		gomega.Expect(unhardened).To(gomega.HaveKey(broken))
+		gomega.Expect(read(broken)).To(gomega.ContainSubstring("insecure_skip_verify: true"))
+	})
+
+	ginkgo.It("drops only the unhardened jobs from the default config list", func() {
+		configs := []string{kubeletDefaultFileDs, cadvisorDefaultFileDs, coreDNSDefaultFile}
+		gomega.Expect(dropUnhardenedConfigs(configs, map[string]bool{})).To(gomega.Equal(configs))
+		gomega.Expect(dropUnhardenedConfigs(configs, map[string]bool{cadvisorDefaultFileDs: true})).
+			To(gomega.Equal([]string{kubeletDefaultFileDs, coreDNSDefaultFile}))
+	})
+})
+
+var _ = ginkgo.Describe("kubelet_scrape_tls_verify scope over the shipped default scrape configs", func() {
+	// apiserverDefault.yml also skips verification with the bearer, but targets the kube-apiserver endpoint, which is
+	// managed by the platform rather than this collector; it is intentionally out of scope for this setting.
+	outOfScope := map[string]bool{apiserverDefaultFile: true}
+
+	read := func(path string) string {
+		content, err := os.ReadFile(path)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		return string(content)
+	}
+
+	ginkgo.It("covers exactly the kubelet/cAdvisor TLS jobs and the plain-HTTP Windows jobs", func() {
+		gomega.Expect(kubeletScrapeTLSFiles).To(gomega.ConsistOf(
+			kubeletDefaultFileRsSimple, kubeletDefaultFileRsAdvanced, kubeletDefaultFileDs,
+			kubeletDefaultFileRsAdvancedWindowsDaemonset, cadvisorDefaultFileRsSimple,
+			cadvisorDefaultFileRsAdvanced, cadvisorDefaultFileDs))
+		gomega.Expect(nodeHTTPBearerFiles).To(gomega.ConsistOf(windowsExporterDefaultRsSimpleFile, windowsKubeProxyDefaultFileRsSimpleFile))
+		gomega.Expect(kubeletScrapeTLSFiles).NotTo(gomega.ContainElement(apiserverDefaultFile))
+	})
+
+	ginkgo.It("hardens the shipped guarded jobs and leaves every other default scrape config unchanged", func() {
+		previous, had := os.LookupEnv("AZMON_KUBELET_SCRAPE_TLS_VERIFY")
+		ginkgo.DeferCleanup(func() {
+			if had {
+				os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", previous)
+			} else {
+				os.Unsetenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY")
+			}
+		})
+		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
+		dir := ginkgo.GinkgoT().TempDir()
+		entries, err := os.ReadDir(defaultPromConfigPathPrefix)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(entries).NotTo(gomega.BeEmpty())
+		guarded := map[string]bool{}
+		for _, f := range append(append([]string{}, kubeletScrapeTLSFiles...), nodeHTTPBearerFiles...) {
+			guarded[f] = true
+		}
+		var tlsCopies, bearerCopies []string
+		originals := map[string]string{}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			original := read(filepath.Join(defaultPromConfigPathPrefix, entry.Name()))
+			copyPath := filepath.Join(dir, entry.Name())
+			gomega.Expect(os.WriteFile(copyPath, []byte(original), 0644)).To(gomega.Succeed())
+			originals[copyPath] = original
+			for _, f := range kubeletScrapeTLSFiles {
+				if f == entry.Name() {
+					tlsCopies = append(tlsCopies, copyPath)
+				}
+			}
+			for _, f := range nodeHTTPBearerFiles {
+				if f == entry.Name() {
+					bearerCopies = append(bearerCopies, copyPath)
+				}
+			}
+		}
+		gomega.Expect(tlsCopies).To(gomega.HaveLen(len(kubeletScrapeTLSFiles)))
+		gomega.Expect(bearerCopies).To(gomega.HaveLen(len(nodeHTTPBearerFiles)))
+
+		gomega.Expect(applyKubeletScrapeTLSVerify(tlsCopies, bearerCopies)).To(gomega.BeEmpty())
+		for _, path := range tlsCopies {
+			content := read(path)
+			gomega.Expect(verifyKubeletScrapeHardened(content, false)).To(gomega.Succeed(), path)
+			gomega.Expect(strings.Count(content, "insecure_skip_verify: false")).To(gomega.Equal(1), path)
+			gomega.Expect(content).To(gomega.ContainSubstring("bearer_token_file:"), path)
+		}
+		for _, path := range bearerCopies {
+			gomega.Expect(verifyKubeletScrapeHardened(read(path), true)).To(gomega.Succeed(), path)
+		}
+		for path, original := range originals {
+			if !guarded[filepath.Base(path)] {
+				gomega.Expect(read(path)).To(gomega.Equal(original), path)
+			}
+		}
+	})
+
+	ginkgo.It("has no other default job that sends the bearer token without server verification", func() {
+		entries, err := os.ReadDir(defaultPromConfigPathPrefix)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		covered := append(append([]string{}, kubeletScrapeTLSFiles...), nodeHTTPBearerFiles...)
+		for _, entry := range entries {
+			name := entry.Name()
+			if entry.IsDir() || outOfScope[name] {
+				continue
+			}
+			content := read(filepath.Join(defaultPromConfigPathPrefix, name))
+			if !strings.Contains(content, "bearer_token_file") {
+				continue
+			}
+			if insecureSkipVerifyTrueRegex.MatchString(content) || strings.Contains(content, "scheme: http\n") {
+				gomega.Expect(covered).To(gomega.ContainElement(name),
+					"default job %s sends the bearer token without server verification but is not covered by kubelet_scrape_tls_verify", name)
+			}
+		}
 	})
 })

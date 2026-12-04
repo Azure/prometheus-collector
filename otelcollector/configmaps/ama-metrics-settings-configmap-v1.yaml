@@ -13,9 +13,12 @@ data:
     secrets_access_namespaces = ""
     # Set to true to drop ServiceMonitor/PodMonitor scrape configs that read local files (bearerTokenFile, ca/cert/key files)
     deny_fs_access_through_sms = false
-    # Set to true to verify the kubelet serving certificate (against the cluster CA) for the default kubelet and cadvisor scrape jobs.
-    # Requires kubelet serving certificates signed by the cluster CA (AKS kubelet serving certificate rotation); kubelet and cadvisor
-    # targets on nodes with self-signed kubelet serving certificates will fail to scrape (x509 error) when this is enabled.
+    # Set to true to verify the kubelet serving certificate (against the cluster CA) for the default kubelet and cadvisor scrape jobs,
+    # and to stop sending the collector token to the plain-HTTP windows-exporter and Windows kube-proxy jobs (those endpoints don't use it).
+    # Prerequisite: every node's kubelet serving certificate is signed by the cluster CA and includes the node IP. On AKS this is kubelet
+    # serving certificate rotation (node label kubernetes.azure.com/kubelet-serving-ca=cluster). On nodes without it (AKS pools that opted out,
+    # or Arc-enabled and other distributions whose kubelet self-signs) kubelet and cadvisor targets go down with an x509 error such as
+    # "doesn't contain any IP SANs"; set this back to false to restore them. A default job that cannot be hardened is not scraped.
     kubelet_scrape_tls_verify = false
   default-scrape-settings-enabled: |-
     kubelet = true
