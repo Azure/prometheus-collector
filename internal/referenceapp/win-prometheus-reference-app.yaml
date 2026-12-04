@@ -20,6 +20,8 @@ spec:
               cpu: 2
               memory: 2Gi
           env:
+            - name: BASIC_AUTH_PORT
+              value: "2115"
             - name: RUN_PERF_TEST
               value: "true"
             - name: SCRAPE_INTERVAL

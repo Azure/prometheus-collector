@@ -23,6 +23,8 @@ spec:
         - name: prometheus-reference-app-golang
           image: mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:7.5.0-main-11-11-2026-3e060365-ref-app-golang
           env:
+            - name: BASIC_AUTH_PORT
+              value: "2115"
             - name: RUN_PERF_TEST
               value: "false"
             - name: SCRAPE_INTERVAL
