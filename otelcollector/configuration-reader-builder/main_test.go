@@ -54,6 +54,24 @@ func TestTAHealthCheckNon200(t *testing.T) {
 	}
 }
 
+// TestHealthServeMuxServesOnlyHealthEndpoints verifies the :8081 listener keeps the
+// liveness probe paths and does not expose the /debug/* handlers that expvar and
+// net/http/pprof register on http.DefaultServeMux.
+func TestHealthServeMuxServesOnlyHealthEndpoints(t *testing.T) {
+	mux := newHealthServeMux()
+	for path, want := range map[string]string{
+		"/health":       "/health",
+		"/health-ta":    "/health-ta",
+		"/debug/vars":   "",
+		"/debug/pprof/": "",
+	} {
+		_, pattern := mux.Handler(httptest.NewRequest(http.MethodGet, path, nil))
+		if pattern != want {
+			t.Errorf("%s matched pattern %q, want %q", path, pattern, want)
+		}
+	}
+}
+
 func runUpdateTAConfig(t *testing.T, denyEnv string, httpsEnv string, httpsEnabled bool) string {
 	t.Helper()
 	dir := t.TempDir()

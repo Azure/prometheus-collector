@@ -85,9 +85,9 @@ const (
 )
 
 
-// Expose Prometheus metrics about the health of the agent
-func ExposePrometheusCollectorHealthMetrics() {
-
+// newPrometheusCollectorHealthMux serves only /metrics. A dedicated mux is used instead of
+// http.DefaultServeMux so debug handlers (expvar /debug/vars, pprof) are not exposed on the pod IP.
+func newPrometheusCollectorHealthMux() *http.ServeMux {
 	// A new registry excludes go_* and promhttp_* metrics for the endpoint
 	r := prometheus.NewRegistry()
 	r.MustRegister(timeseriesReceivedMetric)
@@ -96,8 +96,14 @@ func ExposePrometheusCollectorHealthMetrics() {
 	r.MustRegister(invalidCustomConfigMetric)
 	r.MustRegister(otelcolExportFailuresMetric)
 
-	handler := promhttp.HandlerFor(r, promhttp.HandlerOpts{})
-	http.Handle("/metrics", handler)
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(r, promhttp.HandlerOpts{}))
+	return mux
+}
+
+// Expose Prometheus metrics about the health of the agent
+func ExposePrometheusCollectorHealthMetrics() {
+	mux := newPrometheusCollectorHealthMux()
 
 	go func() {
 		TimeseriesVolumeTicker = time.NewTicker(time.Second * time.Duration(prometheusCollectorHealthInterval))
@@ -138,7 +144,7 @@ func ExposePrometheusCollectorHealthMetrics() {
 		}
 	}()
 
-	err := http.ListenAndServe(prometheusCollectorHealthPort, nil)
+	err := http.ListenAndServe(prometheusCollectorHealthPort, mux)
 	if err != nil {
 		Log("Error for Prometheus Collector Health endpoint: %s", err.Error())
 		exception := appinsights.NewExceptionTelemetry(err.Error())
