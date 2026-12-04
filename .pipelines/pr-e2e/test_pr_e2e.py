@@ -1491,6 +1491,10 @@ def test_candidate_workflow_rendering():
     assert step["container"]["image"] == image
     assert {"name": "EXPECTED_CLUSTER", "value": "cluster"} in step["container"]["env"]
     assert {"name": "GOTOOLCHAIN", "value": "local"} in step["container"]["env"]
+    assert {"name": "GOMODCACHE", "value": "/ama-e2e-gocache/mod"} in step["container"]["env"]
+    assert {"name": "ama-e2e-gocache", "mountPath": "/ama-e2e-gocache"} in step["container"]["volumeMounts"]
+    assert spec["pod"]["volumes"] == [{"name": "ama-e2e-gocache", "hostPath": {
+        "path": "/var/lib/ama-e2e-gocache", "type": "DirectoryOrCreate"}}]
     assert 'GOTOOLCHAIN="$(go env GOVERSION)"' not in step["shell"]
     assert "selected" in step["shell"] and "--junit-report=/data/reports/junit.xml" in step["shell"]
     assert "--fail-fast" not in step["shell"]

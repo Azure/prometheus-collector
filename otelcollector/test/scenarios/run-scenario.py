@@ -1486,7 +1486,17 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
             container["image"] = image
             container["workingDir"] = "/data/repo/otelcollector/test/ginkgo-e2e/" + suite[2:]
             env = container.setdefault("env", [])
-            values = {"GOTOOLCHAIN": "local", "GOFLAGS": "-mod=readonly"}
+            # Node-local Go caches skip ~4 min of module download and compile per execution;
+            # the cache is trusted across runs on these dedicated clusters. ponytail: unbounded; prune if disk fills.
+            values = {"GOTOOLCHAIN": "local", "GOFLAGS": "-mod=readonly",
+                      "GOMODCACHE": "/ama-e2e-gocache/mod", "GOCACHE": "/ama-e2e-gocache/build"}
+            container["volumeMounts"] = [mount for mount in container.get("volumeMounts", [])
+                                         if mount["name"] != "ama-e2e-gocache"]
+            container["volumeMounts"].append({"name": "ama-e2e-gocache", "mountPath": "/ama-e2e-gocache"})
+            volumes = spec["pod"].setdefault("volumes", [])
+            if not any(volume["name"] == "ama-e2e-gocache" for volume in volumes):
+                volumes.append({"name": "ama-e2e-gocache",
+                                "hostPath": {"path": "/var/lib/ama-e2e-gocache", "type": "DirectoryOrCreate"}})
             if suite == "./operator":
                 values["EXPECT_OPERATOR_HTTPS"] = "true"
             if suite == "./querymetrics":
