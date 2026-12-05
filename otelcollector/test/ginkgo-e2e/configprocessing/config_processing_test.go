@@ -43,21 +43,21 @@ var _ = DescribeTable("The containers should be running",
  */
 var _ = DescribeTable("otelcollector is running",
 	func(namespace, labelName, labelValue, containerName string, processes []string) {
-		err := utils.CheckAllProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
-		Expect(err).NotTo(HaveOccurred())
+		// Run 134550: Linux launches otelcollector ~40s after container start (token wait, MDSD, ME).
+		Eventually(func() error {
+			return utils.CheckAllProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
+		}, 5*time.Minute, 15*time.Second).Should(Succeed())
 	},
 	Entry("when checking the ama-metrics replica pod(s)", "kube-system", "rsName", "ama-metrics", "prometheus-collector",
 		[]string{
 			"otelcollector",
 		}, Label(utils.ConfigProcessingCommon),
-		FlakeAttempts(3),
 	),
 	Entry("when checking the ama-metrics-node daemonset pods", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector",
 		[]string{
 			"otelcollector",
 		},
 		Label(utils.ConfigProcessingCommon),
-		FlakeAttempts(3),
 	),
 )
 

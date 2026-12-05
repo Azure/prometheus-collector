@@ -1,0 +1,6 @@
+{
+  "kubernetesVersion": "1.36.5",
+  "autoUpgradeProfile": {
+    "upgradeChannel": "stable"
+  }
+}
