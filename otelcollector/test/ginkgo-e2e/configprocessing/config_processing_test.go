@@ -66,15 +66,16 @@ var _ = DescribeTable("otelcollector is running",
  */
 var _ = DescribeTable("otelcollector is running",
 	func(namespace, labelName, labelValue, containerName string, processes []string) {
-		err := utils.CheckAllWindowsProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
-		Expect(err).NotTo(HaveOccurred())
+		// Run 134526: the harness's win-node rollout can finish before Windows has launched otelcollector.
+		Eventually(func() error {
+			return utils.CheckAllWindowsProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
+		}, 5*time.Minute, 15*time.Second).Should(Succeed())
 	},
 	Entry("when checking the ama-metrics-win-node daemonset pods", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector",
 		[]string{
 			"otelcollector",
 		},
 		Label(utils.ConfigProcessingCommon),
-		FlakeAttempts(3),
 	),
 )
 
