@@ -1,6 +1,9 @@
 package shared
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestValidatePrometheusConfigProviders(t *testing.T) {
 	tests := []struct {
@@ -93,5 +96,50 @@ func TestValidatePrometheusConfigProviders(t *testing.T) {
 				t.Fatalf("ValidatePrometheusConfigProviders() error = %v, want error %t", err, test.want)
 			}
 		})
+	}
+}
+
+func TestPrometheusConfigRefUsage(t *testing.T) {
+	const config = `
+global:
+  query_log_file: /tmp/query.log
+scrape_config_files: [/etc/extra/*.yml]
+scrape_configs:
+- job_name: files
+  bearer_token_file: /var/run/secrets/token
+  basic_auth:
+    password_file: /etc/password
+  tls_config:
+    cert_file: /etc/cert.pem
+  http_headers:
+    X-Token:
+      files: [/etc/header]
+  file_sd_configs:
+  - files: [/etc/targets.json]
+- job_name: providers
+  static_configs:
+  - targets: ["${env:SECRET}", "$${file:/escaped}"]
+  relabel_configs:
+  - replacement: "$1-${env:NODE_NAME}-${env:NODE_IP}"
+  - replacement: "${file:/etc/secret}"
+`
+	fields, providers, err := PrometheusConfigRefUsage(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFields := "bearer_token_file,cert_file,file_sd_configs,files,password_file,query_log_file,scrape_config_files"
+	if got := strings.Join(fields, ","); got != wantFields {
+		t.Errorf("fileFields = %q, want %q", got, wantFields)
+	}
+	if got := strings.Join(providers, ","); got != "env,file" {
+		t.Errorf("providers = %q, want %q", got, "env,file")
+	}
+
+	fields, providers, err = PrometheusConfigRefUsage("scrape_configs:\n- job_name: clean\n  relabel_configs:\n  - replacement: $1-${env:NODE_NAME}\n")
+	if err != nil || len(fields) != 0 || len(providers) != 0 {
+		t.Errorf("clean config = %v, %v, %v; want no usage", fields, providers, err)
+	}
+	if _, _, err := PrometheusConfigRefUsage("scrape_configs: ["); err == nil {
+		t.Error("invalid config: want error")
 	}
 }

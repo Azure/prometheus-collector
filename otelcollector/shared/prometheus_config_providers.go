@@ -2,7 +2,10 @@ package shared
 
 import (
 	"fmt"
+	"sort"
 	"strings"
+
+	"gopkg.in/yaml.v2"
 )
 
 const RestrictPrometheusConfigProvidersEnv = "AZMON_RESTRICT_PROMETHEUS_CONFIG_PROVIDERS"
@@ -51,7 +54,48 @@ func checkPrometheusReceivers(value any) error {
 	return nil
 }
 
+// PrometheusConfigRefUsage reports, for telemetry, the names of fields in a custom Prometheus
+// config that read collector files and the ${file:}/${env:} providers it references.
+// Only field and provider names are returned, never paths or values.
+func PrometheusConfigRefUsage(promConfigYAML string) (fileFields, providers []string, err error) {
+	var config map[interface{}]interface{}
+	if err := yaml.Unmarshal([]byte(promConfigYAML), &config); err != nil {
+		return nil, nil, fmt.Errorf("parsing prometheus config: %w", err)
+	}
+	fields := map[string]bool{}
+	for _, ref := range credentialFileRefs(config) {
+		fields[ref[strings.LastIndex(ref, ".")+1:]] = true
+	}
+	if config["scrape_config_files"] != nil {
+		fields["scrape_config_files"] = true
+	}
+	if jobs, ok := config["scrape_configs"].([]interface{}); ok {
+		for _, job := range jobs {
+			if values, ok := job.(map[interface{}]interface{}); ok && values["file_sd_configs"] != nil {
+				fields["file_sd_configs"] = true
+			}
+		}
+	}
+	return sortedKeys(fields), sortedKeys(providerReferences(config, true, map[string]bool{})), nil
+}
+
+func sortedKeys(set map[string]bool) []string {
+	keys := make([]string, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
 func checkProviderReferences(value any, allowNodeEnv bool) error {
+	if len(providerReferences(value, allowNodeEnv, map[string]bool{})) > 0 {
+		return fmt.Errorf("tenant Prometheus configuration may not use file or env providers")
+	}
+	return nil
+}
+
+func providerReferences(value any, allowNodeEnv bool, refs map[string]bool) map[string]bool {
 	switch node := value.(type) {
 	case string:
 		for offset := 0; offset < len(node); {
@@ -81,30 +125,24 @@ func checkProviderReferences(value any, allowNodeEnv bool) error {
 					offset = close + 1
 					continue
 				}
-				return fmt.Errorf("tenant Prometheus configuration may not use file or env providers")
+				refs[provider] = true
 			}
 			offset = close + 1
 		}
 	case map[string]any:
 		for _, child := range node {
-			if err := checkProviderReferences(child, allowNodeEnv); err != nil {
-				return err
-			}
+			providerReferences(child, allowNodeEnv, refs)
 		}
 	case map[interface{}]interface{}:
 		for _, child := range node {
-			if err := checkProviderReferences(child, allowNodeEnv); err != nil {
-				return err
-			}
+			providerReferences(child, allowNodeEnv, refs)
 		}
 	case []any:
 		for _, child := range node {
-			if err := checkProviderReferences(child, allowNodeEnv); err != nil {
-				return err
-			}
+			providerReferences(child, allowNodeEnv, refs)
 		}
 	}
-	return nil
+	return refs
 }
 
 func stringMap(value any) (map[string]any, bool) {

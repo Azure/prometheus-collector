@@ -1645,6 +1645,7 @@ func prometheusConfigMerger(operatorEnabled bool) {
 	prometheusConfigMap := parseConfigMap()
 
 	if len(prometheusConfigMap) > 0 {
+		setCustomConfigRefTelemetry(prometheusConfigMap)
 		modifiedPrometheusConfigString := setGlobalScrapeConfigInDefaultFilesIfExists(prometheusConfigMap)
 		writeDefaultScrapeTargetsFile(operatorEnabled)
 		// Set label limits for every custom scrape job, before merging the default & custom config
@@ -1674,4 +1675,15 @@ func dropScrapeConfigsWithFileAccess(prometheusConfigString string) string {
 		shared.EchoError(fmt.Sprintf("Dropping custom Prometheus config %s: deny_arbitrary_fs_access is enabled and it reads files from the collector filesystem. Supply credentials inline instead.", item))
 	}
 	return filtered
+}
+
+// Reported whether or not the restrictions are enabled, to decide whether they can default on.
+// Invalid config is already reported through AZMON_INVALID_CUSTOM_PROMETHEUS_CONFIG.
+func setCustomConfigRefTelemetry(prometheusConfigString string) {
+	fileFields, providers, err := shared.PrometheusConfigRefUsage(prometheusConfigString)
+	if err != nil {
+		return
+	}
+	shared.SetEnvAndSourceBashrcOrPowershell("AZMON_CUSTOM_CONFIG_FILE_REF_FIELDS", strings.Join(fileFields, ","), true)
+	shared.SetEnvAndSourceBashrcOrPowershell("AZMON_CUSTOM_CONFIG_PROVIDER_REFS", strings.Join(providers, ","), true)
 }
