@@ -142,8 +142,10 @@ var _ = DescribeTable("The container logs should not contain errors",
  */
 var _ = DescribeTable("MINIMAL_INGESTION_PROFILE should be true in logs",
 	func(namespace string, controllerLabelName string, controllerLabelValue string) {
-		err := utils.CheckMinimalIngestionProfileTrue(K8sClient, namespace, controllerLabelName, controllerLabelValue)
-		Expect(err).NotTo(HaveOccurred())
+		// Run 134576: settle polling returned before the restarted Windows collector logged its settings.
+		Eventually(func() error {
+			return utils.CheckMinimalIngestionProfileTrue(K8sClient, namespace, controllerLabelName, controllerLabelValue)
+		}, 5*time.Minute, 15*time.Second).Should(Succeed())
 	},
 	// No configmaps scenario
 	Entry("rs pod (no configmaps)", "kube-system", "rsName", "ama-metrics", Label(utils.ConfigProcessingCommonNoConfigMaps)),
@@ -165,8 +167,9 @@ var _ = DescribeTable("MINIMAL_INGESTION_PROFILE should be true in logs",
  */
 var _ = DescribeTable("MINIMAL_INGESTION_PROFILE should be false in logs",
 	func(namespace string, controllerLabelName string, controllerLabelValue string) {
-		err := utils.CheckMinimalIngestionProfileFalse(K8sClient, namespace, controllerLabelName, controllerLabelValue)
-		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() error {
+			return utils.CheckMinimalIngestionProfileFalse(K8sClient, namespace, controllerLabelName, controllerLabelValue)
+		}, 5*time.Minute, 15*time.Second).Should(Succeed())
 	},
 	Entry("rs pod (mip false)", "kube-system", "rsName", "ama-metrics", Label(utils.ConfigProcessingMipFalse)),
 	Entry("linux ds pod (mip false)", "kube-system", "dsName", "ama-metrics-node", Label(utils.ConfigProcessingMipFalse)),
