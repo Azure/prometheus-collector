@@ -8,7 +8,9 @@ config-tests is not involved. The template's `scenarios` parameter lists the
 stage IDs and must match the runnable rows in `matrix.json`.
 For an isolated proxy or default check, queue with `proxyOnly: true` or
 `defaultOnly: true` respectively and skip `VulnerabilityScan` and
-`ScenarioApproval`. These do not satisfy full-matrix acceptance; the aggregate
+`ScenarioApproval`. `defaultOnly` runs `default` and `acns`, because default's
+settings variants are sharded onto the ACNS cluster (`excludeSettingsVariants` in
+`matrix.json`). These do not satisfy full-matrix acceptance; the aggregate
 still requires every runnable scenario. If both are true, proxy takes precedence.
 
 ## Layout

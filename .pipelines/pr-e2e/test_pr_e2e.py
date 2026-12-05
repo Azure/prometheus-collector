@@ -1515,6 +1515,25 @@ def test_candidate_workflow_rendering():
         raise AssertionError("A missing TestWorkflow was accepted")
 
 
+def test_settings_shard_excludes_only_variants_run_elsewhere():
+    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
+    module = runpy.run_path(str(script))
+    variants, _ = module["catalog"](script.parent / "settings")
+    matrix = json.loads((script.parent / "matrix.json").read_text())
+    rows = {row["id"]: row for row in matrix["scenarios"]}
+    module["validate_matrix"](matrix, variants)
+    default = module["scenario_settings"](rows["default"], variants)
+    assert set(rows["default"]["excludeSettingsVariants"]).isdisjoint(default)
+    assert set(rows["default"]["excludeSettingsVariants"]) <= set(rows["acns"]["settingsVariants"])
+    rows["acns"]["settingsVariants"] = []
+    try:
+        module["validate_matrix"](matrix, variants)
+    except ValueError as failure:
+        assert "runs in no other scenario" in str(failure)
+    else:
+        raise AssertionError("A sharded settings variant was dropped from every scenario")
+
+
 def test_mip_false_settings_selects_configprocessing_workflow():
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     select = runpy.run_path(str(script))["settings_workflow"]
@@ -3042,7 +3061,7 @@ def test_isolated_scenario_selection_keeps_full_matrix_validation():
     assert template_call["parameters"]["defaultOnly"] == "${{ parameters.defaultOnly }}"
     stages = (Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml").read_text(encoding="utf-8")
     assert stages.count("each scenario in split(iif(parameters.proxyOnly, 'proxy', "
-                        "iif(parameters.defaultOnly, 'default', parameters.scenarios)), ',')") == 3
+                        "iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',')") == 3
     assert "scenarios: ${{ parameters.scenarios }}" in stages
 
 

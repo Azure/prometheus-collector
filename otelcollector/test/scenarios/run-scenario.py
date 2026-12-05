@@ -83,8 +83,12 @@ def compatible(scenario, variant):
 
 def scenario_settings(scenario, variants):
     selected = scenario["settingsVariants"]
+    excluded = scenario.get("excludeSettingsVariants", [])
     if selected == ["*"]:
-        return [name for name, variant in variants.items() if compatible(scenario, variant)]
+        return [name for name, variant in variants.items()
+                if compatible(scenario, variant) and name not in excluded]
+    if excluded:
+        raise ValueError(f"{scenario['id']}: excludeSettingsVariants requires the wildcard selector")
     if "*" in selected:
         raise ValueError(f"{scenario['id']}: wildcard must be the only settings selector")
     return selected
@@ -178,6 +182,12 @@ def validate_matrix(document, variants, check_paths=True):
             if name not in variants or not compatible(row, variants[name]):
                 raise ValueError(f"{row['id']}: incompatible or absent settings variant {name}")
             label_filter(row, variants[name])
+    # A wildcard exclusion shards variants to another cluster; it must not drop coverage.
+    for row in document["scenarios"]:
+        for name in row.get("excludeSettingsVariants", []):
+            if not any(name in other["settingsVariants"] for other in document["scenarios"]
+                       if other is not row and not other.get("blockedReason")):
+                raise ValueError(f"{row['id']}: excluded settings variant {name} runs in no other scenario")
     return document
 
 

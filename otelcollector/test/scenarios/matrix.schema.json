@@ -65,6 +65,7 @@
               {"$ref": "#/$defs/settingsNames"}
             ]
           },
+          "excludeSettingsVariants": {"$ref": "#/$defs/settingsNames"},
           "platforms": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["linux", "windows"]}},
           "ginkgoLabels": {"$ref": "#/$defs/names"},
           "tier": {"enum": ["pr", "nightly", "weekly"]},

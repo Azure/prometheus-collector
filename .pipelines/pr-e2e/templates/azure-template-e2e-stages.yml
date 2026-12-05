@@ -199,7 +199,7 @@ stages:
         SCAN_PUBLICATION: $(windowsPublication)
         SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 
-- ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default', parameters.scenarios)), ',') }}:
+- ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',') }}:
   - stage: Scenario_${{ replace(scenario, '-', '_') }}
     displayName: Scenario ${{ scenario }}
     lockBehavior: sequential
@@ -277,7 +277,7 @@ stages:
   - Build
   - TestRunnerImage
   - VulnerabilityScan
-  - ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default', parameters.scenarios)), ',') }}:
+  - ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',') }}:
     - Scenario_${{ replace(scenario, '-', '_') }}
   condition: and(succeeded(), eq(variables.IS_SRE_BRANCH, true))
   jobs:
@@ -287,7 +287,7 @@ stages:
       SCAN_ARTIFACT_LINUX: $[ stageDependencies.VulnerabilityScan.Scan.outputs['scanIdentity.artifact'] ]
       SCAN_ARTIFACT_WS2019: $[ stageDependencies.VulnerabilityScan.WindowsQualys.outputs['WS2019.scanIdentity.artifact'] ]
       SCAN_ARTIFACT_WS2022: $[ stageDependencies.VulnerabilityScan.WindowsQualys.outputs['WS2022.scanIdentity.artifact'] ]
-      ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default', parameters.scenarios)), ',') }}:
+      ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',') }}:
         EXPECTED_ATTEMPT_${{ replace(scenario, '-', '_') }}: $[ stageDependencies.Scenario_${{ replace(scenario, '-', '_') }}.ScenarioTestkube.outputs['scenarioIdentity.attempt'] ]
     pool:
       name: Azure-Pipelines-CI-Test-EO
