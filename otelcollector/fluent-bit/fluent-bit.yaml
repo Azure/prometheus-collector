@@ -110,7 +110,8 @@ pipeline:
       port: ${FLUENT_BIT_OPERATOR_TARGETS_PROMETHEUS_PORT}
       tag: prometheus.metrics.targetallocator
       metrics_path: /metrics
-      scrape_interval: 1m
+      # Diagnostic snapshots only; this does not change target discovery or customer scraping.
+      scrape_interval: 5m
       processors:
         metrics:
           - name: metrics_selector
