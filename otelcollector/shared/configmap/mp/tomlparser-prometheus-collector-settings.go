@@ -90,6 +90,20 @@ func (cp *ConfigProcessor) PopulateSettingValuesFromConfigMap(metricsConfigBySec
 		}
 	}
 
+	// Populate kubelet/cAdvisor scrape TLS verification (opt-in). When enabled, the default kubelet and
+	// cAdvisor scrape jobs verify the kubelet serving certificate against the cluster CA instead of
+	// skipping verification.
+	if settings, ok := metricsConfigBySection["prometheus-collector-settings"]; ok {
+		if value, ok := settings["kubelet_scrape_tls_verify"]; ok {
+			normalized := strings.ToLower(strings.TrimSpace(value))
+			cp.KubeletScrapeTLSVerify = normalized == "true"
+			if normalized != "true" && normalized != "false" && normalized != "" {
+				log.Printf("Configmap setting kubelet_scrape_tls_verify has unsupported value %q; expected true or false. Using false\n", value)
+			}
+			log.Printf("Configmap setting kubelet_scrape_tls_verify: %t\n", cp.KubeletScrapeTLSVerify)
+		}
+	}
+
 	if operatorHttpsEnabled := os.Getenv("OPERATOR_TARGETS_HTTPS_ENABLED"); operatorHttpsEnabled != "" && strings.ToLower(operatorHttpsEnabled) == "true" {
 		cp.TargetallocatorHttpsEnabledChartSetting = true
 		cp.TargetallocatorHttpsEnabled = true
@@ -130,6 +144,9 @@ func (fcw *FileConfigWriter) WriteConfigToFile(filename string, configParser *Co
 	}
 	if configParser.DenyFSAccessThroughSMs {
 		file.WriteString("AZMON_DENY_FS_ACCESS_THROUGH_SMS=true\n")
+	}
+	if configParser.KubeletScrapeTLSVerify {
+		file.WriteString("AZMON_KUBELET_SCRAPE_TLS_VERIFY=true\n")
 	}
 	return nil
 }
