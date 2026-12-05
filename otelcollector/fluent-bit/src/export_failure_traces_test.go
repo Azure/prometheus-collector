@@ -136,6 +136,40 @@ func TestExportFailureTraceOverflowPreservesLogs(t *testing.T) {
 	}
 }
 
+func TestExportFailureTraceMissingIdentityPassesThrough(t *testing.T) {
+	for _, field := range []string{"filepath", "otelcol.component.id", "otelcol.signal", "caller"} {
+		for _, value := range []string{"missing", "", " \t"} {
+			t.Run(field+"/"+value, func(t *testing.T) {
+				var record map[string]string
+				if err := json.Unmarshal([]byte(exportFailureMessage(t, "otlp", "connection refused")), &record); err != nil {
+					t.Fatal(err)
+				}
+				source := "pod.log"
+				if field == "filepath" {
+					source = value
+					if value == "missing" {
+						source = ""
+					}
+				} else if value == "missing" {
+					delete(record, field)
+				} else {
+					record[field] = value
+				}
+				message, err := json.Marshal(record)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var a exportFailureTraceAggregator
+				for i := 0; i < 2; i++ {
+					if trace, handled := a.track(string(message), source, appinsights.Information, time.Now()); handled || trace != nil {
+						t.Fatal("incomplete identity did not pass through")
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestExportFailureTraceConcurrentFlush(t *testing.T) {
 	var a exportFailureTraceAggregator
 	message := exportFailureMessage(t, "otlp", "connection refused")

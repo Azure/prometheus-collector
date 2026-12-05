@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"strings"
@@ -58,6 +59,10 @@ func (a *exportFailureTraceAggregator) track(message, source string, severity co
 	}
 	if record.Signal == "" {
 		record.Signal = record.DataType
+	}
+	if strings.TrimSpace(source) == "" || strings.TrimSpace(record.Exporter) == "" ||
+		strings.TrimSpace(record.Signal) == "" || strings.TrimSpace(record.Caller) == "" {
+		return nil, false
 	}
 	key := exportFailureTraceKey{source, record.Exporter, record.Signal, record.Caller, record.Message, kind, severity}
 
@@ -134,10 +139,10 @@ func flushExportFailureTraceSummaries() {
 	}
 }
 
-func pushExportFailureTraceSummaries() {
+func pushExportFailureTraceSummaries(ctx context.Context) {
 	ticker := time.NewTicker(exportFailureTraceInterval)
 	defer ticker.Stop()
-	for range ticker.C {
+	for waitForTelemetryTick(ctx, ticker.C) {
 		flushExportFailureTraceSummaries()
 	}
 }
