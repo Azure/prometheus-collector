@@ -3,6 +3,7 @@ package utils_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -173,9 +174,14 @@ func TestWaitForCollectorsSettledWithoutFollowOnRestart(t *testing.T) {
 				})
 			}
 			var windowsRestarting atomic.Bool
+			var restarts atomic.Int32
+			restarts.Store(20)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				podStatuses := statuses
+				podStatuses := slices.Clone(statuses)
+				for i := range podStatuses {
+					podStatuses[i].ContainerID = fmt.Sprintf("containerd://%s-%d", podStatuses[i].Name, restarts.Load())
+				}
 				if windowsRestarting.Load() && strings.Contains(r.URL.Query().Get("labelSelector"), "dsName") {
 					podStatuses = []corev1.ContainerStatus{{Name: "prometheus-collector"}}
 				}
@@ -209,8 +215,27 @@ func TestWaitForCollectorsSettledWithoutFollowOnRestart(t *testing.T) {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			previous := utils.K8sClient
 			utils.K8sClient = client
-			defer func() { utils.K8sClient = previous }()
+			previousPending, previousPoll := utils.PendingReload, utils.SettlePoll
+			var pendingChecks atomic.Int32
+			utils.PendingReload = func(pod corev1.Pod, container string, windows bool) error {
+				if container == "targetallocator" {
+					return fmt.Errorf("non-reloading containers must not be probed")
+				}
+				if pendingChecks.Add(1) == 1 {
+					return fmt.Errorf("pending config-change restart")
+				}
+				if restarts.Load() > 0 {
+					restarts.Add(-1)
+				}
+				return nil
+			}
+			utils.SettlePoll = 10 * time.Millisecond
+			defer func() {
+				utils.K8sClient, utils.PendingReload, utils.SettlePoll = previous, previousPending, previousPoll
+			}()
 			utils.WaitForCollectorsSettled(since)
+			gomega.Expect(pendingChecks.Load()).To(gomega.BeNumerically(">", 1), "a pending restart must block settling")
+			gomega.Expect(restarts.Load()).To(gomega.BeZero(), "settling must wait until container IDs stop changing")
 			utils.ReplaceSettings(map[string]string{"config-version": "changed"})
 			utils.WaitForCollectorsSettled(time.Time{})
 			windowsRestarting.Store(true)
@@ -232,23 +257,19 @@ func TestCollectorSettleGuard(t *testing.T) {
 			}}},
 		}
 	}
-	quiet := utils.CollectorSettleQuietPeriod
-	if err := utils.ValidateContainerSettled(podStartedAt(since.Add(time.Minute), true), "prometheus-collector", since, now, quiet); err != nil {
-		t.Fatalf("a collector reloaded after the change and quiet for 4m must be settled: %v", err)
+	if _, err := utils.ValidateContainerSettled(podStartedAt(since.Add(time.Minute), true), "prometheus-collector", since); err != nil {
+		t.Fatalf("a collector reloaded after the change must be settled: %v", err)
 	}
-	if err := utils.ValidateContainerSettled(podStartedAt(now.Add(-time.Minute), true), "prometheus-collector", since, now, quiet); err == nil {
-		t.Fatal("a collector that restarted within the quiet period (follow-on liveness restart) must not be settled")
-	}
-	if err := utils.ValidateContainerSettled(podStartedAt(since.Add(-time.Minute), true), "prometheus-collector", since, now, quiet); err == nil {
+	if _, err := utils.ValidateContainerSettled(podStartedAt(since.Add(-time.Minute), true), "prometheus-collector", since); err == nil {
 		t.Fatal("a collector that has not reloaded since the settings change must not be settled")
 	}
-	if err := utils.ValidateContainerSettled(podStartedAt(since.Add(-time.Minute), true), "prometheus-collector", time.Time{}, now, quiet); err != nil {
-		t.Fatalf("without a settings change only the quiet period applies: %v", err)
+	if _, err := utils.ValidateContainerSettled(podStartedAt(since.Add(-time.Minute), true), "prometheus-collector", time.Time{}); err != nil {
+		t.Fatalf("without a settings change a ready collector is settled: %v", err)
 	}
-	if err := utils.ValidateContainerSettled(podStartedAt(since.Add(time.Minute), false), "prometheus-collector", since, now, quiet); err == nil {
+	if _, err := utils.ValidateContainerSettled(podStartedAt(since.Add(time.Minute), false), "prometheus-collector", since); err == nil {
 		t.Fatal("an unready collector must not be settled")
 	}
-	if err := utils.ValidateContainerSettled(podStartedAt(since.Add(time.Minute), true), "config-reader", since, now, quiet); err == nil {
+	if _, err := utils.ValidateContainerSettled(podStartedAt(since.Add(time.Minute), true), "config-reader", since); err == nil {
 		t.Fatal("a missing container status must not be settled")
 	}
 }

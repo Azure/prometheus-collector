@@ -147,29 +147,6 @@
       ]
     },
     {
-      "id": "all-targets-disabled",
-      "workflow": "testkube-config-test-all-targets-disabled-crs.yaml",
-      "description": "Existing ConfigTests all-targets-disabled scenario.",
-      "platforms": [
-        "linux",
-        "windows"
-      ],
-      "requires": {
-        "clusterFeatures": [
-          "windows"
-        ]
-      },
-      "configmaps": [
-        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-all-targets-disabled.yaml"
-      ],
-      "customResources": [],
-      "ginkgoLabels": [
-        "config-processing-common",
-        "config-processing-common-with-config-maps",
-        "config-processing-all-targets-disabled"
-      ]
-    },
-    {
       "id": "mip-false",
       "workflow": "testkube-config-test-mip-false-crs.yaml",
       "description": "Existing ConfigTests minimal-ingestion-profile false scenario.",
@@ -189,76 +166,6 @@
       "ginkgoLabels": [
         "config-processing-common",
         "config-processing-mip-false"
-      ]
-    },
-    {
-      "id": "all-targets-enabled",
-      "workflow": "testkube-config-test-all-targets-enabled-crs.yaml",
-      "description": "Existing ConfigTests all target jobs enabled; asserts generated jobs, not availability of every optional exporter.",
-      "platforms": [
-        "linux",
-        "windows"
-      ],
-      "requires": {
-        "clusterFeatures": [
-          "windows"
-        ]
-      },
-      "configmaps": [
-        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-all-targets-enabled.yaml"
-      ],
-      "customResources": [],
-      "ginkgoLabels": [
-        "config-processing-common",
-        "config-processing-common-with-config-maps",
-        "config-processing-all-targets-enabled"
-      ]
-    },
-    {
-      "id": "custom-scrape",
-      "workflow": "testkube-config-test-only-custom-configmap-crs.yaml",
-      "description": "Existing ConfigTests replica custom scrape configuration with supported relabel actions.",
-      "platforms": [
-        "linux",
-        "windows"
-      ],
-      "requires": {
-        "clusterFeatures": [
-          "windows"
-        ]
-      },
-      "configmaps": [
-        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on.yaml",
-        "../../../test-cluster-yamls/configmaps/custom-config-map/ama-metrics-prometheus-config-configmap-all-actions.yaml"
-      ],
-      "customResources": [],
-      "ginkgoLabels": [
-        "config-processing-common",
-        "config-processing-common-with-config-maps",
-        "config-processing-only-config-map-all-actions"
-      ]
-    },
-    {
-      "id": "invalid-config",
-      "workflow": "testkube-config-test-settings-error-crs.yaml",
-      "description": "Existing ConfigTests invalid settings fallback, retaining the existing workflow's common checks. Does not add an error-log assertion.",
-      "platforms": [
-        "linux",
-        "windows"
-      ],
-      "requires": {
-        "clusterFeatures": [
-          "windows"
-        ]
-      },
-      "configmaps": [
-        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-error.yaml"
-      ],
-      "customResources": [],
-      "ginkgoLabels": [
-        "config-processing-common",
-        "config-processing-common-with-config-maps",
-        "config-processing-settings-error"
       ]
     },
     {
@@ -381,76 +288,6 @@
       ]
     },
     {
-      "id": "rs-targets-enabled",
-      "workflow": "testkube-config-test-all-rs-targets-enabled-crs.yaml",
-      "description": "Existing ConfigTests all-rs-targets-enabled scenario; reuses its exact workflow labels and fixtures.",
-      "platforms": [
-        "linux",
-        "windows"
-      ],
-      "requires": {
-        "clusterFeatures": [
-          "windows"
-        ]
-      },
-      "configmaps": [
-        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-rs-targets-enabled.yaml"
-      ],
-      "customResources": [],
-      "ginkgoLabels": [
-        "config-processing-common",
-        "config-processing-common-with-config-maps",
-        "config-processing-rs-targets-enabled"
-      ]
-    },
-    {
-      "id": "ds-targets-enabled",
-      "workflow": "testkube-config-test-all-ds-targets-enabled-crs.yaml",
-      "description": "Existing ConfigTests all-ds-targets-enabled scenario; reuses its exact workflow labels and fixtures.",
-      "platforms": [
-        "linux",
-        "windows"
-      ],
-      "requires": {
-        "clusterFeatures": [
-          "windows"
-        ]
-      },
-      "configmaps": [
-        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-ds-targets-enabled.yaml"
-      ],
-      "customResources": [],
-      "ginkgoLabels": [
-        "config-processing-common",
-        "config-processing-common-with-config-maps",
-        "config-processing-ds-targets-enabled"
-      ]
-    },
-    {
-      "id": "global-labels",
-      "workflow": "testkube-config-test-global-settings-crs.yaml",
-      "description": "Existing ConfigTests global-settings scenario; reuses its exact workflow labels and fixtures.",
-      "platforms": [
-        "linux",
-        "windows"
-      ],
-      "requires": {
-        "clusterFeatures": [
-          "windows"
-        ]
-      },
-      "configmaps": [
-        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on.yaml",
-        "../../../test-cluster-yamls/configmaps/ama-metrics-prometheus-config-configmap.yaml"
-      ],
-      "customResources": [],
-      "ginkgoLabels": [
-        "config-processing-common",
-        "config-processing-common-with-config-maps",
-        "config-processing-global-settings"
-      ]
-    },
-    {
       "id": "custom-config-error",
       "workflow": "testkube-config-test-custom-configmap-error-crs.yaml",
       "description": "Existing ConfigTests custom-configmap-error scenario; reuses its exact workflow labels and fixtures.",
@@ -542,50 +379,6 @@
         "config-processing-common",
         "config-processing-common-with-config-maps",
         "config-processing-controlplane-istio-enabled"
-      ]
-    },
-    {
-      "id": "partial-v1",
-      "workflow": "testkube-config-test-partial-no-pcs-v1-crs.yaml",
-      "description": "Existing ConfigTests partial-no-pcs-v1 scenario; reuses its exact workflow labels and fixtures.",
-      "platforms": [
-        "linux",
-        "windows"
-      ],
-      "requires": {
-        "clusterFeatures": [
-          "windows"
-        ]
-      },
-      "configmaps": [
-        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-partial-no-pcs-v1.yaml"
-      ],
-      "customResources": [],
-      "ginkgoLabels": [
-        "config-processing-common",
-        "config-processing-partial-no-pcs-v1"
-      ]
-    },
-    {
-      "id": "partial-v2",
-      "workflow": "testkube-config-test-partial-no-pcs-v2-crs.yaml",
-      "description": "Existing ConfigTests partial-no-pcs-v2 scenario; reuses its exact workflow labels and fixtures.",
-      "platforms": [
-        "linux",
-        "windows"
-      ],
-      "requires": {
-        "clusterFeatures": [
-          "windows"
-        ]
-      },
-      "configmaps": [
-        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-partial-no-pcs-v2.yaml"
-      ],
-      "customResources": [],
-      "ginkgoLabels": [
-        "config-processing-common",
-        "config-processing-partial-no-pcs-v2"
       ]
     },
     {

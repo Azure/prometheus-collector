@@ -759,9 +759,6 @@ func SettingsChanged(variant, file string) bool {
 	return !maps.Equal(current.Data, desired.Data)
 }
 
-// Run 132116 observed collector restarts 60-90 seconds after a config-reader restart.
-const CollectorSettleQuietPeriod = 3 * time.Minute
-
 var settledContainers = []struct {
 	key, label, container string
 	reloads               bool // restarts on every settings change
@@ -774,26 +771,63 @@ var settledContainers = []struct {
 	{"dsName", "ama-metrics-win-node", "prometheus-collector", true, true},
 }
 
-func ValidateContainerSettled(pod corev1.Pod, container string, since, now time.Time, quiet time.Duration) error {
+// ValidateContainerSettled returns the running container ID once it is ready and has reloaded since the change.
+func ValidateContainerSettled(pod corev1.Pod, container string, since time.Time) (string, error) {
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name != container {
 			continue
 		}
 		if !status.Ready || status.State.Running == nil {
-			return fmt.Errorf("%s/%s is not ready and running", pod.Name, container)
+			return "", fmt.Errorf("%s/%s is not ready and running", pod.Name, container)
 		}
-		startedAt := status.State.Running.StartedAt.Time
-		if !since.IsZero() && startedAt.Before(since.Truncate(time.Second)) {
-			return fmt.Errorf("%s/%s has not reloaded since the settings change at %s", pod.Name, container,
+		if !since.IsZero() && status.State.Running.StartedAt.Time.Before(since.Truncate(time.Second)) {
+			return "", fmt.Errorf("%s/%s has not reloaded since the settings change at %s", pod.Name, container,
 				since.UTC().Format(time.RFC3339))
 		}
-		if running := now.Sub(startedAt); running < quiet {
-			return fmt.Errorf("%s/%s restarted %s ago; waiting for %s without a restart", pod.Name, container,
-				running.Round(time.Second), quiet)
-		}
-		return nil
+		return status.ContainerID, nil
 	}
-	return fmt.Errorf("%s has no %s container status", pod.Name, container)
+	return "", fmt.Errorf("%s has no %s container status", pod.Name, container)
+}
+
+const operatorClientCerts = "/etc/operator-targets/client/certs"
+
+// PendingReload reports a liveness restart the product has already queued: a non-empty inotify output, or
+// (run 132116's follow-on) operator client certs that config-reader rewrote but kubelet has not yet mounted.
+var PendingReload = func(pod corev1.Pod, container string, windows bool) error {
+	probe := func(name, container, namespace string, command []string) (string, string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		return execCmdWithContext(ctx, K8sClient, Cfg, name, container, namespace, command)
+	}
+	if windows {
+		_, _, err := probe( pod.Name, container, pod.Namespace, []string{"powershell", "-Command",
+			`if ((Test-Path C:\filesystemwatcher.txt) -and (Get-Item C:\filesystemwatcher.txt).Length -gt 0) { exit 1 }`})
+		return err
+	}
+	if _, _, err := probe( pod.Name, container, pod.Namespace, []string{"sh", "-c",
+		`for f in /opt/inotifyoutput*.txt; do if [ -s "$f" ]; then echo "$f"; exit 1; fi; done`}); err != nil {
+		return fmt.Errorf("%s/%s has a pending config-change restart: %v", pod.Name, container, err)
+	}
+	for _, c := range pod.Spec.Containers {
+		for _, mount := range c.VolumeMounts {
+			if c.Name != container || mount.MountPath != operatorClientCerts {
+				continue
+			}
+			secret, err := K8sClient.CoreV1().Secrets(pod.Namespace).Get(context.Background(),
+				"ama-metrics-operator-targets-client-tls-secret", metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			for key, value := range secret.Data {
+				mounted, _, err := probe( pod.Name, container, pod.Namespace,
+					[]string{"cat", operatorClientCerts + "/" + key})
+				if err != nil || mounted != string(value) {
+					return fmt.Errorf("%s/%s has not mounted the current operator client %s", pod.Name, container, key)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func WaitForCollectorsSettled(since time.Time) { waitForSettled(since, "") }
@@ -802,8 +836,11 @@ func WaitForCollectorsSettled(since time.Time) { waitForSettled(since, "") }
 func WaitForReplicaSetSettled(since time.Time) { waitForSettled(since, "rsName") }
 
 func waitForSettled(since time.Time, key string) {
+	// Requiring unchanged container IDs across two polls catches a restart that starts between the checks.
+	var previous map[string]string
 	Eventually(func(g Gomega) {
-		now := time.Now()
+		current := map[string]string{}
+		defer func() { previous = current }()
 		for _, source := range settledContainers {
 			if key != "" && source.key != key {
 				continue
@@ -819,12 +856,21 @@ func waitForSettled(since time.Time, key string) {
 				reloadSince = since
 			}
 			for _, pod := range pods {
-				g.Expect(ValidateContainerSettled(pod, source.container, reloadSince, now, CollectorSettleQuietPeriod)).To(Succeed())
+				id, err := ValidateContainerSettled(pod, source.container, reloadSince)
+				g.Expect(err).NotTo(HaveOccurred())
+				if source.reloads {
+					g.Expect(PendingReload(pod, source.container, source.label == "ama-metrics-win-node")).To(Succeed())
+				}
+				current[pod.Name+"/"+source.container] = id
 			}
 		}
-	}, 21*time.Minute, 15*time.Second).Should(Succeed())
+		g.Expect(current).To(Equal(previous), "container identities changed since the previous poll")
+	}, 21*time.Minute, SettlePoll).Should(Succeed())
 	AddReportEntry("collectors-settled", time.Now().UTC().Format(time.RFC3339Nano))
 }
+
+// SettlePoll is a variable so unit tests can observe two polls quickly.
+var SettlePoll = 15 * time.Second
 
 func RestoreSettingsAfterTransition() {
 	cm, err := K8sClient.CoreV1().ConfigMaps("kube-system").Get(context.Background(),

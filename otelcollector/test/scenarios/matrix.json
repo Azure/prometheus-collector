@@ -30,7 +30,7 @@
       "cluster": "clusters/default.bicepparam",
       "clusterFeatures": ["aks", "windows", "windows2025", "azure-linux", "arm64", "fips", "workload-identity", "operator"],
       "settingsVariants": ["*"],
-      "excludeSettingsVariants": ["customer-transitions-v2", "all-targets-disabled", "all-targets-enabled", "custom-scrape", "invalid-config", "rs-targets-enabled", "ds-targets-enabled", "global-labels", "custom-config-error", "global-labels-error", "controlplane-istio", "partial-v2", "default-targets-v2"],
+      "excludeSettingsVariants": ["customer-transitions-v2", "custom-config-error", "global-labels-error", "controlplane-istio", "default-targets-v2"],
       "platforms": ["linux", "windows"],
       "ginkgoLabels": ["windows", "operator", "mdsd", "cluster-network", "fips", "arm64", "network-profile", "mip-enabled"],
       "tier": "pr"
@@ -90,7 +90,7 @@
       "location": "eastus2",
       "cluster": "clusters/acns.bicepparam",
       "clusterFeatures": ["aks", "windows", "managed-acns", "workload-identity", "operator"],
-      "settingsVariants": ["customer-transitions-v2", "all-targets-disabled", "all-targets-enabled", "custom-scrape", "invalid-config", "rs-targets-enabled", "ds-targets-enabled", "global-labels", "custom-config-error", "global-labels-error", "controlplane-istio", "partial-v2", "default-targets-v2"],
+      "settingsVariants": ["customer-transitions-v2", "custom-config-error", "global-labels-error", "controlplane-istio", "default-targets-v2"],
       "platforms": ["linux", "windows"],
       "ginkgoLabels": ["windows", "operator", "mdsd", "cluster-network", "managed-acns", "retina", "network-profile", "mip-enabled"],
       "tier": "weekly"

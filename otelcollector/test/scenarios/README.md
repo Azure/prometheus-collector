@@ -16,8 +16,8 @@ calls it once per scenario after its Build stage succeeds on `sre/*` branches.
 
 | Scenario | What it covers |
 |---|---|
-| `default` | Mixed Linux/Windows/ARM64 host; all compatible settings variants and health checks. |
-| `acns`, `acns-cilium` | Managed ACNS (and Cilium) network metrics. |
+| `default` | Mixed Linux/Windows/ARM64 host; settings variants (minus those sharded to `acns`) and health checks. |
+| `acns`, `acns-cilium` | Managed ACNS (and Cilium) network metrics; `acns` also runs a shard of default's settings variants. |
 | `otlp` | OTLP receiver ingestion into the Azure Monitor workspace. |
 | `operator-secret-watch` | Secret-backed monitors and credential transitions on Kubernetes 1.37+. |
 | `proxy`, `proxy-custom-ca` | Collector behind an HTTP proxy, with and without a custom CA. |
@@ -28,6 +28,9 @@ host; the runner saves and restores the original ConfigMaps around each one.
 Reset ConfigMaps come from `settings/catalog.json`; general health suites are
 discovered from `testkube-test-crs.yaml`. Pipeline runs use the active Azure CLI
 subscription selected by the service connection.
+Settings that only change parser output (target toggles, custom scrape jobs, global
+labels, invalid-schema fallback, partial configmaps) are unit-tested in
+`otelcollector/shared/configmap/mp/configmapparser_scenarios_test.go` instead.
 
 ## Run
 

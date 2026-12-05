@@ -47,6 +47,7 @@ var _ = Describe("When replicaset prometheus-collector container liveness probe 
 	)
 
 	Specify("the ama-metrics-prometheus-config configmap has updated, the container should restart", func() {
+		changed := time.Now()
 		err := utils.WatchForPodRestart(K8sClient, "kube-system", "rsName", "ama-metrics", 120, "prometheus-collector",
 			"inotifyoutput.txt has been updated - config changed", func(ctx context.Context) error {
 				return utils.GetAndUpdateConfigMap(ctx, K8sClient, "ama-metrics-prometheus-config", "kube-system")
@@ -54,7 +55,7 @@ var _ = Describe("When replicaset prometheus-collector container liveness probe 
 		)
 		Expect(err).NotTo(HaveOccurred())
 		// config-reader also reloads and rotates the client TLS Secret; its reprojection restarts the collector again.
-		utils.WaitForReplicaSetSettled(time.Time{})
+		utils.WaitForReplicaSetSettled(changed)
 	})
 
 	Specify("the TokenConfig.json file has updated from mdsd, the container should restart", Label(utils.MDSDLabel), func() {

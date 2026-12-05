@@ -19,8 +19,10 @@ const (
 	testConfigmapDir = "testdata/configmaps/"
 	publishedV1      = "../../../configmaps/ama-metrics-settings-configmap-v1.yaml"
 	publishedV2      = "../../../configmaps/ama-metrics-settings-configmap-v2.yaml"
-	allTargetsOffV1  = "../../../test/test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-all-targets-disabled.yaml"
-	allActionsCustom = "../../../test/test-cluster-yamls/configmaps/custom-config-map/ama-metrics-prometheus-config-configmap-all-actions.yaml"
+	clusterConfigmaps = "../../../test/test-cluster-yamls/configmaps/"
+	settingsFixtures  = clusterConfigmaps + "default-config-map/ama-metrics-settings-configmap-"
+	allTargetsOffV1   = settingsFixtures + "all-targets-disabled.yaml"
+	allActionsCustom  = clusterConfigmaps + "custom-config-map/ama-metrics-prometheus-config-configmap-all-actions.yaml"
 )
 
 type collectorPod struct {
@@ -100,11 +102,13 @@ func runConfigmapParser(t *testing.T, pod collectorPod, configmapFiles ...string
 	schema, _ := os.ReadFile(filepath.Join(settingsDir, "schema-version"))
 	os.Setenv("AZMON_AGENT_CFG_SCHEMA_VERSION", strings.TrimSpace(string(schema)))
 
+	// Mirrors configmapparser.go: an unknown schema version leaves sections nil, so defaults apply.
 	var sections map[string]map[string]string
-	if strings.TrimSpace(string(schema)) == "v2" {
+	switch strings.TrimSpace(string(schema)) {
+	case "v2":
 		sections, err = shared.ParseMetricsFiles([]string{
 			filepath.Join(settingsDir, "cluster-metrics"), filepath.Join(settingsDir, "prometheus-collector-settings")})
-	} else {
+	case "v1", "":
 		sections, err = shared.ParseV1Config(settingsDir)
 	}
 	if err != nil {
@@ -384,6 +388,83 @@ func TestCustomerSettings(t *testing.T) {
 			keep := keepRegex(t, job)
 			if !keep.MatchString("weather_temperature") || keep.MatchString("unrelated_metric") {
 				t.Errorf("keep-list %q does not select only weather_ metrics", keep)
+			}
+		})
+	}
+}
+
+// Settings variants formerly run as live E2E slots; the jobs mirror config_processing_test.go.
+func TestSettingsVariantJobs(t *testing.T) {
+	defaultRS := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
+	allRS := append([]string{"kube-dns", "kube-proxy", "kube-apiserver", "istio-cni", "ztunnel"}, defaultRS...)
+	linux := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+	windows := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
+	allWindows := append([]string{"windows-exporter", "kube-proxy-windows"}, windows...)
+	defaultsOn := settingsFixtures + "defaults-targets-turned-on.yaml"
+	for _, tc := range []struct {
+		variant string
+		files   []string
+		rs      []string
+		windows []string
+		linux   []string
+	}{
+		{"all-targets-disabled", []string{allTargetsOffV1}, nil, nil, nil},
+		{"all-targets-enabled", []string{settingsFixtures + "all-targets-enabled.yaml"}, allRS, allWindows, linux},
+		{"rs-targets-enabled", []string{settingsFixtures + "rs-targets-enabled.yaml"}, allRS, windows, linux},
+		{"ds-targets-enabled", []string{settingsFixtures + "ds-targets-enabled.yaml"}, defaultRS, allWindows, linux},
+		{"invalid-config", []string{settingsFixtures + "error.yaml"}, defaultRS, windows, linux},
+		{"custom-scrape", []string{defaultsOn, allActionsCustom}, append([]string{"job-replace", "job-lowercase",
+			"job-uppercase", "job-keep", "job-drop", "job-keepequal", "job-dropequal", "job-hashmod", "job-labelmap",
+			"job-labeldrop", "job-labelkeep"}, defaultRS...), windows, linux},
+		{"global-labels", []string{defaultsOn, clusterConfigmaps + "ama-metrics-prometheus-config-configmap.yaml"},
+			append([]string{"prometheus_ref_app", "win_prometheus_ref_app", "application_pods"}, defaultRS...), windows, linux},
+	} {
+		want := map[string][]string{replicaSetPod.name: tc.rs, linuxDaemonSetPod.name: tc.linux, windowsDaemonSetPod.name: tc.windows}
+		for _, pod := range allPods {
+			t.Run(tc.variant+"/"+pod.name, func(t *testing.T) {
+				expectJobs(t, runConfigmapParser(t, pod, tc.files...), want[pod.name]...)
+			})
+		}
+	}
+}
+
+func TestGlobalExternalLabels(t *testing.T) {
+	runConfigmapParser(t, replicaSetPod, settingsFixtures+"defaults-targets-turned-on.yaml",
+		clusterConfigmaps+"ama-metrics-prometheus-config-configmap.yaml")
+	content, err := os.ReadFile(promMergedConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Global struct {
+			ExternalLabels map[string]string `yaml:"external_labels"`
+		}
+	}
+	if err := yaml.Unmarshal(content, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"external_label_1": "external_label_value", "external_label_123": "external_label_value"}
+	if !reflect.DeepEqual(cfg.Global.ExternalLabels, want) {
+		t.Fatalf("external_labels = %v, want %v", cfg.Global.ExternalLabels, want)
+	}
+}
+
+// A settings configmap without prometheus-collector-settings must still apply its customizations.
+func TestPartialConfigmapWithoutCollectorSettings(t *testing.T) {
+	for _, schema := range []string{"v1", "v2"} {
+		t.Run(schema, func(t *testing.T) {
+			job := runConfigmapParser(t, replicaSetPod, settingsFixtures+"partial-no-pcs-"+schema+".yaml")["kube-state-metrics"]
+			if job == nil {
+				t.Fatal("kube-state-metrics job missing")
+			}
+			if job["scrape_interval"] != "59s" {
+				t.Errorf("scrape_interval = %v, want 59s", job["scrape_interval"])
+			}
+			keep := keepRegex(t, job)
+			for _, metric := range []string{"kube_persistentvolumeclaim_info", "kube_persistentvolume_capacity_bytes", "kube_node_info"} {
+				if !keep.MatchString(metric) {
+					t.Errorf("keep-list %q drops %s", keep, metric)
+				}
 			}
 		})
 	}
