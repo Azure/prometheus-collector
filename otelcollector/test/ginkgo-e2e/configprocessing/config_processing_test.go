@@ -104,8 +104,10 @@ var _ = DescribeTable("The container logs should not contain errors",
 */
 var _ = DescribeTable("The container logs should contain errors",
 	func(namespace string, controllerLabelName string, controllerLabelValue string) {
-		err := utils.CheckContainerLogsForErrors(K8sClient, namespace, controllerLabelName, controllerLabelValue)
-		Expect(err).To(HaveOccurred())
+		// Run 134562: Windows logged the config error 4s after this check first read its logs.
+		Eventually(func() error {
+			return utils.CheckContainerLogsForErrors(K8sClient, namespace, controllerLabelName, controllerLabelValue)
+		}, 5*time.Minute, 15*time.Second).Should(HaveOccurred())
 	},
 	Entry("when checking the ama-metrics replica pods", "kube-system", "rsName", "ama-metrics", Label(utils.ConfigProcessingCommonWithErrorConfigMap)),
 	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", Label(utils.ConfigProcessingCommonWithErrorConfigMap)),
