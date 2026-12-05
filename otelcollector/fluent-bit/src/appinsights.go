@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	_ "net/http/pprof"
+	"net/http/pprof"
 	"os"
 	"strings"
 
@@ -79,13 +79,25 @@ func createLogger() *log.Logger {
 	return logger
 }
 
+// newPprofServeMux registers the profiler on a private mux so it is only reachable
+// through the ISTEST-gated localhost listener and never via http.DefaultServeMux.
+func newPprofServeMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/debug/pprof/", pprof.Index)
+	mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+	mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+	mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+	mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	return mux
+}
+
 // InitializePlugin reads and populates plugin configuration
 func InitializePlugin(agentVersion string) {
 
 	go func() {
 		isTest := os.Getenv("ISTEST")
 		if strings.Compare(strings.ToLower(strings.TrimSpace(isTest)), "true") == 0 {
-			e1 := http.ListenAndServe("localhost:6060", nil)
+			e1 := http.ListenAndServe("localhost:6060", newPprofServeMux())
 			if e1 != nil {
 				Log("HTTP Listen Error: %s \n", e1.Error())
 			}

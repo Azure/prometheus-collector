@@ -81,7 +81,9 @@ func main() {
 		Host:   "localhost:9090",
 		Path:   "",
 	}
-	address := ":9090"
+	// Loopback only: the troubleshooting UI is reached via kubectl port-forward or from inside
+	// the pod, not through the pod IP.
+	address := "127.0.0.1:9090"
 
 	ctx := context.Background()
 	logger := promslog.NewNopLogger()

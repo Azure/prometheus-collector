@@ -329,9 +329,10 @@ func main() {
 	log.Printf("AZMON_CONTAINER_START_TIME=%d\n", epochTimeNow)
 	shared.FmtVar("AZMON_CONTAINER_START_TIME_READABLE", epochTimeNowReadable)
 
-	// Expose a health endpoint for liveness probe
-	http.HandleFunc("/health", healthHandler)
-	http.ListenAndServe(":8080", nil)
+	// Expose a health endpoint for liveness probe. shared.HealthServeMux is used instead of
+	// http.DefaultServeMux so /debug/* handlers are not exposed; in CCP mode it also backs :2234.
+	shared.HealthServeMux.HandleFunc("/health", healthHandler)
+	http.ListenAndServe(":8080", shared.HealthServeMux)
 }
 
 // handleShutdown listens for SIGTERM signals and handles cleanup.
