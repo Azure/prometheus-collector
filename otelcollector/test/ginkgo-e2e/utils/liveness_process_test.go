@@ -50,7 +50,7 @@ func TestCheckLivenessProbeRestartForProcessTargetsPod(t *testing.T) {
 			if test.missingUID {
 				firstUID = ""
 			}
-			var lists atomic.Int32
+			var lists, watches atomic.Int32
 			var mu sync.Mutex
 			var actions []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -66,14 +66,7 @@ func TestCheckLivenessProbeRestartForProcessTargetsPod(t *testing.T) {
 					}
 					return
 				}
-				mu.Lock()
-				if len(actions) == 0 {
-					mu.Unlock()
-					t.Error("watch started before action")
-					return
-				}
-				target := actions[len(actions)-1]
-				mu.Unlock()
+				target := []string{"first", "second"}[min(int(watches.Add(1)), 2)-1]
 				events := []corev1.Pod{pod("second", "second-uid", true)}
 				if target == "first" && !test.unrelatedOnly {
 					events = append(events, pod("first", firstUID, true))

@@ -517,7 +517,9 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
     for phase in ("before", "after"):
         (scenario / f"images-{phase}.json").write_text(json.dumps([
             {"component": "collector", "os": "linux", "arch": "amd64",
-             "image": image, "imageID": "containerd://" + image}
+             "image": image, "imageID": "containerd://" + image},
+            {"component": "collector", "os": "windows", "arch": "amd64", "kernel": "10.0.20348.1",
+             "image": image, "imageID": "containerd://" + image},
         ]))
     (scenario / "images.json").write_text(json.dumps([
         {"name": "collector", "os": "linux", "arch": "amd64", "ref": image, "indexRef": image}
@@ -563,7 +565,7 @@ def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
         "catalog": lambda _: (variants, {}),
         "validate_matrix": lambda *args: {"scenarios": rows(["acns"])},
         "health_suites": lambda: ["health"],
-        "resolve_tag": lambda *_: [{"ref": ref, "os": "windows", "arch": "amd64"}
+        "resolve_tag": lambda *_: [{"ref": ref, "indexRef": image, "os": "windows", "arch": "amd64"}
                                   for ref in (image, windows2019)],
         "load": lambda path: {} if path == Path(".") else json.loads(path.read_text()),
     }), patch.dict(os.environ, attempt_env), redirect_stdout(StringIO()):
@@ -676,10 +678,12 @@ def test_aggregate_uses_only_authoritative_attempts(tmp_path):
     (current / "images.json").write_text(json.dumps([
         {"name": "collector", "os": "linux", "arch": "amd64", "ref": image, "indexRef": image}
     ]))
+    windows_runtime = {"component": "collector", "os": "windows", "arch": "amd64", "kernel": "10.0.20348.1",
+                       "image": image, "imageID": "containerd://" + image}
     for phase in ("before", "after"):
         (current / f"images-{phase}.json").write_text(json.dumps([
             {"component": "collector", "os": "linux", "arch": "amd64",
-             "image": image, "imageID": "containerd://" + image}
+             "image": image, "imageID": "containerd://" + image}, windows_runtime
         ]))
     linux = "vulnerability-scan-123-1-1-aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
     ws19 = "vulnerability-windows-123-1-1-bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
@@ -690,10 +694,13 @@ def test_aggregate_uses_only_authoritative_attempts(tmp_path):
         (ws19, "comparison.json", "Windows Server 2019/amd64 collector Qualys QIDs; not full image clearance"),
         (ws22, "comparison.json", "Windows Server 2022/amd64 collector Qualys QIDs; not full image clearance"),
     ]
+    # The WS2022 scan records the per-OS child; the runtime reports its index digest (134459).
+    ws22_child = "repo@sha256:" + "e" * 64
     for artifact, relative, scope in scans:
         path = evidence / artifact / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({"scope": scope, "verdict": "COMPLETE", "candidate": {"image": image}}))
+        path.write_text(json.dumps({"scope": scope, "verdict": "COMPLETE", "candidate": {
+            "image": ws22_child if artifact == ws22 else image}}))
     stale_scan = evidence / "vulnerability-scan-123-1-2-dddddddd-dddd-dddd-dddd-dddddddddddd" / "scans"
     stale_scan.mkdir(parents=True)
     (stale_scan / "comparison.json").write_text(json.dumps({
@@ -708,7 +715,8 @@ def test_aggregate_uses_only_authoritative_attempts(tmp_path):
         "catalog": lambda _: ({}, {}),
         "validate_matrix": lambda *_: {"scenarios": [{"id": "default", "settingsVariants": [], "clusterFeatures": []}]},
         "health_suites": lambda: ["health"],
-        "resolve_tag": lambda *_: [{"ref": image, "os": "windows", "arch": "amd64"}],
+        "resolve_tag": lambda *_: [{"ref": ref, "indexRef": image, "os": "windows", "arch": "amd64"}
+                                  for ref in (image, ws22_child)],
         "load": lambda path: {} if path == Path(".") else json.loads(path.read_text()),
     }), patch.dict(os.environ, env), redirect_stdout(StringIO()):
         assert aggregate(args) == 0
@@ -718,6 +726,12 @@ def test_aggregate_uses_only_authoritative_attempts(tmp_path):
         args.output = tmp_path / "missing-scan.json"
         with patch.dict(os.environ, {"SCAN_ARTIFACT_LINUX": "vulnerability-scan-123-1-3-eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee"}):
             assert aggregate(args) == 1
+        args.output = tmp_path / "ws2019-only.json"
+        for phase in ("before", "after"):
+            path = current / f"images-{phase}.json"
+            path.write_text(path.read_text().replace("10.0.20348.1", "10.0.17763.1"))
+        assert aggregate(args) == 1
+        assert json.loads(args.output.read_text())["scanEvidenceGaps"] == [scans[3][2]]
 
 
 def test_scenario_resolves_only_the_producer_manifest(tmp_path):

@@ -26,8 +26,8 @@ func TestWatchForPodRestartDeadline(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				watch := r.URL.Query().Get("watch") == "true"
-				if (!watch && stage == "baseline") || (watch && stage == "watch setup") || (watch && stage == "watch stream") {
-					if stage == "watch stream" {
+				if (!watch && stage == "baseline") || (watch && stage != "baseline") {
+					if stage != "watch setup" {
 						w.WriteHeader(http.StatusOK)
 						w.(http.Flusher).Flush()
 					}
@@ -67,7 +67,7 @@ func TestWatchForPodRestartDeadline(t *testing.T) {
 			if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 3*time.Second {
 				t.Fatalf("got error %v after %v; want deadline", err, time.Since(start))
 			}
-			if acted.Load() != (stage != "baseline") {
+			if acted.Load() != (stage == "action" || stage == "watch stream") {
 				t.Fatalf("action ran: %t", acted.Load())
 			}
 		})

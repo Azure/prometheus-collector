@@ -4453,7 +4453,7 @@ def aggregate(args):
         raise ValueError("Aggregate requires the current build ID and exact source SHA")
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", args.windows_manifest_digest or ""):
         raise ValueError("Aggregate requires the immutable Windows build manifest")
-    windows_images = {image["ref"] for image in resolve_tag("collector", args.windows_manifest_digest)
+    windows_images = {image["ref"]: image["indexRef"] for image in resolve_tag("collector", args.windows_manifest_digest)
                       if image["os"] == "windows" and image["arch"] == "amd64"}
     observed_images = set()
     observed_linux = []
@@ -4532,7 +4532,7 @@ def aggregate(args):
                         or any(not isinstance(image, dict) or not DIGEST.fullmatch(
                             image.get("image", "")) or not image.get("imageID") for image in images)):
                     raise ValueError("Runtime image evidence is incomplete")
-                observed_images.update(image["imageID"]
+                observed_images.update((image["imageID"], image.get("kernel", ""))
                                        for image in images if image.get("component") == "collector")
                 linux = [image for image in images if image.get("component") == "collector"
                          and image.get("os") == "linux" and image.get("arch") == "amd64"]
@@ -4580,8 +4580,11 @@ def aggregate(args):
                 or (scope.startswith("Linux/") and
                     (not observed_linux or any(image not in refs for refs in observed_linux)))
                 or (scope.startswith("Windows Server 2022/")
-                and not any(
-                    runtime.endswith(image.rsplit("@", 1)[-1]) for runtime in observed_images))):
+                # Kubelet reports the shared index digest; only a WS2022-kernel runtime proves this child ran.
+                and not any(windows_image_compatible(kernel, "10.0.20348")
+                            and runtime.endswith(ref.rsplit("@", 1)[-1])
+                            for runtime, kernel in observed_images
+                            for ref in (image, windows_images[image])))):
             report["scanEvidenceGaps"].append(scope)
         elif comparison["verdict"] == "FINDINGS":
             report["vulnerabilityFindings"].append(scope)

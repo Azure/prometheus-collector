@@ -461,10 +461,6 @@ func watchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, l
 	if len(restarts) == 0 {
 		return fmt.Errorf("no baseline for container %s in pods with label %s", containerName, labelSelector)
 	}
-	if err := action(ctx); err != nil {
-		return err
-	}
-
 	watcher, err := K8sClient.CoreV1().Pods(namespace).Watch(ctx, metav1.ListOptions{
 		LabelSelector:   labelSelector,
 		ResourceVersion: pods.ResourceVersion,
@@ -475,16 +471,25 @@ func watchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, l
 	}
 	defer watcher.Stop()
 
+	// A Windows exec stream can hang after its container is killed, so the restart must not wait for the action.
+	actionDone := make(chan error, 1)
+	go func() { actionDone <- action(ctx) }()
+	lastStatus := "none"
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return fmt.Errorf("%w; last observed %s status: %s", ctx.Err(), containerName, lastStatus)
+		case err := <-actionDone:
+			if err != nil {
+				return err
+			}
+			actionDone = nil
 		case event, ok := <-watcher.ResultChan():
 			if !ok {
 				if err := ctx.Err(); err != nil {
-					return err
+					return fmt.Errorf("%w; last observed %s status: %s", err, containerName, lastStatus)
 				}
-				return fmt.Errorf("%s=%s pod did not restart before timeout", labelName, labelValue)
+				return fmt.Errorf("%s=%s pod did not restart before timeout; last observed %s status: %s", labelName, labelValue, containerName, lastStatus)
 			}
 			if event.Type != "MODIFIED" {
 				continue
@@ -500,6 +505,10 @@ func watchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, l
 				continue
 			}
 			for _, containerStatus := range p.Status.ContainerStatuses {
+				if containerStatus.Name == containerName && containerStatus.LastTerminationState.Terminated != nil {
+					lastStatus = fmt.Sprintf("pod %s restarts %d->%d, reason %q, message %q", p.Name, baseline, containerStatus.RestartCount,
+						containerStatus.LastTerminationState.Terminated.Reason, containerStatus.LastTerminationState.Terminated.Message)
+				}
 				if containerStatus.Name == containerName && containerStatus.LastTerminationState.Terminated != nil && containerStatus.LastTerminationState.Terminated.Reason != "OOMKilled" {
 					if containerStatus.RestartCount > baseline && (terminatedMessage == "" || strings.Contains(containerStatus.LastTerminationState.Terminated.Message, terminatedMessage)) {
 						return ctx.Err()
@@ -800,11 +809,11 @@ var PendingReload = func(pod corev1.Pod, container string, windows bool) error {
 		return execCmdWithContext(ctx, K8sClient, Cfg, name, container, namespace, command)
 	}
 	if windows {
-		_, _, err := probe( pod.Name, container, pod.Namespace, []string{"powershell", "-Command",
+		_, _, err := probe(pod.Name, container, pod.Namespace, []string{"powershell", "-Command",
 			`if ((Test-Path C:\filesystemwatcher.txt) -and (Get-Item C:\filesystemwatcher.txt).Length -gt 0) { exit 1 }`})
 		return err
 	}
-	if _, _, err := probe( pod.Name, container, pod.Namespace, []string{"sh", "-c",
+	if _, _, err := probe(pod.Name, container, pod.Namespace, []string{"sh", "-c",
 		`for f in /opt/inotifyoutput*.txt; do if [ -s "$f" ]; then echo "$f"; exit 1; fi; done`}); err != nil {
 		return fmt.Errorf("%s/%s has a pending config-change restart: %v", pod.Name, container, err)
 	}
@@ -819,7 +828,7 @@ var PendingReload = func(pod corev1.Pod, container string, windows bool) error {
 				return err
 			}
 			for key, value := range secret.Data {
-				mounted, _, err := probe( pod.Name, container, pod.Namespace,
+				mounted, _, err := probe(pod.Name, container, pod.Namespace,
 					[]string{"cat", operatorClientCerts + "/" + key})
 				if err != nil || mounted != string(value) {
 					return fmt.Errorf("%s/%s has not mounted the current operator client %s", pod.Name, container, key)

@@ -86,7 +86,7 @@ func TestWatchForPodRestart(t *testing.T) {
 					}
 					return
 				}
-				if !acted.Load() || r.URL.Query().Get("resourceVersion") != "42" ||
+				if r.URL.Query().Get("resourceVersion") != "42" ||
 					r.URL.Query().Get("timeoutSeconds") != "10" {
 					t.Errorf("unexpected watch request: %s", r.URL.String())
 				}
@@ -152,7 +152,10 @@ func TestWatchForPodRestartDoesNotActWithoutBaseline(t *testing.T) {
 func TestWatchForPodRestartPropagatesActionError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("watch") == "true" {
-			t.Error("watch started after failed action")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(corev1.PodList{
@@ -175,5 +178,34 @@ func TestWatchForPodRestartPropagatesActionError(t *testing.T) {
 	})
 	if !errors.Is(err, actionErr) {
 		t.Fatalf("got error %v, want %v", err, actionErr)
+	}
+}
+
+func TestWatchForPodRestartDoesNotWaitForHungAction(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		pod := corev1.Pod{TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Pod"}, ObjectMeta: metav1.ObjectMeta{UID: "first"},
+			Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "collector"}}}}
+		if r.URL.Query().Get("watch") != "true" {
+			_ = json.NewEncoder(w).Encode(corev1.PodList{ListMeta: metav1.ListMeta{ResourceVersion: "42"}, Items: []corev1.Pod{pod}})
+			return
+		}
+		pod.Status.ContainerStatuses[0].RestartCount = 1
+		pod.Status.ContainerStatuses[0].LastTerminationState.Terminated = &corev1.ContainerStateTerminated{Reason: "Error", Message: "expected"}
+		_ = json.NewEncoder(w).Encode(map[string]any{"type": "MODIFIED", "object": pod})
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: server.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = utils.WatchForPodRestart(client, "kube-system", "rsName", "ama-metrics", 2, "collector", "expected", func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if err != nil {
+		t.Fatalf("restart during a hung action was not accepted: %v", err)
 	}
 }

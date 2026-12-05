@@ -60,7 +60,9 @@ func TestLivenessActionsHonorDeadline(t *testing.T) {
 					return
 				}
 				if r.URL.Query().Get("watch") == "true" {
-					t.Error("watch started after stalled action")
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
 					return
 				}
 				if strings.HasSuffix(r.URL.Path, "/pods") {
