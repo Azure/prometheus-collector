@@ -277,8 +277,10 @@ var nodeHTTPBearerFiles = []string{
 	windowsKubeProxyDefaultFileRsSimpleFile,
 }
 
+// The Windows image ships the default scrape configs with CRLF line endings, and in Go (?m)$ only matches before \n,
+// so the skip-verify pattern captures an optional trailing \r and the rewrite keeps it.
 var (
-	insecureSkipVerifyTrueRegex = regexp.MustCompile(`(?mi)^([ \t]*insecure_skip_verify:[ \t]*)true[ \t]*$`)
+	insecureSkipVerifyTrueRegex = regexp.MustCompile(`(?mi)^([ \t]*insecure_skip_verify:[ \t]*)true([ \t]*\r?)$`)
 	bearerTokenFileLineRegex    = regexp.MustCompile(`(?m)^[ \t]*bearer_token_file:.*(\r?\n|$)`)
 )
 
@@ -330,7 +332,7 @@ func applyKubeletScrapeTLSVerify(tlsFiles []string, httpBearerFiles []string) ma
 		if err != nil {
 			return err
 		}
-		updated := insecureSkipVerifyTrueRegex.ReplaceAllString(string(contents), "${1}false")
+		updated := insecureSkipVerifyTrueRegex.ReplaceAllString(string(contents), "${1}false${2}")
 		if stripBearer {
 			updated = bearerTokenFileLineRegex.ReplaceAllString(updated, "")
 		}

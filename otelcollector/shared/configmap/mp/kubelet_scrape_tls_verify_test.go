@@ -140,6 +140,28 @@ var _ = ginkgo.Describe("applyKubeletScrapeTLSVerify", func() {
 		gomega.Expect(verifyKubeletScrapeHardened(read(variant), false)).To(gomega.Succeed())
 	})
 
+	// The Windows image ships the default scrape configs with CRLF line endings.
+	ginkgo.It("enables certificate verification in CRLF files and keeps their line endings", func() {
+		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
+		crlf := writeTemp("kubeletDefaultDs.yml", strings.ReplaceAll(kubeletJob, "\n", "\r\n"))
+		gomega.Expect(applyKubeletScrapeTLSVerify([]string{crlf}, nil)).To(gomega.BeEmpty())
+		content := read(crlf)
+		gomega.Expect(content).To(gomega.ContainSubstring("insecure_skip_verify: false\r\n"))
+		gomega.Expect(strings.Count(content, "\r\n")).To(gomega.Equal(strings.Count(content, "\n")))
+		gomega.Expect(content).To(gomega.Equal(strings.ReplaceAll(strings.ReplaceAll(kubeletJob, "insecure_skip_verify: true", "insecure_skip_verify: false"), "\n", "\r\n")))
+		gomega.Expect(verifyKubeletScrapeHardened(content, false)).To(gomega.Succeed())
+	})
+
+	ginkgo.It("removes the bearer token from CRLF plain-HTTP node jobs and keeps their line endings", func() {
+		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
+		win := writeTemp("windowsexporterDefaultRsSimple.yml", strings.ReplaceAll(windowsHTTPJob, "\n", "\r\n"))
+		gomega.Expect(applyKubeletScrapeTLSVerify(nil, []string{win})).To(gomega.BeEmpty())
+		content := read(win)
+		gomega.Expect(content).NotTo(gomega.ContainSubstring("bearer_token_file"))
+		gomega.Expect(strings.Count(content, "\r\n")).To(gomega.Equal(strings.Count(content, "\n")))
+		gomega.Expect(verifyKubeletScrapeHardened(content, true)).To(gomega.Succeed())
+	})
+
 	ginkgo.It("removes the bearer token from plain-HTTP node jobs and leaves the rest of the job unchanged", func() {
 		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
 		win := writeTemp("windowsexporterDefaultRsSimple.yml", windowsHTTPJob)
@@ -176,6 +198,9 @@ var _ = ginkgo.Describe("applyKubeletScrapeTLSVerify", func() {
 })
 
 var _ = ginkgo.Describe("kubelet_scrape_tls_verify scope over the shipped default scrape configs", func() {
+	// The shipped default scrape configs in the repo. Not defaultPromConfigPathPrefix: that is the in-image path and
+	// other specs reassign it, so reading it here would depend on spec order.
+	const shippedDefaultPromConfigDir = "../../../configmapparser/default-prom-configs/"
 	// apiserverDefault.yml also skips verification with the bearer, but targets the kube-apiserver endpoint, which is
 	// managed by the platform rather than this collector; it is intentionally out of scope for this setting.
 	outOfScope := map[string]bool{apiserverDefaultFile: true}
@@ -195,7 +220,9 @@ var _ = ginkgo.Describe("kubelet_scrape_tls_verify scope over the shipped defaul
 		gomega.Expect(kubeletScrapeTLSFiles).NotTo(gomega.ContainElement(apiserverDefaultFile))
 	})
 
-	ginkgo.It("hardens the shipped guarded jobs and leaves every other default scrape config unchanged", func() {
+	// hardenShipped copies every shipped default scrape config (optionally converted to CRLF, as in the Windows image),
+	// enables the setting and checks that exactly the guarded files are hardened.
+	hardenShipped := func(crlf bool) {
 		previous, had := os.LookupEnv("AZMON_KUBELET_SCRAPE_TLS_VERIFY")
 		ginkgo.DeferCleanup(func() {
 			if had {
@@ -206,7 +233,7 @@ var _ = ginkgo.Describe("kubelet_scrape_tls_verify scope over the shipped defaul
 		})
 		os.Setenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY", "true")
 		dir := ginkgo.GinkgoT().TempDir()
-		entries, err := os.ReadDir(defaultPromConfigPathPrefix)
+		entries, err := os.ReadDir(shippedDefaultPromConfigDir)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(entries).NotTo(gomega.BeEmpty())
 		guarded := map[string]bool{}
@@ -219,7 +246,10 @@ var _ = ginkgo.Describe("kubelet_scrape_tls_verify scope over the shipped defaul
 			if entry.IsDir() {
 				continue
 			}
-			original := read(filepath.Join(defaultPromConfigPathPrefix, entry.Name()))
+			original := read(filepath.Join(shippedDefaultPromConfigDir, entry.Name()))
+			if crlf {
+				original = strings.ReplaceAll(strings.ReplaceAll(original, "\r\n", "\n"), "\n", "\r\n")
+			}
 			copyPath := filepath.Join(dir, entry.Name())
 			gomega.Expect(os.WriteFile(copyPath, []byte(original), 0644)).To(gomega.Succeed())
 			originals[copyPath] = original
@@ -247,15 +277,31 @@ var _ = ginkgo.Describe("kubelet_scrape_tls_verify scope over the shipped defaul
 		for _, path := range bearerCopies {
 			gomega.Expect(verifyKubeletScrapeHardened(read(path), true)).To(gomega.Succeed(), path)
 		}
+		for _, path := range append(append([]string{}, tlsCopies...), bearerCopies...) {
+			content := read(path)
+			if crlf {
+				gomega.Expect(strings.Count(content, "\r\n")).To(gomega.Equal(strings.Count(content, "\n")), "%s should keep CRLF line endings", path)
+			} else {
+				gomega.Expect(content).NotTo(gomega.ContainSubstring("\r"), path)
+			}
+		}
 		for path, original := range originals {
 			if !guarded[filepath.Base(path)] {
 				gomega.Expect(read(path)).To(gomega.Equal(original), path)
 			}
 		}
+	}
+
+	ginkgo.It("hardens the shipped guarded jobs and leaves every other default scrape config unchanged (LF, as in the Linux image)", func() {
+		hardenShipped(false)
+	})
+
+	ginkgo.It("hardens the shipped guarded jobs and leaves every other default scrape config unchanged (CRLF, as in the Windows image)", func() {
+		hardenShipped(true)
 	})
 
 	ginkgo.It("has no other default job that sends the bearer token without server verification", func() {
-		entries, err := os.ReadDir(defaultPromConfigPathPrefix)
+		entries, err := os.ReadDir(shippedDefaultPromConfigDir)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		covered := append(append([]string{}, kubeletScrapeTLSFiles...), nodeHTTPBearerFiles...)
 		for _, entry := range entries {
@@ -263,10 +309,11 @@ var _ = ginkgo.Describe("kubelet_scrape_tls_verify scope over the shipped defaul
 			if entry.IsDir() || outOfScope[name] {
 				continue
 			}
-			content := read(filepath.Join(defaultPromConfigPathPrefix, name))
+			content := read(filepath.Join(shippedDefaultPromConfigDir, name))
 			if !strings.Contains(content, "bearer_token_file") {
 				continue
 			}
+			content = strings.ReplaceAll(content, "\r\n", "\n")
 			if insecureSkipVerifyTrueRegex.MatchString(content) || strings.Contains(content, "scheme: http\n") {
 				gomega.Expect(covered).To(gomega.ContainElement(name),
 					"default job %s sends the bearer token without server verification but is not covered by kubelet_scrape_tls_verify", name)
