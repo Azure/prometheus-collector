@@ -67,6 +67,8 @@ var _ = Describe("When replicaset prometheus-collector container liveness probe 
 			},
 		)
 		Expect(err).NotTo(HaveOccurred())
+		// The next suite queries replicas immediately. Zero cutoff: config-reader doesn't reload for TokenConfig.
+		utils.WaitForReplicaSetSettled(time.Time{})
 	})
 })
 
