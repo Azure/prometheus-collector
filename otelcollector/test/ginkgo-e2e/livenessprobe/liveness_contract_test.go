@@ -144,7 +144,7 @@ func TestReplicaSetRestartSpecsWaitUntilSettled(t *testing.T) {
 		if !ok {
 			return true
 		}
-		watches, settles := false, false
+		watches, watchesWin, settles, settlesWin := false, false, false, false
 		for _, stmt := range body.Body.List {
 			ast.Inspect(stmt, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
@@ -152,17 +152,23 @@ func TestReplicaSetRestartSpecsWaitUntilSettled(t *testing.T) {
 					return true
 				}
 				if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
-					if selector.Sel.Name == "WatchForPodRestart" && len(call.Args) > 2 {
+					if selector.Sel.Name == "WatchForPodRestart" && len(call.Args) > 3 {
 						key, ok := call.Args[2].(*ast.BasicLit)
 						watches = watches || ok && key.Value == `"rsName"`
+						label, ok := call.Args[3].(*ast.BasicLit)
+						watchesWin = watchesWin || ok && label.Value == `"ama-metrics-win-node"`
 					}
 					settles = settles || selector.Sel.Name == "WaitForReplicaSetSettled"
+					settlesWin = settlesWin || selector.Sel.Name == "WaitForWindowsSettled"
 				}
 				return true
 			})
 		}
 		if watches && !settles {
 			t.Errorf("replicaset restart spec at offset %d must wait for WaitForReplicaSetSettled; the next suite queries replicas immediately", body.Pos())
+		}
+		if watchesWin && !settlesWin {
+			t.Errorf("windows restart spec at offset %d must wait for WaitForWindowsSettled; the next suite queries Windows pods immediately", body.Pos())
 		}
 		return true
 	})
