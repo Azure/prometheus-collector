@@ -3,6 +3,7 @@ trigger:
     include:
     - main
     - bot/otelcollector-upgrade-*
+    - 'sre/*'
     - dependabot*
     
 pr:
@@ -10,6 +11,14 @@ pr:
   branches:
     include:
     - main
+
+parameters:
+- name: proxyOnly
+  type: boolean
+  default: false
+- name: defaultOnly
+  type: boolean
+  default: false
 
 variables:
   HELM_CHART_NAME: 'prometheus-collector'
@@ -21,11 +30,14 @@ variables:
   MCR_REPOSITORY: '/azuremonitor/containerinsights/cidev/prometheus-collector/images'
   MCR_REPOSITORY_HELM: '/azuremonitor/containerinsights/cidev/prometheus-collector'
   MCR_REPOSITORY_HELM_DEPENDENCIES: '/azuremonitor/containerinsights/cidev'
+  TEST_RUNNER_ACR_REGISTRY: 'ciosstestimageacrmirror.azurecr.io'
+  TEST_RUNNER_ACR_REPOSITORY: '/thirdparty/testkube/candidate-ginkgo-test'
   KUBE_STATE_METRICS_IMAGE: 'mcr.microsoft.com/oss/v2/kubernetes/kube-state-metrics:v2.20.0-4'
   NODE_EXPORTER_IMAGE: 'mcr.microsoft.com/oss/v2/prometheus/node-exporter:v1.9.1'
   IS_PR: $[eq(variables['Build.Reason'], 'PullRequest')]
-  IS_MAIN_BRANCH: $[eq(variables['Build.SourceBranchName'], 'main')]
-  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranchName'], 'otelcollector-upgrade-')]
+  IS_MAIN_BRANCH: $[eq(variables['Build.SourceBranch'], 'refs/heads/main')]
+  IS_SRE_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/sre/')]
+  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]
   BUILD_WINDOWS: true
   Codeql.Enabled: true
   GOLANG_VERSION: '1.26.10'
@@ -935,6 +947,11 @@ extends:
             condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
             targetPath: '$(Build.ArtifactStagingDirectory)'
             artifactName: linux-drop
+          - output: pipelineArtifact
+            displayName: 'SRE: publish complete collector Trivy evidence'
+            condition: and(succeeded(), eq(variables.IS_SRE_BRANCH, true))
+            targetPath: '$(Build.ArtifactStagingDirectory)/sre-trivy-collector-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)'
+            artifactName: 'sre-trivy-collector-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)'
         steps:
         - checkout: self
           submodules: true
@@ -951,13 +968,24 @@ extends:
         - bash: |
             mkdir -p $(Build.ArtifactStagingDirectory)/linux
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            docker buildx imagetools create -t $(LINUX_FULL_IMAGE_NAME) $(LINUX_AMD64_FULL_IMAGE_NAME) $(LINUX_ARM64_FULL_IMAGE_NAME)
+            if [ "$(IS_SRE_BRANCH)" = "True" ]; then
+              set -o pipefail
+              docker buildx imagetools create --progress=plain -t $(LINUX_FULL_IMAGE_NAME) $(LINUX_AMD64_FULL_IMAGE_NAME) $(LINUX_ARM64_FULL_IMAGE_NAME) 2>&1 | tee "$(Agent.TempDirectory)/sre-collector-manifest.log"
+            else
+              docker buildx imagetools create -t $(LINUX_FULL_IMAGE_NAME) $(LINUX_AMD64_FULL_IMAGE_NAME) $(LINUX_ARM64_FULL_IMAGE_NAME)
+            fi
             if [ $? -ne 0 ]; then
               echo "Error: Docker buildx imagetools create failed."
               exit 1
             fi
+            if [ "$(IS_SRE_BRANCH)" = "True" ]; then
+              digest=$(sed -nE 's/.*pushing (sha256:[0-9a-f]{64}) to .*/\1/p' "$(Agent.TempDirectory)/sre-collector-manifest.log" | sort -u)
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid collector manifest digest" >&2; exit 1; }
+              echo "##vso[task.setvariable variable=digest;isOutput=true]$digest"
+            fi
           retryCountOnTaskFailure: 1
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/
+          name: sreCollectorManifest
           displayName: 'Build: build and push image to dev ACR'
         - bash: |
             echo "=== Verifying multi-arch manifest list ==="
@@ -1076,6 +1104,16 @@ extends:
             export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
             export TRIVY_JAVA_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-java-db,public.ecr.aws/aquasecurity/trivy-java-db"
             for image in $(LINUX_FULL_IMAGE_NAME) $(KUBE_STATE_METRICS_IMAGE) $(NODE_EXPORTER_IMAGE); do
+              if [ "$(IS_SRE_BRANCH)" = "True" ] && [ "$image" = "$(LINUX_FULL_IMAGE_NAME)" ]; then
+                artifact_name="sre-trivy-collector-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)"
+                candidate_image="${image%:*}@$(sreCollectorManifest.digest)"
+                python3 .pipelines/pr-e2e/scan/scan_trivy.py \
+                  --published-image "$candidate_image" \
+                  --platform linux/amd64 \
+                  --output "$(Build.ArtifactStagingDirectory)/$artifact_name" || exit 1
+                echo "##vso[task.setvariable variable=artifactName;isOutput=true]$artifact_name"
+                continue
+              fi
               for i in {1..5}; do
                 trivy image --exit-code 0 --ignore-unfixed --no-progress --severity HIGH,CRITICAL,MEDIUM $image > trivy_output.log 2>&1
                 TRIVY_EXIT_CODE=$?
@@ -1097,7 +1135,8 @@ extends:
               fi
             done
           workingDirectory: $(Build.SourcesDirectory)
-          displayName: "Build: run trivy scan"
+          name: sreTrivy
+          displayName: "Build: run Trivy scans and retain collector JSON evidence"
         - task: CodeQL3000Finalize@0
           displayName: 'SDL: run codeql'
         - task: ComponentGovernanceComponentDetection@0
@@ -1446,10 +1485,20 @@ extends:
             mkdir -p $(Build.ArtifactStagingDirectory)/targetallocator
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
             
-            docker buildx imagetools create -t $(TARGET_ALLOCATOR_FULL_IMAGE_NAME) $(TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME) $(TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME)
+            if [ "$(IS_SRE_BRANCH)" = "True" ]; then
+              set -o pipefail
+              docker buildx imagetools create --progress=plain -t $(TARGET_ALLOCATOR_FULL_IMAGE_NAME) $(TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME) $(TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME) 2>&1 | tee "$(Agent.TempDirectory)/sre-targetallocator-manifest.log"
+            else
+              docker buildx imagetools create -t $(TARGET_ALLOCATOR_FULL_IMAGE_NAME) $(TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME) $(TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME)
+            fi
             if [ $? -ne 0 ]; then
               echo "Error: Docker buildx imagetools create failed."
               exit 1
+            fi
+            if [ "$(IS_SRE_BRANCH)" = "True" ]; then
+              digest=$(sed -nE 's/.*pushing (sha256:[0-9a-f]{64}) to .*/\1/p' "$(Agent.TempDirectory)/sre-targetallocator-manifest.log" | sort -u)
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid target allocator manifest digest" >&2; exit 1; }
+              echo "##vso[task.setvariable variable=digest;isOutput=true]$digest"
             fi
 
             # Get the manifest using docker buildx imagetools inspect with raw output
@@ -1464,6 +1513,7 @@ extends:
             echo "Contents of payload.json:"
             cat $(Build.ArtifactStagingDirectory)/targetallocator/payload.json
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/otel-allocator
+          name: sreTargetAllocatorManifest
           displayName: "Build: build and push target allocator image to dev ACR"
           condition: succeeded()
         - bash: |
@@ -1611,6 +1661,7 @@ extends:
           displayName: "Build: install golang $(GOLANG_VERSION)"
         - bash: |
             mkdir -p $(Build.ArtifactStagingDirectory)/linuxcfgreader
+            mkdir -p $(Build.ArtifactStagingDirectory)/linux/configuration-reader
             # Necessary due to necessary due to https://stackoverflow.com/questions/60080264/docker-cannot-build-multi-platform-images-with-docker-buildx
             sudo apt-get update && sudo apt-get -y install qemu binfmt-support qemu-user-static
             docker run --rm --privileged multiarch/qemu-user-static --reset -p yes
@@ -1620,6 +1671,13 @@ extends:
             docker buildx inspect --bootstrap
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
             docker buildx build . --platform=linux/amd64,linux/arm64 --file ./build/linux/configuration-reader/Dockerfile -t $(LINUX_CONFIG_READER_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/linux/configuration-reader/metadata.json --push # --cache-to type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:cfg,mode=max --cache-from type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:cfg
+            build_status=$?
+            if [ "$(IS_SRE_BRANCH)" = "True" ]; then
+              [ "$build_status" -eq 0 ] || exit "$build_status"
+              digest=$(jq -r '."containerimage.digest" // empty' "$(Build.ArtifactStagingDirectory)/linux/configuration-reader/metadata.json")
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid config reader manifest digest" >&2; exit 1; }
+              echo "##vso[task.setvariable variable=digest;isOutput=true]$digest"
+            fi
             docker pull $(LINUX_CONFIG_READER_FULL_IMAGE_NAME)
             MEDIA_TYPE=$(docker manifest inspect -v $(LINUX_CONFIG_READER_FULL_IMAGE_NAME) | jq '.Descriptor.mediaType')
             DIGEST=$(docker manifest inspect -v $(LINUX_CONFIG_READER_FULL_IMAGE_NAME) | jq '.Descriptor.digest')
@@ -1629,6 +1687,7 @@ extends:
             EOF
           retryCountOnTaskFailure: 1
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/
+          name: sreConfigReaderManifest
           displayName: "Build: build and push configuration reader image to dev ACR"
           condition: succeeded()
         - template: /.pipelines/azure-template-install-trivy.yml@self
@@ -1885,9 +1944,22 @@ extends:
               docker commit pushContainer $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION)
               docker rm pushContainer
         - powershell: |
+            $ErrorActionPreference = "Stop"
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            docker push $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $pushOutput = & { $ErrorActionPreference = "Continue"; docker push $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION) 2>&1 }
+            $pushExitCode = $LASTEXITCODE
+            $pushOutput | ForEach-Object { Write-Host $_ }
+            if ($pushExitCode -ne 0) { exit $pushExitCode }
+            if ("$(IS_SRE_BRANCH)" -eq "True") {
+              $imageDigest = $pushOutput | ForEach-Object {
+                if ("$_" -match 'digest:\s*(sha256:[0-9a-f]{64})') { $Matches[1] }
+              } | Select-Object -Last 1
+              if (-not $imageDigest) { throw "Windows 2019 image push did not return an immutable digest" }
+              Write-Host "##vso[task.setvariable variable=imageDigest;isOutput=true]$imageDigest"
+            }
           displayName: "Build: push image to dev ACR"
+          name: pushWindows2019
       - job: Windows2022_Prometheus_Collector
         displayName: "Build: windows 2022 prometheus-collector image"
         pool:
@@ -2065,9 +2137,22 @@ extends:
               docker commit pushContainer $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION)
               docker rm pushContainer
         - powershell: |
+            $ErrorActionPreference = "Stop"
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            docker push $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $pushOutput = & { $ErrorActionPreference = "Continue"; docker push $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION) 2>&1 }
+            $pushExitCode = $LASTEXITCODE
+            $pushOutput | ForEach-Object { Write-Host $_ }
+            if ($pushExitCode -ne 0) { exit $pushExitCode }
+            if ("$(IS_SRE_BRANCH)" -eq "True") {
+              $imageDigest = $pushOutput | ForEach-Object {
+                if ("$_" -match 'digest:\s*(sha256:[0-9a-f]{64})') { $Matches[1] }
+              } | Select-Object -Last 1
+              if (-not $imageDigest) { throw "Windows 2022 image push did not return an immutable digest" }
+              Write-Host "##vso[task.setvariable variable=imageDigest;isOutput=true]$imageDigest"
+            }
           displayName: "Build: push image to dev ACR"
+          name: pushWindows2022
       - job: WindowsMultiArch_Prometheus_Collector
         displayName: "Build: windows multi-arch prometheus-collector image"
         pool:
@@ -2084,6 +2169,8 @@ extends:
           WINDOWS_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_FULL_IMAGE_NAME'] ]
           WINDOWS_2019_BASE_IMAGE_VERSION: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_2019_BASE_IMAGE_VERSION'] ]
           WINDOWS_2022_BASE_IMAGE_VERSION: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_2022_BASE_IMAGE_VERSION'] ]
+          WINDOWS_2019_IMAGE_DIGEST: $[ dependencies.Windows2019_Prometheus_Collector.outputs['pushWindows2019.imageDigest'] ]
+          WINDOWS_2022_IMAGE_DIGEST: $[ dependencies.Windows2022_Prometheus_Collector.outputs['pushWindows2022.imageDigest'] ]
           skipComponentGovernanceDetection: true
         condition: and(succeeded(), eq(variables.BUILD_WINDOWS, true))
         templateContext:
@@ -2139,10 +2226,31 @@ extends:
             New-Item -Path "$(Build.ArtifactStagingDirectory)" -Name "windows" -ItemType "directory"
             @{"image.name"="$(WINDOWS_FULL_IMAGE_NAME)"} | ConvertTo-Json -Compress | Out-File -Encoding ascii $(Build.ArtifactStagingDirectory)/windows/metadata.json
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            docker manifest create $(WINDOWS_FULL_IMAGE_NAME) $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION) $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION)
-            docker manifest push $(WINDOWS_FULL_IMAGE_NAME)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ("$(IS_SRE_BRANCH)" -eq "True") {
+              $imageRepository = "$(WINDOWS_FULL_IMAGE_NAME)" -replace ':[^/:]+$', ''
+              $windows2019Digest = "$(WINDOWS_2019_IMAGE_DIGEST)"
+              $windows2022Digest = "$(WINDOWS_2022_IMAGE_DIGEST)"
+              if ($windows2019Digest -notmatch '^sha256:[0-9a-f]{64}$' -or
+                  $windows2022Digest -notmatch '^sha256:[0-9a-f]{64}$') {
+                throw "Both Windows child image digests are required"
+              }
+              docker manifest create $(WINDOWS_FULL_IMAGE_NAME) `
+                "$imageRepository@$windows2019Digest" "$imageRepository@$windows2022Digest"
+            } else {
+              docker manifest create $(WINDOWS_FULL_IMAGE_NAME) $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION) $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION)
+            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $digest = docker manifest push $(WINDOWS_FULL_IMAGE_NAME)
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Write-Output $digest
+            if ("$(IS_SRE_BRANCH)" -eq "True") {
+              if ($digest -notmatch '^sha256:[0-9a-f]{64}$') { throw "Windows manifest digest is missing" }
+              Write-Output "##vso[task.setvariable variable=digest;isOutput=true]$digest"
+            }
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/
           displayName: "Build: Windows multi-arch manifest"
+          name: sreWindowsManifest
         - task: AzureArtifacts.manifest-generator-task.manifest-generator-task.ManifestGeneratorTask@0
           condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
           displayName: "Ev2: generate image artifacts"
@@ -2301,6 +2409,93 @@ extends:
             git tag "v$(HELM_SEMVER)"
             git push origin "v$(HELM_SEMVER)"
           displayName: Tag commit with semver
+    # ci-dev-aks-tests has its own lock, shared with the config-tests pipeline (979); ADO locks per stage.
+    - stage: Deploy_Test_Cluster
+      lockBehavior: sequential
+      dependsOn: Build
+      # ponytail: PR dry-runs skip this stage so they don't queue behind 979; Deploy_AKS_Chart dry-runs the same chart.
+      condition: and(succeeded(), eq(variables.IS_MAIN_BRANCH, true))
+      jobs:
+      - deployment: Deploy_AKS_Chart_Test_Cluster
+        displayName: "Deploy/Validate: AKS tests cluster"
+        environment: Prometheus-Collector-ci-dev-aks-tests
+        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart_Test_Cluster')), eq(variables['System.StageAttempt'], 1))))
+        variables:
+          HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
+          HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
+          IMAGE_TAG: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
+          IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_IMAGE_TAG'] ]
+          HELM_FULL_IMAGE_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_FULL_IMAGE_NAME'] ]
+          IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_IMAGE_TAG'] ]
+          IMAGE_TAG_CONFIG_READER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_IMAGE_TAG'] ]
+          RETINA_VERSION: $[ stageDependencies.Build.DevClusterHelmChartFiles.outputs['setup.RETINA_VERSION'] ]
+          skipComponentGovernanceDetection: true
+        templateContext:
+            type: releaseJob
+            isProduction: false
+            inputs:
+            - input: pipelineArtifact
+              artifactName: dev-cluster-helm-chart
+              targetPath: $(Pipeline.Workspace)
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+              - task: HelmInstaller@1
+                displayName: Install Helm version
+                inputs:
+                  helmVersionToInstall: $(HELM_VERSION)
+              - bash: |
+                  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
+                      do
+                        sleep 30
+                        echo $(IMAGE_TAG)
+                        echo $(IMAGE_TAG_WINDOWS)
+                        echo $(IMAGE_TAG_TARGET_ALLOCATOR)
+                        echo $(IMAGE_TAG_CONFIG_READER)
+                        output=$(curl -s https://$(MCR_REGISTRY)/v2$(MCR_REPOSITORY)/tags/list)
+                        if (echo $output | grep $(IMAGE_TAG_WINDOWS)) && (echo $output | grep $(IMAGE_TAG)) && (echo $output | grep $(IMAGE_TAG_TARGET_ALLOCATOR)) && (echo $output | grep $(IMAGE_TAG_CONFIG_READER))
+                        then
+                          echo "Images are published to mcr"
+                          exit 0
+                        fi
+                      done
+                      echo "Images are not published to mcr within the timeout"
+                      exit 1
+                displayName: "Check images are pushed to dev MCR"
+                condition: eq(variables.IS_PR, false)
+                retryCountOnTaskFailure: 2
+              - bash: |
+                  export AKS_REGION="centralus"
+                  export AKS_RESOURCE_ID="/subscriptions/9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb/resourcegroups/ci-dev-aks-tests/providers/Microsoft.ContainerService/managedClusters/ci-dev-aks-tests"
+                  envsubst < $(Pipeline.Workspace)/azure-monitor-metrics-addon/Chart-template.yaml > $(Pipeline.Workspace)/azure-monitor-metrics-addon/Chart.yaml && envsubst < $(Pipeline.Workspace)/azure-monitor-metrics-addon/values-template.yaml > $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml
+                  ls $(Pipeline.Workspace)/azure-monitor-metrics-addon
+                  cd $(Pipeline.Workspace)/azure-monitor-metrics-addon
+                  helm dependency update
+                displayName: "Build: substitute chart version for 3p in Chart.yaml and values.yaml"
+              - bash: |
+                  if [ "$(IS_PR)" = "True" ]; then
+                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]--dry-run"
+                    echo "PR mode: Will validate charts with --dry-run (no actual deployment)"
+                  else
+                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]"
+                    echo "Main branch: Will perform actual deployment"
+                  fi
+                displayName: "Set dry-run flag based on PR status"
+              - task: HelmDeploy@0
+                displayName: "Deploy/Validate: ci-dev-aks-tests cluster"
+                inputs:
+                  connectionType: 'Azure Resource Manager'
+                  azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
+                  azureResourceGroup: 'ci-dev-aks-tests'
+                  kubernetesCluster: 'ci-dev-aks-tests'
+                  namespace: 'default'
+                  command: 'upgrade'
+                  chartType: 'FilePath'
+                  chartPath: '$(Pipeline.Workspace)/azure-monitor-metrics-addon/'
+                  releaseName: 'ama-metrics'
+                  waitForExecution: false
+                  arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml $(HELM_DRY_RUN_FLAG)
     - stage: Deploy
       lockBehavior: sequential
       dependsOn: Build
@@ -2514,88 +2709,6 @@ extends:
                   releaseName: 'retina'
                   waitForExecution: false
                   arguments: --install --values $(Pipeline.Workspace)/retina/values.yaml --skip-crds --version $(RETINA_VERSION) --set operator.enabled=true --set enabledPlugin_linux="\[dropreason\,packetforward\,linuxutil\,dns\,packetparser\]" --set logLevel=info --set operator.enableRetinaEndpoint=true --set image.tag=$(RETINA_VERSION) --set operator.tag=$(RETINA_VERSION) --set tolerations[0].key=CriticalAddonsOnly --set tolerations[0].operator=Exists --set tolerations[1].operator=Exists --set tolerations[1].effect=NoExecute --set tolerations[2].operator=Exists --set tolerations[2].effect=NoSchedule $(HELM_DRY_RUN_FLAG)
-
-      - deployment: Deploy_AKS_Chart_Test_Cluster
-        displayName: "Deploy/Validate: AKS tests cluster"
-        environment: Prometheus-Collector
-        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart_Test_Cluster')), eq(variables['System.StageAttempt'], 1))))
-        variables:
-          HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
-          HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
-          IMAGE_TAG: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
-          IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_IMAGE_TAG'] ]
-          HELM_FULL_IMAGE_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_FULL_IMAGE_NAME'] ]
-          IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_IMAGE_TAG'] ]
-          IMAGE_TAG_CONFIG_READER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_IMAGE_TAG'] ]
-          RETINA_VERSION: $[ stageDependencies.Build.DevClusterHelmChartFiles.outputs['setup.RETINA_VERSION'] ]
-          skipComponentGovernanceDetection: true
-        templateContext:
-            type: releaseJob
-            isProduction: false
-            inputs:
-            - input: pipelineArtifact
-              artifactName: dev-cluster-helm-chart
-              targetPath: $(Pipeline.Workspace)
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-              - task: HelmInstaller@1
-                displayName: Install Helm version
-                inputs:
-                  helmVersionToInstall: $(HELM_VERSION)
-              - bash: |
-                  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
-                      do
-                        sleep 30
-                        echo $(IMAGE_TAG)
-                        echo $(IMAGE_TAG_WINDOWS)
-                        echo $(IMAGE_TAG_TARGET_ALLOCATOR)
-                        echo $(IMAGE_TAG_CONFIG_READER)
-                        output=$(curl -s https://$(MCR_REGISTRY)/v2$(MCR_REPOSITORY)/tags/list)
-                        if (echo $output | grep $(IMAGE_TAG_WINDOWS)) && (echo $output | grep $(IMAGE_TAG)) && (echo $output | grep $(IMAGE_TAG_TARGET_ALLOCATOR)) && (echo $output | grep $(IMAGE_TAG_CONFIG_READER))
-                        then
-                          echo "Images are published to mcr"
-                          exit 0
-                        fi
-                      done
-                      echo "Images are not published to mcr within the timeout"
-                      exit 1
-                displayName: "Check images are pushed to dev MCR"
-                condition: eq(variables.IS_PR, false)
-                retryCountOnTaskFailure: 2
-              - bash: |
-                  export AKS_REGION="centralus"
-                  export AKS_RESOURCE_ID="/subscriptions/9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb/resourcegroups/ci-dev-aks-tests/providers/Microsoft.ContainerService/managedClusters/ci-dev-aks-tests"
-                  envsubst < $(Pipeline.Workspace)/azure-monitor-metrics-addon/Chart-template.yaml > $(Pipeline.Workspace)/azure-monitor-metrics-addon/Chart.yaml && envsubst < $(Pipeline.Workspace)/azure-monitor-metrics-addon/values-template.yaml > $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml
-                  ls $(Pipeline.Workspace)/azure-monitor-metrics-addon
-                  cd $(Pipeline.Workspace)/azure-monitor-metrics-addon
-                  helm dependency update
-                displayName: "Build: substitute chart version for 3p in Chart.yaml and values.yaml"
-              - bash: |
-                  if [ "$(IS_PR)" = "True" ]; then
-                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]--dry-run"
-                    echo "PR mode: Will validate charts with --dry-run (no actual deployment)"
-                  else
-                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]"
-                    echo "Main branch: Will perform actual deployment"
-                  fi
-                displayName: "Set dry-run flag based on PR status"
-              - task: HelmDeploy@0
-                displayName: "Deploy/Validate: ci-dev-aks-tests cluster"
-                inputs:
-                  connectionType: 'Azure Resource Manager'
-                  azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
-                  azureResourceGroup: 'ci-dev-aks-tests'
-                  kubernetesCluster: 'ci-dev-aks-tests'
-                  namespace: 'default'
-                  command: 'upgrade'
-                  chartType: 'FilePath'
-                  chartPath: '$(Pipeline.Workspace)/azure-monitor-metrics-addon/'
-                  releaseName: 'ama-metrics'
-                  waitForExecution: false
-                  arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml $(HELM_DRY_RUN_FLAG)
-
 
       - deployment: Deploy_AKS_Chart_OTel_Cluster
         displayName: "Deploy/Validate: AKS OTEL cluster"
@@ -3230,3 +3343,7 @@ extends:
           displayName: "Send TestKube Summary Notification"
           env:
             TEAMS_WEBHOOK_URL: $(TEAMS_WEBHOOK_URL)
+    - template: /.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml@self
+      parameters:
+        proxyOnly: ${{ parameters.proxyOnly }}
+        defaultOnly: ${{ parameters.defaultOnly }}
