@@ -45,11 +45,10 @@ variables:
 
 stages:
 - stage: Deploy
-  lockBehavior: sequential
   jobs:
   - deployment: Testkube
     displayName: "Test: AKS testkube tests"
-    environment: Prometheus-Collector
+    environment: Prometheus-Collector-ci-dev-aks-tests
     timeoutInMinutes: 360
     pool:
       name: Azure-Pipelines-CI-Test-EO
