@@ -809,8 +809,9 @@ var PendingReload = func(pod corev1.Pod, container string, windows bool) error {
 		return execCmdWithContext(ctx, K8sClient, Cfg, name, container, namespace, command)
 	}
 	if windows {
+		// Run 134665: the container reports Ready minutes before otelcollector serves the UI (no readinessProbe).
 		_, _, err := probe(pod.Name, container, pod.Namespace, []string{"powershell", "-Command",
-			`if ((Test-Path C:\filesystemwatcher.txt) -and (Get-Item C:\filesystemwatcher.txt).Length -gt 0) { exit 1 }`})
+			`if ((Test-Path C:\filesystemwatcher.txt) -and (Get-Item C:\filesystemwatcher.txt).Length -gt 0) { exit 1 }; $null = curl http://localhost:9090/api/v1/scrape_pools -UseBasicParsing`})
 		return err
 	}
 	if _, _, err := probe(pod.Name, container, pod.Namespace, []string{"sh", "-c",
@@ -843,6 +844,9 @@ func WaitForCollectorsSettled(since time.Time) { waitForSettled(since, "") }
 
 // WaitForReplicaSetSettled ignores the Windows DaemonSet, which parallel liveness specs restart on purpose.
 func WaitForReplicaSetSettled(since time.Time) { waitForSettled(since, "rsName") }
+
+// WaitForWindowsSettled covers only ama-metrics-win-node, the sole dsName entry in settledContainers.
+func WaitForWindowsSettled(since time.Time) { waitForSettled(since, "dsName") }
 
 func waitForSettled(since time.Time, key string) {
 	// Requiring unchanged container IDs across two polls catches a restart that starts between the checks.
