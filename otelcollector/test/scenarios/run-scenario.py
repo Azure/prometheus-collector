@@ -1757,7 +1757,22 @@ def test_report_sources(source):
     return texts, labels, files
 
 
-def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=None):
+def redact_failure(message, secrets=()):
+    # ponytail: pattern redaction plus known env values; a test echoing an unlabeled secret from elsewhere still leaks.
+    values = [*secrets, *(value for name, value in os.environ.items()
+                          if re.search(r"TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL", name, re.IGNORECASE))]
+    for value in sorted({v for v in values if isinstance(v, str) and len(v) >= 4}, key=len, reverse=True):
+        message = message.replace(value, "[redacted]")
+    message = re.sub(r"(?i)\b([\w.-]*(?:password|passwd|secret|token|key|credential|signature|sig|auth\w*)[\w.-]*)"
+                     r"(\s*[=:]\s*)(\"?)(?:bearer\s+)?[^\s\"]+", r"\1\2\3[redacted]", message)
+    message = re.sub(r"(?i)\bbearer\s+\S+", "Bearer [redacted]", message)
+    message = re.sub(r"\beyJ[\w-]+\.[\w-]+\.[\w-]*", "[redacted]", message)
+    message = re.sub(r"://[^/\s@]+@", "://[redacted]@", message)
+    message = re.sub(r"\?[^\s\"']+", "?[redacted]", message)
+    return " ".join(message.replace("##", "#").split())[:2000]
+
+
+def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=None, secrets=()):
     reports = {"junit.xml": [], "ginkgo.json": []}
     for path in private_artifacts.rglob("*"):
         verify_evidence_path(private_artifacts, path)
@@ -1923,8 +1938,12 @@ def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=Non
                         ("connection-refused", r"\bconnection refused\b"),
                     ) if re.search(pattern, query_error, re.IGNORECASE)), "other")
                     public_diagnostic = f"Query error: {category}"
+            message = failure.get("Message") if isinstance(failure, dict) else None
+            if actual == "failed" and isinstance(message, str) and message.strip():
+                redacted = "Failure: " + redact_failure(message, secrets)
+                public_diagnostic = f"{public_diagnostic}; {redacted}" if public_diagnostic else redacted
             if public_diagnostic:
-                safe_spec["Failure"]["Message"] = public_diagnostic
+                safe_spec.setdefault("Failure", {})["Message"] = public_diagnostic
                 scenario_diagnostics.append(public_diagnostic)
             duration = spec.get("RunTime")
             if type(duration) is int and 0 <= duration <= 604800 * 10**9:
@@ -2052,7 +2071,11 @@ def publish_testkube_evidence(destination, workflow, host=None, env=None, *, evi
             verify_evidence_path(private_base, private_artifacts)
             if not private_artifacts.is_dir():
                 raise RuntimeError("TestKube artifact directory is missing")
-            reports_passed = public_testkube_reports(private_artifacts, staged_artifacts, workflow=workflow)
+            env_values = [item.get("value") for item in (
+                ((submission.get("workflow") or {}).get("spec") or {}).get("container") or {}).get("env") or []
+                if isinstance(item, dict)]
+            reports_passed = public_testkube_reports(private_artifacts, staged_artifacts, workflow=workflow,
+                                                     secrets=env_values)
         except (OSError, RuntimeError) as failure:
             artifact_error = failure
         if public_artifacts.exists():
