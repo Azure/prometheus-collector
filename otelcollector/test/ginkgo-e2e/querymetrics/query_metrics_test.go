@@ -696,7 +696,8 @@ var _ = Describe("Query Metrics Test Suite", func() {
 			"volume_manager_total_volumes",
 			// "kubelet_node_config_error",
 			"kubelet_runtime_operations_total",
-			"kubelet_runtime_operations_errors_total",
+			// kubelet v1.36.5 creates this series only on a runtime error, so reimaged nodes lack it (fixed upstream in 1537ae18d0).
+			// "kubelet_runtime_operations_errors_total",
 			// "kubelet_runtime_operations_duration_seconds",
 			"kubelet_runtime_operations_duration_seconds_bucket",
 			"kubelet_runtime_operations_duration_seconds_sum",
