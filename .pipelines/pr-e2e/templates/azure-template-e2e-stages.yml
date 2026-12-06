@@ -1,0 +1,331 @@
+parameters:
+- name: scenarios
+  type: string
+  default: default,acns,otlp,acns-cilium,operator-secret-watch,proxy-custom-ca,ampls-proxy,ampls,proxy
+- name: proxyOnly
+  type: boolean
+  default: false
+- name: defaultOnly
+  type: boolean
+  default: false
+
+stages:
+- stage: TestRunnerImage
+  displayName: Copy latest TestKube runner to ACR
+  dependsOn: Build
+  condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), eq(variables.IS_SRE_BRANCH, true))
+  jobs:
+  - job: ImportRunner
+    templateContext:
+      type: releaseJob
+      isProduction: false
+    pool:
+      name: Azure-Pipelines-CI-Test-EO
+      image: ci-1es-managed-ubuntu-2204
+      os: linux
+    steps:
+    - task: AzureCLI@2
+      name: resolveRunner
+      displayName: Import latest Ginkgo runner and resolve its digest
+      inputs:
+        azureSubscription: ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -euo pipefail
+          [[ "$GOLANG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Go version: $GOLANG_VERSION" >&2; exit 1; }
+          runner_tag="${GOLANG_VERSION%.*}-azurelinux3.0"
+          acr_name="${TEST_RUNNER_ACR_REGISTRY%%.*}"
+          runner_repository="${TEST_RUNNER_ACR_REPOSITORY#/}"
+          az acr import --name "$acr_name" --source "mcr.microsoft.com/oss/go/microsoft/golang:$runner_tag" \
+            --image "$runner_repository:$runner_tag" --force
+          digest="$(az acr repository show --name "$acr_name" --image "$runner_repository:$runner_tag" --query digest -o tsv)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid test runner digest: $digest" >&2; exit 1; }
+          echo "##vso[task.setvariable variable=image;isOutput=true]$TEST_RUNNER_ACR_REGISTRY/$runner_repository@$digest"
+      env:
+        TEST_RUNNER_ACR_REGISTRY: $(TEST_RUNNER_ACR_REGISTRY)
+        TEST_RUNNER_ACR_REPOSITORY: $(TEST_RUNNER_ACR_REPOSITORY)
+        GOLANG_VERSION: $(GOLANG_VERSION)
+
+# Linux/amd64 findings apply to arm64 by policy, not by an independent arm64 scan.
+- stage: VulnerabilityScan
+  displayName: Compare build and baseline vulnerabilities
+  dependsOn: Build
+  condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), eq(variables.IS_SRE_BRANCH, true))
+  jobs:
+  - job: Scan
+    timeoutInMinutes: 240
+    templateContext:
+      inputs:
+      - input: pipelineArtifact
+        artifactName: $(producerTrivyArtifact)
+        targetPath: $(producerTrivyScan)
+      outputs:
+      - output: pipelineArtifact
+        displayName: Retain vulnerability comparison
+        condition: always()
+        targetPath: $(scanPublication)
+        artifactName: vulnerability-scan-$(scanAttempt)
+    pool:
+      name: Azure-Pipelines-CI-Test-EO
+      image: ci-1es-managed-ubuntu-2204
+      os: linux
+    variables:
+      producerTrivyArtifact: $[ stageDependencies.Build.Linux_Prometheus_Collector.outputs['sreTrivy.artifactName'] ]
+      scanAttempt: $(Build.BuildId)-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)
+      producerTrivyScan: $(Agent.TempDirectory)/producer-trivy-$(scanAttempt)
+      baselineCollectorImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:195b238b026fcf7cfef5fddf66d4ea8b305ad093d99171b3079089a665030324
+      scanEvidence: $(Agent.TempDirectory)/vulnerability-scan-$(scanAttempt)
+      scanTools: $(Agent.TempDirectory)/vulnerability-scan-tools-$(scanAttempt)
+      scanPublication: $(Build.ArtifactStagingDirectory)/vulnerability-scan-$(scanAttempt)
+    steps:
+    - bash: |
+        echo "##vso[task.setvariable variable=artifact;isOutput=true]vulnerability-scan-$(scanAttempt)"
+      name: scanIdentity
+    - checkout: self
+      clean: true
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.11'
+    - bash: |
+        set -euo pipefail
+        [[ ! -e "$SCAN_EVIDENCE" && ! -e "$SCAN_TOOLS" ]] || { echo "Scan paths must be new" >&2; exit 1; }
+        mkdir -p "$SCAN_EVIDENCE" "$SCAN_TOOLS"
+        version="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$PRODUCER_TRIVY_SCAN/trivy/metadata.json")"
+        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid producer Trivy version" >&2; exit 1; }
+        cd "$SCAN_TOOLS"
+        archive="trivy_${version}_Linux-64bit.tar.gz"
+        checksums="trivy_${version}_checksums.txt"
+        curl --fail --silent --show-error --location --retry 3 \
+          "https://github.com/aquasecurity/trivy/releases/download/v${version}/${archive}" -o "$archive"
+        curl --fail --silent --show-error --location --retry 3 \
+          "https://github.com/aquasecurity/trivy/releases/download/v${version}/${checksums}" -o "$checksums"
+        checksum="$(grep -E "[[:space:]]${archive}$" "$checksums" || true)"
+        [[ -n "$checksum" ]] || { echo "Trivy release checksum is missing" >&2; exit 1; }
+        printf '%s\n' "$checksum" | sha256sum --check
+        tar -xzf "$archive" trivy
+        rm "$archive" "$checksums"
+        chmod +x trivy
+        installed="$("$SCAN_TOOLS/trivy" --version --format json | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["Version"])')"
+        [[ "$installed" == "$version" ]] || { echo "Installed Trivy version does not match producer scan" >&2; exit 1; }
+        PATH="$SCAN_TOOLS:$PATH" "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_trivy.py" \
+          --baseline-image "$BASELINE_IMAGE" \
+          --platform linux/amd64 \
+          --producer-scan "$PRODUCER_TRIVY_SCAN" --output "$SCAN_EVIDENCE/scans"
+      displayName: Compare build and baseline with a shared Trivy DB
+      env:
+        PRODUCER_TRIVY_SCAN: $(producerTrivyScan)
+        PYTHON: python3
+        SCAN_EVIDENCE: $(scanEvidence)
+        SCAN_TOOLS: $(scanTools)
+        BASELINE_IMAGE: $(baselineCollectorImage)
+    - bash: |
+        set -euo pipefail
+        "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_qualys.py" \
+          --baseline-image "$BASELINE_IMAGE" \
+          --producer-scan "$PRODUCER_TRIVY_SCAN" --output "$SCAN_EVIDENCE/qualys"
+      displayName: Compare build and baseline Qualys QIDs
+      condition: succeededOrFailed()
+      env:
+        PRODUCER_TRIVY_SCAN: $(producerTrivyScan)
+        PYTHON: python3
+        SCAN_EVIDENCE: $(scanEvidence)
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        BASELINE_IMAGE: $(baselineCollectorImage)
+    - bash: |
+        set -euo pipefail
+        [[ ! -e "$SCAN_PUBLICATION" ]] || { echo "Scan publication path must be new" >&2; exit 1; }
+        mkdir "$SCAN_PUBLICATION"
+        if [[ -d "$SCAN_EVIDENCE/scans" ]]; then
+          mv "$SCAN_EVIDENCE/scans" "$SCAN_PUBLICATION/"
+        fi
+        if [[ -d "$SCAN_EVIDENCE/qualys" ]]; then
+          mv "$SCAN_EVIDENCE/qualys" "$SCAN_PUBLICATION/"
+        fi
+        printf 'Vulnerability scan job status: %s\n' "$AGENT_JOBSTATUS" \
+          > "$SCAN_PUBLICATION/scan-status.txt"
+      displayName: Always publish scan evidence
+      condition: always()
+      env:
+        SCAN_EVIDENCE: $(scanEvidence)
+        SCAN_PUBLICATION: $(scanPublication)
+
+  - job: WindowsQualys
+    displayName: Compare Windows Qualys QIDs
+    timeoutInMinutes: 240
+    strategy:
+      matrix:
+        WS2019:
+          windowsRelease: '2019'
+          baselineImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:5e7cd6c02b2a6b888fc0702fe943509bb1241b61cc8b65fc6f83e193abd71d06
+        WS2022:
+          windowsRelease: '2022'
+          baselineImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:80bb7123ff66dd7d771a8078fcd89a0688ba9b1ce8c97aaa6fab3cec72915698
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        displayName: Retain Windows Qualys comparison
+        condition: always()
+        targetPath: $(windowsPublication)
+        artifactName: vulnerability-windows-$(scanAttempt)
+    pool:
+      name: Azure-Pipelines-CI-Test-EO
+      image: ci-1es-managed-windows-2022
+      os: windows
+    variables:
+      WINDOWS_MANIFEST_DIGEST: $[ stageDependencies.Build.WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest'] ]
+      scanAttempt: $(Build.BuildId)-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)
+      windowsPublication: $(Build.ArtifactStagingDirectory)\windows-qualys-$(scanAttempt)
+    steps:
+    - powershell: |
+        Write-Output "##vso[task.setvariable variable=artifact;isOutput=true]vulnerability-windows-$(scanAttempt)"
+      name: scanIdentity
+    - checkout: self
+      clean: true
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.11'
+    - powershell: |
+        $ErrorActionPreference = 'Stop'
+        python -B "$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\scan\scan_qualys.py" `
+          --baseline-image "$env:BASELINE_IMAGE" --windows-manifest-digest "$env:WINDOWS_MANIFEST_DIGEST" `
+          --windows-release "$env:WINDOWS_RELEASE" --output "$env:SCAN_PUBLICATION"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      displayName: Scan baseline and build images with Windows CoMET
+      env:
+        BASELINE_IMAGE: $(baselineImage)
+        WINDOWS_MANIFEST_DIGEST: $(WINDOWS_MANIFEST_DIGEST)
+        WINDOWS_RELEASE: $(windowsRelease)
+        SCAN_PUBLICATION: $(windowsPublication)
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
+- ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',') }}:
+  - stage: Scenario_${{ replace(scenario, '-', '_') }}
+    displayName: Scenario ${{ scenario }}
+    lockBehavior: sequential
+    dependsOn:
+    - Build
+    - TestRunnerImage
+    condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), eq(dependencies.TestRunnerImage.result, 'Succeeded'), eq(variables.IS_SRE_BRANCH, true))
+    jobs:
+    - deployment: LockScenarioEnvironment
+      displayName: Acquire scenario environment lock
+      environment: Prometheus-Collector-${{ scenario }}
+      templateContext:
+        type: releaseJob
+        isProduction: false
+      pool:
+        name: Azure-Pipelines-CI-Test-EO
+        image: ci-1es-managed-ubuntu-2204
+        os: linux
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - bash: |
+                set -euo pipefail
+                [[ "$ENVIRONMENT_NAME" == "Prometheus-Collector-${{ scenario }}" ]]
+                echo "##vso[task.setvariable variable=environmentName;isOutput=true]$ENVIRONMENT_NAME"
+              name: lockedEnvironment
+    - job: ScenarioTestkube
+      displayName: Test scenario ${{ scenario }}
+      dependsOn: LockScenarioEnvironment
+      timeoutInMinutes: 1680
+      cancelTimeoutInMinutes: 60
+      templateContext:
+        outputs:
+        - output: pipelineArtifact
+          displayName: Retain TestKube and resource evidence
+          condition: always()
+          targetPath: $(scenarioPublication)
+          artifactName: scenario-e2e-$(scenarioAttempt)
+      variables:
+        scenarioEnvironment: $[ dependencies.LockScenarioEnvironment.outputs['LockScenarioEnvironment.lockedEnvironment.environmentName'] ]
+        IMAGE_TAG: $[ stageDependencies.Build.Linux_Prometheus_Collector.outputs['sreCollectorManifest.digest'] ]
+        IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest'] ]
+        IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Linux_Target_Allocator.outputs['sreTargetAllocatorManifest.digest'] ]
+        IMAGE_TAG_CONFIG_READER: $[ stageDependencies.Build.Linux_Config_Reader.outputs['sreConfigReaderManifest.digest'] ]
+        testRunnerImage: $[ stageDependencies.TestRunnerImage.ImportRunner.outputs['resolveRunner.image'] ]
+        skipComponentGovernanceDetection: true
+        scenarioAttempt: $(Build.BuildId)-${{ scenario }}-$(System.StageAttempt)-$(System.JobAttempt)
+        scenarioEvidence: $(Agent.TempDirectory)/scenario-evidence-$(scenarioAttempt)
+        scenarioPublication: $(Agent.TempDirectory)/scenario-publication-$(scenarioAttempt)
+        scenarioTools: $(Agent.TempDirectory)/scenario-tools-$(scenarioAttempt)
+        scenarioPython: $(Agent.TempDirectory)/scenario-python-$(scenarioAttempt)
+      pool:
+        ${{ if or(eq(scenario, 'proxy'), eq(scenario, 'proxy-custom-ca'), eq(scenario, 'ampls-proxy')) }}:
+          name: ama-e2e-private-${{ scenario }}
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+        ${{ else }}:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+      steps:
+      - bash: |
+          echo "##vso[task.setvariable variable=attempt;isOutput=true]$(scenarioAttempt)"
+        name: scenarioIdentity
+      - template: /.pipelines/pr-e2e/templates/azure-template-scenario.yml@self
+        parameters:
+          scenario: ${{ scenario }}
+          scenarios: ${{ parameters.scenarios }}
+          azureSubscription: ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)
+
+- stage: ScenarioApproval
+  displayName: Verify aggregate scenario evidence
+  dependsOn:
+  - Build
+  - TestRunnerImage
+  - VulnerabilityScan
+  - ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',') }}:
+    - Scenario_${{ replace(scenario, '-', '_') }}
+  condition: and(succeeded(), eq(variables.IS_SRE_BRANCH, true))
+  jobs:
+  - job: Aggregate
+    variables:
+      windowsManifestDigest: $[ stageDependencies.Build.WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest'] ]
+      SCAN_ARTIFACT_LINUX: $[ stageDependencies.VulnerabilityScan.Scan.outputs['scanIdentity.artifact'] ]
+      SCAN_ARTIFACT_WS2019: $[ stageDependencies.VulnerabilityScan.WindowsQualys.outputs['WS2019.scanIdentity.artifact'] ]
+      SCAN_ARTIFACT_WS2022: $[ stageDependencies.VulnerabilityScan.WindowsQualys.outputs['WS2022.scanIdentity.artifact'] ]
+      ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',') }}:
+        EXPECTED_ATTEMPT_${{ replace(scenario, '-', '_') }}: $[ stageDependencies.Scenario_${{ replace(scenario, '-', '_') }}.ScenarioTestkube.outputs['scenarioIdentity.attempt'] ]
+    pool:
+      name: Azure-Pipelines-CI-Test-EO
+      image: ci-1es-managed-ubuntu-2204
+      os: linux
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        condition: always()
+        targetPath: $(Agent.TempDirectory)/scenario-approval.json
+        artifactName: scenario-approval-$(Build.BuildId)-$(System.JobAttempt)
+    steps:
+    - checkout: self
+      clean: true
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.11'
+    - task: PipAuthenticate@1
+      inputs:
+        artifactFeeds: github-private
+        onlyAddExtraIndex: false
+    - task: DownloadPipelineArtifact@2
+      inputs:
+        buildType: current
+        targetPath: $(Agent.TempDirectory)/scenario-aggregate
+        patterns: |
+          scenario-e2e-$(Build.BuildId)-*/**
+          vulnerability-*/**
+    - bash: |
+        set -euo pipefail
+        python3 -m venv "$AGENT_TEMPDIRECTORY/aggregate-python"
+        python="$AGENT_TEMPDIRECTORY/aggregate-python/bin/python"
+        "$python" -m pip install -r "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/requirements.txt"
+        "$python" -B "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/run-scenario.py" aggregate \
+          --evidence "$AGENT_TEMPDIRECTORY/scenario-aggregate" \
+          --build-id "$BUILD_BUILDID" --source-sha "$BUILD_SOURCEVERSION" \
+          --windows-manifest-digest "$WINDOWS_MANIFEST_DIGEST" \
+          --output "$AGENT_TEMPDIRECTORY/scenario-approval.json"
+      displayName: Require all retained scenarios and complete scanner evidence
+      env:
+        WINDOWS_MANIFEST_DIGEST: $(windowsManifestDigest)
