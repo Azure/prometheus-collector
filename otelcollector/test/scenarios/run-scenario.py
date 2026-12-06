@@ -1536,6 +1536,31 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
     return document
 
 
+INTERRUPT = {"depth": 0, "pending": None}
+
+
+@contextmanager
+def defer_interrupt():
+    # A cancel sends one TERM; raising mid-restore strands the workflow hold, so raise after cleanup instead.
+    INTERRUPT["depth"] += 1
+    try:
+        yield
+    finally:
+        INTERRUPT["depth"] -= 1
+        pending = None
+        if not INTERRUPT["depth"]:
+            pending, INTERRUPT["pending"] = INTERRUPT["pending"], None
+    if pending:
+        raise RuntimeError(f"Scenario interrupted by signal {pending}")
+
+
+def interrupted(signum, frame):
+    if INTERRUPT["depth"]:
+        INTERRUPT["pending"] = signum
+        return
+    raise RuntimeError(f"Scenario interrupted by signal {signum}")
+
+
 def acquire_workflow_hold(host):
     hold = host.kube("get", "configmap", "ama-e2e-workflow-hold", "-n", "kube-system",
                      "--ignore-not-found", "-o", "json", private=True)
@@ -2621,39 +2646,40 @@ def settings_slot(host, variant, lifecycle):
         error = failure
         raise
     finally:
-        run_deadline = host.commands.deadline
-        host.commands.deadline = time.monotonic() + 600
-        try:
-            if getattr(host, "workflow_unsettled", False):
-                raise RuntimeError("TestKube execution not confirmed stopped; fixture restoration is unsafe")
-            cleanup_failures = []
-            if "config-processing-scenario-deny-fs-access" in variant["ginkgoLabels"]:
-                try:
-                    host.kube("delete", "servicemonitors.azmonitoring.coreos.com,podmonitors.azmonitoring.coreos.com",
-                              "-n", "default", "-l",
-                              f"ama-metrics.azure.com/scenario-run={uuid.UUID(host.args.run_id)}",
-                              "--ignore-not-found", "--wait=true", "--timeout=5m")
-                except (RuntimeError, ValueError, OSError, KeyError) as failure:
-                    cleanup_failures.append(f"Monitor cleanup failed: {failure}")
+        with defer_interrupt():
+            run_deadline = host.commands.deadline
+            host.commands.deadline = time.monotonic() + 600
             try:
-                restore(host, originals, preserve_settings, settings_identity)
-                if ksm_config_touched:
-                    verify_ksm_settings(host, originals.get(settings_identity))
-            except (RuntimeError, ValueError, OSError, KeyError) as failure:
-                cleanup_failures.append(f"Restoration failed: {failure}")
-            for name, original in reversed(list(istio_deployments.items())):
+                if getattr(host, "workflow_unsettled", False):
+                    raise RuntimeError("TestKube execution not confirmed stopped; fixture restoration is unsafe")
+                cleanup_failures = []
+                if "config-processing-scenario-deny-fs-access" in variant["ginkgoLabels"]:
+                    try:
+                        host.kube("delete", "servicemonitors.azmonitoring.coreos.com,podmonitors.azmonitoring.coreos.com",
+                                  "-n", "default", "-l",
+                                  f"ama-metrics.azure.com/scenario-run={uuid.UUID(host.args.run_id)}",
+                                  "--ignore-not-found", "--wait=true", "--timeout=5m")
+                    except (RuntimeError, ValueError, OSError, KeyError) as failure:
+                        cleanup_failures.append(f"Monitor cleanup failed: {failure}")
                 try:
-                    if configure_istio_deployment(host, name, original, False):
-                        host.kube("rollout", "status", f"deployment/{name}", "-n", "kube-system", "--timeout=5m")
+                    restore(host, originals, preserve_settings, settings_identity)
+                    if ksm_config_touched:
+                        verify_ksm_settings(host, originals.get(settings_identity))
                 except (RuntimeError, ValueError, OSError, KeyError) as failure:
-                    cleanup_failures.append(f"Istio fixture restoration failed: {failure}")
-            if cleanup_failures:
-                raise RuntimeError("; ".join(cleanup_failures))
-            host.cleanup_failed = False
-        except (RuntimeError, ValueError, OSError, KeyError) as restore_failure:
-            raise RuntimeError(f"Original: {error}; {restore_failure}") from restore_failure
-        finally:
-            host.commands.deadline = run_deadline
+                    cleanup_failures.append(f"Restoration failed: {failure}")
+                for name, original in reversed(list(istio_deployments.items())):
+                    try:
+                        if configure_istio_deployment(host, name, original, False):
+                            host.kube("rollout", "status", f"deployment/{name}", "-n", "kube-system", "--timeout=5m")
+                    except (RuntimeError, ValueError, OSError, KeyError) as failure:
+                        cleanup_failures.append(f"Istio fixture restoration failed: {failure}")
+                if cleanup_failures:
+                    raise RuntimeError("; ".join(cleanup_failures))
+                host.cleanup_failed = False
+            except (RuntimeError, ValueError, OSError, KeyError) as restore_failure:
+                raise RuntimeError(f"Original: {error}; {restore_failure}") from restore_failure
+            finally:
+                host.commands.deadline = run_deadline
 
 
 def render_chart(commands, evidence, outputs, source_sha, mapping, container_roles, otlp=False):
@@ -4396,46 +4422,47 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
         outcome.update(status="FAIL", error=str(failure))
         raise
     finally:
-        commands.deadline = None
-        try:
-            if getattr(host, "workflow_unsettled", False):
-                raise RuntimeError("TestKube execution not confirmed stopped; fixture restoration is unsafe")
+        with defer_interrupt():
+            commands.deadline = None
             try:
-                if baseline is not None:
-                    commands.deadline = time.monotonic() + 600
-                    try:
-                        restore(host, baseline, preserve_settings=ampls_proxy,
-                                settings_identity=("ConfigMap", lifecycle["settingsConfigMap"],
-                                                   lifecycle["namespace"]))
-                        verify_ksm_settings(host, baseline.get(("ConfigMap", lifecycle["settingsConfigMap"],
-                                                                 lifecycle["namespace"])))
-                    finally:
-                        commands.deadline = None
-            finally:
-                if reference_apps_ready:
-                    cleanup_reference_apps(host)
-            cleanup_completed = not getattr(host, "cleanup_failed", False)
-        except (RuntimeError, ValueError, OSError, KeyError) as failure:
-            outcome.update(status="FAIL", fixtureCleanupError=str(failure))
-            if outcome.get("error"):
-                raise RuntimeError(f"{outcome['error']}; fixture cleanup: {failure}") from failure
-            raise
-        finally:
-            try:
+                if getattr(host, "workflow_unsettled", False):
+                    raise RuntimeError("TestKube execution not confirmed stopped; fixture restoration is unsafe")
                 try:
-                    if hold_acquired and cleanup_completed:
-                        release_workflow_hold(host)
+                    if baseline is not None:
+                        commands.deadline = time.monotonic() + 600
+                        try:
+                            restore(host, baseline, preserve_settings=ampls_proxy,
+                                    settings_identity=("ConfigMap", lifecycle["settingsConfigMap"],
+                                                       lifecycle["namespace"]))
+                            verify_ksm_settings(host, baseline.get(("ConfigMap", lifecycle["settingsConfigMap"],
+                                                                     lifecycle["namespace"])))
+                        finally:
+                            commands.deadline = None
                 finally:
-                    outcome["resources"] = host.retain()
-                if outcome["status"] == "TESTS_PASSED":
-                    if not outcome["resources"].get("retained"):
-                        raise RuntimeError("Successful tests but retained resource inventory is incomplete")
-                    outcome["status"] = "PASS"
+                    if reference_apps_ready:
+                        cleanup_reference_apps(host)
+                cleanup_completed = not getattr(host, "cleanup_failed", False)
             except (RuntimeError, ValueError, OSError, KeyError) as failure:
-                outcome.update(status="FAIL", retentionError=str(failure))
+                outcome.update(status="FAIL", fixtureCleanupError=str(failure))
+                if outcome.get("error"):
+                    raise RuntimeError(f"{outcome['error']}; fixture cleanup: {failure}") from failure
                 raise
             finally:
-                save(args.evidence / "result.json", outcome)
+                try:
+                    try:
+                        if hold_acquired and cleanup_completed:
+                            release_workflow_hold(host)
+                    finally:
+                        outcome["resources"] = host.retain()
+                    if outcome["status"] == "TESTS_PASSED":
+                        if not outcome["resources"].get("retained"):
+                            raise RuntimeError("Successful tests but retained resource inventory is incomplete")
+                        outcome["status"] = "PASS"
+                except (RuntimeError, ValueError, OSError, KeyError) as failure:
+                    outcome.update(status="FAIL", retentionError=str(failure))
+                    raise
+                finally:
+                    save(args.evidence / "result.json", outcome)
     return outcome
 
 
@@ -4660,8 +4687,6 @@ def main(argv=None):
     elif args.action == "preflight":
         preflight(args, scenario, commands)
     else:
-        def interrupted(signum, frame):
-            raise RuntimeError(f"Scenario interrupted by signal {signum}")
         previous = {number: signal.signal(number, interrupted) for number in (signal.SIGINT, signal.SIGTERM)}
         try:
             with execution_lock(args.evidence):

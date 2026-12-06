@@ -780,3 +780,15 @@ def test_linked_execution_evidence_cannot_be_published_or_used_to_abort(scope, l
         assert not (destination / "testkube-executions").exists()
     finally:
         shutil.rmtree(root)
+
+
+def test_cancel_during_cleanup_raises_only_after_restore():
+    runner = load_runner()
+    restored = []
+    with pytest.raises(RuntimeError, match="signal 15"):
+        with runner["defer_interrupt"]():
+            runner["interrupted"](15, None)
+            restored.append("configmaps")
+    assert restored == ["configmaps"]
+    with pytest.raises(RuntimeError, match="signal 15"):
+        runner["interrupted"](15, None)
