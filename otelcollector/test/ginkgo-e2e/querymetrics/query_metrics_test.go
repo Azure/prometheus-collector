@@ -696,8 +696,7 @@ var _ = Describe("Query Metrics Test Suite", func() {
 			"volume_manager_total_volumes",
 			// "kubelet_node_config_error",
 			"kubelet_runtime_operations_total",
-			// Error counters only have series after a kubelet error; a freshly reimaged node has none.
-			// "kubelet_runtime_operations_errors_total",
+			"kubelet_runtime_operations_errors_total",
 			// "kubelet_runtime_operations_duration_seconds",
 			"kubelet_runtime_operations_duration_seconds_bucket",
 			"kubelet_runtime_operations_duration_seconds_sum",
