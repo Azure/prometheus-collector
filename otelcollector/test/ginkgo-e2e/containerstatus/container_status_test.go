@@ -1,6 +1,8 @@
 package containerstatus
 
 import (
+	"os"
+
 	"prometheus-collector/otelcollector/test/utils"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -25,7 +27,7 @@ var _ = DescribeTable("The containers should be running",
 	Entry("when checking the ama-metrics-operator-targets pod", "kube-system", "rsName", "ama-metrics-operator-targets", Label(utils.OperatorLabel)),
 	Entry("when checking the prometheus-node-exporter pod", "kube-system", "app", "prometheus-node-exporter", Label(utils.ArcExtensionLabel)),
 	Entry("when checking the retina-agent pods", "kube-system", "k8s-app", "retina", Label(utils.RetinaLabel)),
-	Entry("when checking the retina-agent-win pods", "kube-system", "k8s-app", "retina", Label(utils.RetinaLabel), Label(utils.WindowsLabel)),
+	Entry("when checking the retina-agent-win pods", "kube-system", "k8s-app", "retina-win", Label(utils.RetinaLabel), Label(utils.WindowsLabel)),
 )
 
 /*
@@ -41,7 +43,7 @@ var _ = DescribeTable("The pods should be scheduled in all nodes",
 	Entry("when checking the ama-metrics-node pods", "kube-system", "dsName", "ama-metrics-node", "linux"),
 	Entry("when checking the ama-metrics-win-node pods", "kube-system", "dsName", "ama-metrics-win-node", "windows", Label(utils.WindowsLabel)),
 	Entry("when checking the retina-agent pods", "kube-system", "k8s-app", "retina", "linux", Label(utils.RetinaLabel)),
-	Entry("when checking the retina-agent-win pods", "kube-system", "k8s-app", "retina", "windows", Label(utils.RetinaLabel), Label(utils.WindowsLabel)),
+	Entry("when checking the retina-agent-win pods", "kube-system", "k8s-app", "retina-win", "windows", Label(utils.RetinaLabel), Label(utils.WindowsLabel)),
 )
 
 /*
@@ -49,13 +51,14 @@ var _ = DescribeTable("The pods should be scheduled in all nodes",
  * The label and values are provided to get a list of pods only with that label.
  */
 var _ = DescribeTable("The pods should be scheduled in all Fips and ARM64 nodes",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, nodeLabelKey string, nodeLabelValue string) {
-		err := utils.CheckIfAllPodsScheduleOnSpecificNodesLabels(K8sClient, namespace, controllerLabelName, controllerLabelValue, nodeLabelKey, nodeLabelValue)
+	func(namespace string, controllerLabelName string, controllerLabelValue string, nodeLabelKey string, nodeLabelValue string, osLabel string) {
+		// Non-scenario workflows can select these checks without a specialized pool.
+		err := utils.CheckIfAllPodsScheduleOnSpecificNodesLabels(K8sClient, namespace, controllerLabelName, controllerLabelValue, nodeLabelKey, nodeLabelValue, osLabel, os.Getenv("SCENARIO_RUN_ID") != "")
 		Expect(err).NotTo(HaveOccurred())
 	},
-	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", "kubernetes.azure.com/fips_enabled", "true", Label(utils.FIPSLabel)),
-	Entry("when checking the ama-metrics-win-node pod", "kube-system", "dsName", "ama-metrics-win-node", "kubernetes.azure.com/fips_enabled", "true", Label(utils.WindowsLabel), Label(utils.FIPSLabel)),
-	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", "kubernetes.io/arch", "arm64", Label(utils.ARM64Label)),
+	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", "kubernetes.azure.com/fips_enabled", "true", "linux", Label(utils.FIPSLabel)),
+	Entry("when checking the ama-metrics-win-node pod", "kube-system", "dsName", "ama-metrics-win-node", "kubernetes.azure.com/fips_enabled", "true", "windows", Label(utils.WindowsLabel), Label(utils.FIPSLabel)),
+	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", "kubernetes.io/arch", "arm64", "linux", Label(utils.ARM64Label)),
 )
 
 /*

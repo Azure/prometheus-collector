@@ -1,0 +1,337 @@
+parameters:
+- name: azureSubscription
+  type: string
+- name: scenarios
+  type: string
+- name: scenario
+  type: string
+
+steps:
+- checkout: self
+  clean: true
+
+- bash: |
+    set -euo pipefail
+    python3 - "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/matrix.json" \
+      "$SCENARIOS" "$SCENARIO" <<'PY'
+    import json
+    import sys
+
+    with open(sys.argv[1], encoding="utf-8") as matrix_file:
+        rows = json.load(matrix_file)["scenarios"]
+    scenarios = sys.argv[2].split(",")
+    runnable = {row["id"] for row in rows if not row.get("blockedReason")}
+    if len(scenarios) != len(runnable) or set(scenarios) != runnable:
+        raise SystemExit("Pipeline scenarios must list each runnable matrix scenario exactly once")
+    if sys.argv[3] not in runnable:
+        raise SystemExit("Selected scenario is not runnable")
+    PY
+  displayName: "Validate runnable scenario selection"
+  env:
+    SCENARIO: ${{ parameters.scenario }}
+    SCENARIOS: ${{ parameters.scenarios }}
+
+- task: UsePythonVersion@0
+  inputs:
+    versionSpec: '3.11'
+  displayName: "Select scenario harness Python"
+
+- bash: |
+    set -euo pipefail
+    # The managed host image lacks unzip for HelmInstaller, and az/Bicep for AzureCLI tasks and the harness.
+    echo 'DPkg::Lock::Timeout "300";' | sudo tee /etc/apt/apt.conf.d/99ama-metrics-lock-timeout >/dev/null
+    sudo apt-get update
+    sudo apt-get install -y --no-install-recommends unzip jq gettext-base libicu70 dnsutils
+    command -v az || curl --fail --silent --show-error --location --retry 3 https://aka.ms/InstallAzureCLIDeb | sudo bash
+    if ! command -v bicep >/dev/null; then
+      AZURE_BICEP_USE_BINARY_FROM_PATH=false az bicep install
+      # AzureCLI tasks use their own AZURE_CONFIG_DIR, so Bicep must be on PATH.
+      sudo install -m 0755 "${AZURE_CONFIG_DIR:-$HOME/.azure}/bin/bicep" /usr/local/bin/bicep
+    fi
+    bicep --version
+    echo "##vso[task.setvariable variable=AZURE_BICEP_USE_BINARY_FROM_PATH]true"
+    if ! command -v kubectl; then
+      curl --fail --silent --show-error --location --retry 3 \
+        https://dl.k8s.io/release/v1.36.6/bin/linux/amd64/kubectl -o "$AGENT_TEMPDIRECTORY/kubectl"
+      echo "29818b6729dc9262b692307470d0558d027725e738be5dd47c760261868a2634  $AGENT_TEMPDIRECTORY/kubectl" | sha256sum --check
+      sudo install -m 0755 "$AGENT_TEMPDIRECTORY/kubectl" /usr/local/bin/kubectl
+    fi
+    for tool in unzip az kubectl jq envsubst dig; do command -v "$tool"; done
+  displayName: "Install scenario host prerequisites"
+
+- task: HelmInstaller@1
+  inputs:
+    helmVersionToInstall: '3.19.0'
+  displayName: "Install pinned harness Helm"
+
+- task: PipAuthenticate@1
+  inputs:
+    artifactFeeds: github-private
+    onlyAddExtraIndex: false
+  displayName: "Authenticate scenario package feed"
+
+- bash: |
+    set -euo pipefail
+    python3 -m venv "$SCENARIO_PYTHON"
+    "$SCENARIO_PYTHON/bin/python" -m pip install \
+      -r "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/requirements.txt"
+    mkdir "$SCENARIO_TOOLS"
+    cd "$SCENARIO_TOOLS"
+    curl --fail --silent --show-error --location --retry 3 \
+      https://github.com/kubeshop/testkube/releases/download/2.15.0/testkube_2.15.0_Linux_x86_64.tar.gz -o testkube.tar.gz
+    echo "8ec7af98d2b7c21a6f3e9f55c5bba49a59ab7f104a737e68fa5729158e37ce32  testkube.tar.gz" | sha256sum --check
+    tar -xzf testkube.tar.gz kubectl-testkube
+    rm testkube.tar.gz
+    chmod +x kubectl-testkube
+    command -v az > "$SCENARIO_TOOLS/az.real"
+    install -m 0755 "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/az-serialized.sh" "$SCENARIO_TOOLS/az"
+    echo "##vso[task.prependpath]$SCENARIO_TOOLS"
+    for tool in az kubectl helm bash jq envsubst timeout flock; do command -v "$tool"; done
+    ./kubectl-testkube run testworkflow --help > /dev/null
+    az bicep version
+  workingDirectory: $(Build.SourcesDirectory)
+  displayName: "Prepare scoped pinned CLI and verify harness prerequisites"
+  env:
+    SCENARIO_PYTHON: $(scenarioPython)
+    SCENARIO_TOOLS: $(scenarioTools)
+
+- task: AzureCLI@2
+  displayName: "Run authenticated scenario through existing TestKube harness"
+  timeoutInMinutes: 1560
+  inputs:
+    azureSubscription: ${{ parameters.azureSubscription }}
+    scriptType: bash
+    scriptLocation: inlineScript
+    keepAzSessionActive: true
+    inlineScript: |
+      set -euo pipefail
+      exec 9>"$SCENARIO_TOOLS/.scenario-active.lock"
+      flock -x 9
+      [[ ! -e "$SCENARIO_TOOLS/.scenario-closed" ]] || {
+        echo "Scenario cleanup already started; refusing a late runner" >&2
+        exit 1
+      }
+      stop_bootstrap_watcher() {
+        local status=$?
+        trap - EXIT
+        if [[ -n "${parent_watcher:-}" ]]; then
+          kill "$parent_watcher" 2>/dev/null || true
+          wait "$parent_watcher" 2>/dev/null || true
+        fi
+        if ! az --scenario-stop; then
+          echo "Unable to stop Azure CLI session refresh safely" >&2
+          status=1
+        fi
+        if [[ -n "${bootstrap_watcher:-}" ]]; then
+          kill "$bootstrap_watcher" 2>/dev/null || true
+          wait "$bootstrap_watcher" 2>/dev/null || true
+        fi
+        if [[ -n "${log_pid:-}" ]]; then wait "$log_pid" 2>/dev/null || true; fi
+        exit "$status"
+      }
+      stop_scenario() {
+        local status="$1"
+        trap - INT TERM
+        if [[ -n "${scenario_pid:-}" ]]; then
+          kill -TERM "$scenario_pid" 2>/dev/null || true
+          wait "$scenario_pid" 2>/dev/null || true
+        fi
+        exit "$status"
+      }
+      trap stop_bootstrap_watcher EXIT
+      trap 'stop_scenario 130' INT
+      trap 'stop_scenario 143' TERM
+      task_parent=$PPID
+      task_pid=$$
+      (
+        while kill -0 "$task_parent" 2>/dev/null; do sleep 1; done
+        kill -TERM "$task_pid" 2>/dev/null || true
+      ) &
+      parent_watcher=$!
+      subscription="$(az account show --query id -o tsv)"
+      [[ -n "$subscription" ]] || { echo "Azure service connection has no active subscription" >&2; exit 1; }
+      az --scenario-start "$subscription"
+      export SCENARIO_AZ_ISOLATE=true
+      max_run_seconds=28800
+      if [[ "$SCENARIO" == default || "$SCENARIO" == acns ]]; then max_run_seconds=86400; fi
+      SCENARIO_RUN_ID="$("$PYTHON" -c 'import uuid; print(uuid.uuid4())')"
+      publish_bootstrap() {
+        local proof="$SCENARIO_EVIDENCE/rbac-bootstrap.json"
+        local public="$SCENARIO_EVIDENCE/rbac-bootstrap-public.json"
+        while true; do
+          if [[ -f "$proof" && -f "$SCENARIO_EVIDENCE/rbac-bootstrap.ps1" ]] && jq -e \
+            --rawfile script "$SCENARIO_EVIDENCE/rbac-bootstrap.ps1" \
+            --arg buildId "$BUILD_BUILDID" --arg sourceSha "$BUILD_SOURCEVERSION" \
+            --arg scenario "$SCENARIO" --arg runId "$SCENARIO_RUN_ID" \
+            'select((.status == "waiting" or .status == "granted") and (.scope | type == "string") and (.principalId | type == "string")) |
+             {scope, principalId, roleDefinitionId, allowedRoleDefinitionIds, condition, status, script: $script,
+              buildId: $buildId, sourceSha: $sourceSha, scenario: $scenario, runId: $runId}' \
+            "$proof" > "$public.tmp" 2>/dev/null; then
+            mv "$public.tmp" "$public"
+            echo "##vso[artifact.upload containerfolder=scenario-rbac-bootstrap-$(Build.BuildId)-$SCENARIO-$(System.StageAttempt)-$(System.JobAttempt);artifactname=scenario-rbac-bootstrap-$(Build.BuildId)-$SCENARIO-$(System.StageAttempt)-$(System.JobAttempt)]$public"
+            return
+          fi
+          sleep 2
+        done
+      }
+      publish_bootstrap &
+      bootstrap_watcher=$!
+      install -d -m 700 -- "$SCENARIO_EVIDENCE-private"
+      "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/run-scenario.py" run \
+        --scenario "$SCENARIO" --run-id "$SCENARIO_RUN_ID" \
+        --subscription "$subscription" \
+        --testkube-version 2.15.0 \
+        --max-run-seconds "$max_run_seconds" \
+        --tools-bin "$SCENARIO_TOOLS" --evidence "$SCENARIO_EVIDENCE" \
+        > "$SCENARIO_EVIDENCE-private/runner.log" 2>&1 &
+      scenario_pid=$!
+      tail -n +1 --pid="$scenario_pid" -f "$SCENARIO_EVIDENCE-private/runner.log" &
+      log_pid=$!
+      wait "$scenario_pid"
+      scenario_pid=
+  env:
+    ENVIRONMENT_NAME: $(scenarioEnvironment)
+    IMAGE_TAG: $(IMAGE_TAG)
+    IMAGE_TAG_WINDOWS: $(IMAGE_TAG_WINDOWS)
+    IMAGE_TAG_TARGET_ALLOCATOR: $(IMAGE_TAG_TARGET_ALLOCATOR)
+    IMAGE_TAG_CONFIG_READER: $(IMAGE_TAG_CONFIG_READER)
+    SCENARIO: ${{ parameters.scenario }}
+    SCENARIO_EVIDENCE: $(scenarioEvidence)
+    SCENARIO_TOOLS: $(scenarioTools)
+    TEST_RUNNER_IMAGE: $(testRunnerImage)
+    PYTHON: $(scenarioPython)/bin/python
+
+- bash: |
+    set -euo pipefail
+    echo "##vso[task.setvariable variable=scenarioCleanupReady]false"
+    if [[ -d "$SCENARIO_TOOLS" ]]; then
+      flock -w 780 "$SCENARIO_TOOLS/.scenario-active.lock" \
+        bash -c ': > "$1"' _ "$SCENARIO_TOOLS/.scenario-closed" || {
+        : > "$SCENARIO_TOOLS/.scenario-closed"
+        echo "Scenario runner did not stop; retaining private files" >&2
+        exit 1
+      }
+    fi
+    echo "##vso[task.setvariable variable=scenarioCleanupReady]true"
+  displayName: "Wait for scenario runner to stop"
+  condition: always()
+  env:
+    SCENARIO_TOOLS: $(scenarioTools)
+
+- bash: |
+    set -euo pipefail
+    [[ ! -e "$SCENARIO_EVIDENCE-private/workflow-unsettled" ]] || exit 0
+    rm -f -- "$SCENARIO_EVIDENCE-private/kubeconfig"
+  displayName: "Always remove private scenario kubeconfig"
+  condition: and(always(), eq(variables.scenarioCleanupReady, 'true'))
+  env:
+    SCENARIO_EVIDENCE: $(scenarioEvidence)
+
+- bash: |
+    set -euo pipefail
+    [[ ! -e "$SCENARIO_EVIDENCE-private/workflow-unsettled" ]] || exit 0
+    rm -rf -- "$SCENARIO_EVIDENCE-private"
+  displayName: "Always remove private scenario evidence"
+  condition: and(always(), eq(variables.scenarioCleanupReady, 'true'))
+  env:
+    SCENARIO_EVIDENCE: $(scenarioEvidence)
+
+- bash: |
+    set -euo pipefail
+    python3 - "$SCENARIO_EVIDENCE" "$SCENARIO_PUBLICATION" <<'PY'
+    import json
+    from pathlib import Path
+    import re
+    import sys
+
+    secret_field_pattern = (
+        r"(?:password|passwd|secret|api[_-]?key|(?:secret[_-]?)?access[_-]?key|"
+        r"account[_-]?key|connection[_-]?string|client[_-]?secret|access[_-]?token|"
+        r"refresh[_-]?token|authorization|private[_-]?key|client-key-data|"
+        r"client-certificate-data|token)"
+    )
+    secret_fields = re.compile(r"(?i)^" + secret_field_pattern + "$")
+    credential_resource = re.compile(r"""(?i)\bkind["']?\s*:\s*["']?(?:secret|config)\b""")
+    private_path = re.compile(
+        r"(?i)(?:^|/)(?:kubeconfig[^/]*|[.]kube|[.]azure|[.]git|cache|db|"
+        r"credentials[^/]*|[.]?env|config[.]json)(?:/|$)"
+    )
+
+    def redact(text):
+        text = re.sub(
+            r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+            "[REDACTED PRIVATE KEY]", text, flags=re.DOTALL,
+        )
+        text = re.sub(r"(?i)((?:bearer|basic)\s+)[A-Za-z0-9._~+/-]+=*", r"\1[REDACTED]", text)
+        text = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[REDACTED]@", text)
+        text = re.sub(
+            r"(?i)([?&](?:sig|token|access_token|client_secret|password)=)[^&\s\"'<>]+",
+            r"\1[REDACTED]", text,
+        )
+        return re.sub(
+            r"(?im)(\b" + secret_field_pattern + r"\s*[:=]\s*)"
+            r"(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,}<]+)",
+            r"\1[REDACTED]", text,
+        )
+
+    def sanitize(value):
+        if isinstance(value, dict):
+            if value.get("kind") in ("Secret", "Config"):
+                return {"kind": value["kind"], "publication": "credential resource omitted"}
+            return {
+                key: "[REDACTED]" if secret_fields.fullmatch(key) else sanitize(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [sanitize(item) for item in value]
+        if isinstance(value, str):
+            return "[REDACTED CREDENTIAL RESOURCE]" if credential_resource.search(value) else redact(value)
+        return value
+
+    source_input, publication_input = (Path(value) for value in sys.argv[1:])
+    if source_input.is_symlink() or publication_input.is_symlink() or publication_input.exists():
+        raise SystemExit("Scenario evidence source or publication path is unsafe")
+    source, publication = source_input.resolve(), publication_input.resolve()
+    if publication.is_relative_to(source) or source.is_relative_to(publication):
+        raise SystemExit("Scenario evidence source and publication paths must be separate")
+    if source.exists() and not source.is_dir():
+        raise SystemExit("Scenario evidence source must be a directory")
+    publication.mkdir(parents=True)
+    if source.is_dir():
+        for path in sorted(source.rglob("*")):
+            relative = path.relative_to(source)
+            name = relative.as_posix()
+            if path.is_symlink() or not path.resolve().is_relative_to(source):
+                raise SystemExit(f"Refuse linked or escaped scenario evidence: {name}")
+            if (not path.is_file() or path.name.casefold() in {"commands.json", "environment.json"}
+                    or path.suffix.lower() not in {".json", ".xml"}
+                    or private_path.search(name)):
+                continue
+            text = path.read_text(encoding="utf-8-sig")
+            if path.suffix.lower() == ".json":
+                text = json.dumps(sanitize(json.loads(text)), indent=2) + "\n"
+            else:
+                text = redact(text)
+            target = publication / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+    PY
+  displayName: "Stage safe scenario evidence"
+  condition: always()
+  env:
+    SCENARIO_EVIDENCE: $(scenarioEvidence)
+    SCENARIO_PUBLICATION: $(scenarioPublication)
+
+- task: PublishTestResults@2
+  displayName: "Always publish TestKube JUnit"
+  condition: always()
+  inputs:
+    testResultsFormat: JUnit
+    searchFolder: $(scenarioPublication)
+    testResultsFiles: |
+      */configprocessing/testkube-executions/**/artifacts/**/junit.xml
+      */alias-ingestion/testkube-executions/**/artifacts/**/junit.xml
+      health/**/artifacts/**/junit.xml
+    failTaskOnFailedTests: true
+    failTaskOnMissingResultsFile: true
+    testRunTitle: Scenario ${{ parameters.scenario }} build $(Build.BuildId) source $(Build.SourceVersion)
