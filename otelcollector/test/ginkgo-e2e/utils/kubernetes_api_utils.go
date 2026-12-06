@@ -478,7 +478,7 @@ func watchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, l
 	for {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("%w; last observed %s status: %s", ctx.Err(), containerName, lastStatus)
+			return fmt.Errorf("%w; action completed: %t; last observed %s status: %s", ctx.Err(), actionDone == nil, containerName, lastStatus)
 		case err := <-actionDone:
 			if err != nil {
 				return err
@@ -487,9 +487,9 @@ func watchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, l
 		case event, ok := <-watcher.ResultChan():
 			if !ok {
 				if err := ctx.Err(); err != nil {
-					return fmt.Errorf("%w; last observed %s status: %s", err, containerName, lastStatus)
+					return fmt.Errorf("%w; action completed: %t; last observed %s status: %s", err, actionDone == nil, containerName, lastStatus)
 				}
-				return fmt.Errorf("%s=%s pod did not restart before timeout; last observed %s status: %s", labelName, labelValue, containerName, lastStatus)
+				return fmt.Errorf("%s=%s pod did not restart before timeout; action completed: %t; last observed %s status: %s", labelName, labelValue, actionDone == nil, containerName, lastStatus)
 			}
 			if event.Type != "MODIFIED" {
 				continue
