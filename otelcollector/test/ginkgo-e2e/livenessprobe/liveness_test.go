@@ -145,7 +145,7 @@ var _ = Describe("When the windows prometheus-collector container liveness probe
 			},
 		)
 		Expect(err).NotTo(HaveOccurred())
-		time.Sleep(300 * time.Second)
+		utils.WaitForWindowsSettled(time.Time{})
 	})
 
 	Specify("the TokenConfig.json file has updated from mdsd, the container should restart", Label(utils.MDSDLabel), func() {
@@ -155,5 +155,7 @@ var _ = Describe("When the windows prometheus-collector container liveness probe
 			},
 		)
 		Expect(err).NotTo(HaveOccurred())
+		// Run 134665: prometheusui started 3s after this spec and hit a Windows collector mid-restart.
+		utils.WaitForWindowsSettled(time.Time{})
 	})
 })

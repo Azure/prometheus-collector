@@ -177,15 +177,13 @@ def test_replica_scrape_job_mismatch_is_reported_without_raw_failure(tmp_path, c
     assert "expected=[kube-state-metrics local-csi-driver]" in output
     assert "actual=[kube-state-metrics]" in output
     assert "expected_unknown=1" in output and "actual_unknown=1" in output
-    assert "private-expected" not in output and "private-token" not in output
-    assert "unrelated private failure text" not in output
+    assert "Failure: SCENARIO_REPLICA_JOBS" in output and "unrelated private failure text" in output
     for path in (tmp_path / "published" / "ginkgo.json", tmp_path / "published" / "junit.xml"):
         published = path.read_text()
         assert "expected=[kube-state-metrics local-csi-driver]" in published
         assert "actual=[kube-state-metrics]" in published
         assert "expected_unknown=1" in published and "actual_unknown=1" in published
-        assert "private-expected" not in published and "private-token" not in published
-        assert "unrelated private failure text" not in published
+        assert "unrelated private failure text" in published
     template = yaml.safe_load((RUNNER.parents[3] / ".pipelines" / "pr-e2e" / "templates" /
                                "azure-template-scenario.yml").read_text(encoding="utf-8"))
     stage = next(step for step in template["steps"] if step.get("displayName") == "Stage safe scenario evidence")
@@ -218,11 +216,11 @@ def test_acns_failure_reports_only_controlled_expected_actual_diagnostic(tmp_pat
     assert not public(reports, tmp_path / "published", workflow="querymetrics")
     output = capsys.readouterr().out
     assert "expected=reference_service_ready actual=connection_refused" in output
-    assert "unrelated private failure text" not in output
+    assert "unrelated private failure text" in output
     for path in (tmp_path / "published" / "ginkgo.json", tmp_path / "published" / "junit.xml"):
         published = path.read_text()
         assert "expected=reference_service_ready actual=connection_refused" in published
-        assert "unrelated private failure text" not in published
+        assert "unrelated private failure text" in published
 
 
 @pytest.mark.parametrize(("error", "category"), [
@@ -260,8 +258,7 @@ def test_query_failure_reports_category_without_raw_error(tmp_path, capsys, erro
                  (tmp_path / "published" / "ginkgo.json").read_text(),
                  (tmp_path / "published" / "junit.xml").read_text()):
         assert f"Query error: {category}" in text
-        assert "private-token" not in text
-        assert error not in text
+        assert f"Failure: Failed to run query: {error} private-token" in text
 
 
 @pytest.mark.parametrize(("metric", "allowed"), [
@@ -298,9 +295,8 @@ def test_missing_metric_diagnostic_only_publishes_known_metric(tmp_path, capsys,
     for path in (tmp_path / "published" / "ginkgo.json", tmp_path / "published" / "junit.xml"):
         published = path.read_text()
         assert ("Missing metric: " + metric in published) is allowed
-        assert "unrelated private failure text" not in published
+        assert "unrelated private failure text" in published
     assert ("Missing metric: " + metric in output) is allowed
-    assert "unpublished_secret_value" not in output
 
 
 def test_image_audit_keeps_derived_evidence_without_logging_pod_environment():

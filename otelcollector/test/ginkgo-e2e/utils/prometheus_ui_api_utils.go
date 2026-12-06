@@ -99,20 +99,20 @@ func queryPromUIFromPodList(clientset *kubernetes.Clientset, cfg *rest.Config, p
 		}
 		stdout, _, err := ExecCmd(clientset, cfg, pod.Name, containerName, namespace, command)
 		if err != nil {
-			return err
+			return fmt.Errorf("pod %s: %w", pod.Name, err)
 		}
 
 		if stdout == "" {
-			return fmt.Errorf("Curl for %s was empty", queryPath)
+			return fmt.Errorf("pod %s: Curl for %s was empty", pod.Name, queryPath)
 		}
 
 		err = json.Unmarshal([]byte(stdout), &result[i])
 		if err != nil {
-			return fmt.Errorf("Failed to unmarshal the json: %s", err.Error())
+			return fmt.Errorf("pod %s: Failed to unmarshal the json: %s", pod.Name, err.Error())
 		}
 
 		if result[i].Status != "success" {
-			return fmt.Errorf("Failed to query from Prometheus UI: %s", stdout)
+			return fmt.Errorf("pod %s: Failed to query from Prometheus UI: %s", pod.Name, stdout)
 		}
 
 		if !isReplicaSet {
