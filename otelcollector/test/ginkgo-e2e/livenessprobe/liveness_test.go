@@ -19,6 +19,10 @@ const (
 	windowsRestartTimeout = int64(600)
 	// A fresh Linux container waits initialDelaySeconds=120, then 3x15s probe failures before restarting.
 	linuxRestartTimeout = int64(240)
+	// Run 134630: a Ready collector starts the TokenConfig inotify watch ~40s later, just before writing the
+	// start-time file; an earlier append is never seen. The sleep covers inotifywait establishing its watch.
+	linuxTokenConfigUpdate = "until [ -s /opt/microsoft/liveness/azmon-container-start-time ]; do sleep 1; done; sleep 2; " +
+		"echo ' ' >> /etc/mdsd.d/config-cache/metricsextension/TokenConfig.json"
 )
 
 // All events that restart the replicaset pods need to be run sequentially to not conflict.
@@ -63,7 +67,7 @@ var _ = Describe("When replicaset prometheus-collector container liveness probe 
 	Specify("the TokenConfig.json file has updated from mdsd, the container should restart", Label(utils.MDSDLabel), func() {
 		err := utils.WatchForPodRestart(K8sClient, "kube-system", "rsName", "ama-metrics", 180, "prometheus-collector",
 			"inotifyoutput-mdsd-config.txt has been updated - mdsd config changed", func(ctx context.Context) error {
-				return utils.GetAndUpdateTokenConfig(ctx, K8sClient, Cfg, "kube-system", "rsName", "ama-metrics", "prometheus-collector", []string{"bash", "-c", "echo ' ' >> /etc/mdsd.d/config-cache/metricsextension/TokenConfig.json"})
+				return utils.GetAndUpdateTokenConfig(ctx, K8sClient, Cfg, "kube-system", "rsName", "ama-metrics", "prometheus-collector", []string{"bash", "-c", linuxTokenConfigUpdate})
 			},
 		)
 		Expect(err).NotTo(HaveOccurred())
@@ -106,7 +110,7 @@ var _ = Describe("When the daemonset prometheus-collector container liveness pro
 	Specify("the TokenConfig.json file has updated from mdsd, the container should restart", Label(utils.MDSDLabel), func() {
 		err := utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-node", 180, "prometheus-collector",
 			"inotifyoutput-mdsd-config.txt has been updated - mdsd config changed", func(ctx context.Context) error {
-				return utils.GetAndUpdateTokenConfig(ctx, K8sClient, Cfg, "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", []string{"bash", "-c", "echo ' ' >> /etc/mdsd.d/config-cache/metricsextension/TokenConfig.json"})
+				return utils.GetAndUpdateTokenConfig(ctx, K8sClient, Cfg, "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", []string{"bash", "-c", linuxTokenConfigUpdate})
 			},
 		)
 		Expect(err).NotTo(HaveOccurred())
