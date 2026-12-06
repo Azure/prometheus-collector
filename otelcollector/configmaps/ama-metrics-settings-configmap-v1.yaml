@@ -115,6 +115,11 @@ data:
   #     namespaces:
   #     - kube-system
   #     - default
+  #   # Optional: require callers of the kube-state-metrics endpoints to authenticate with a Kubernetes token
+  #   # allowed to get the /metrics non-resource URL. The ama-metrics replicaset sends its token automatically.
+  #   # Other scrapers of ama-metrics-ksm get 401/403 unless their identity is granted get on /metrics.
+  #   # To turn it off again, set auth_filter: false (removing the key keeps it on until the ama-metrics-ksm pod restarts).
+  #   auth_filter: true
 metadata:
   name: ama-metrics-settings-configmap
   namespace: kube-system
