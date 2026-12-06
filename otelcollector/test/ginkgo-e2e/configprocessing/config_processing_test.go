@@ -1785,6 +1785,8 @@ var _ = Describe("Credential reload and allowlist transitions, not valid-passwor
 						return monitorTransitionState(jobs, "admin", false)
 					}, 8*time.Minute, 15*time.Second).Should(Succeed())
 					utils.WaitForCollectorsSettled(settingsStarted)
+					// No readinessProbe: the Prometheus UI starts ~40s after the container is "ready".
+					Eventually(func() error { return monitorTransitionState(jobs, "admin", false) }, 3*time.Minute, 10*time.Second).Should(Succeed())
 					instance, err = utils.AllocatorInstance()
 					Expect(err).NotTo(HaveOccurred())
 					utils.ReplaceAuthSecret(map[string][]byte{"username": []byte("deliberately-invalid-test-user"), "password": []byte("pwd")})

@@ -17,6 +17,8 @@ const (
 	windowsConfigMessage      = "Config Map Updated or DCR/DCE updated since agent started"
 	// A fresh Windows container waits initialDelaySeconds=300, then 3x60s probe failures, then a slow restart.
 	windowsRestartTimeout = int64(600)
+	// A fresh Linux container waits initialDelaySeconds=120, then 3x15s probe failures before restarting.
+	linuxRestartTimeout = int64(240)
 )
 
 // All events that restart the replicaset pods need to be run sequentially to not conflict.
@@ -36,13 +38,13 @@ var _ = Describe("When replicaset prometheus-collector container liveness probe 
 			time.Sleep(120 * time.Second)
 		},
 		Entry("otelcollector is not running, the container should restart", "kube-system", "rsName", "ama-metrics", "prometheus-collector",
-			otelTerminationMessage, "otelcollector", int64(120),
+			otelTerminationMessage, "otelcollector", linuxRestartTimeout,
 		),
 		Entry("MetricsExtension is not running, the container should restart", "kube-system", "rsName", "ama-metrics", "prometheus-collector",
-			metricsTerminationMessage, "MetricsExtension", int64(120),
+			metricsTerminationMessage, "MetricsExtension", linuxRestartTimeout,
 		),
 		Entry("mdsd is not running, the container should restart", "kube-system", "rsName", "ama-metrics", "prometheus-collector",
-			mdsdTerminationMessage, "mdsd -a -A -e", int64(120), Label(utils.MDSDLabel),
+			mdsdTerminationMessage, "mdsd -a -A -e", linuxRestartTimeout, Label(utils.MDSDLabel),
 		),
 	)
 
