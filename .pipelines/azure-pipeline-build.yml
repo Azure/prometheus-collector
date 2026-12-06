@@ -2413,6 +2413,8 @@ extends:
     - stage: Deploy_Test_Cluster
       lockBehavior: sequential
       dependsOn: Build
+      # ponytail: PR dry-runs skip this stage so they don't queue behind 979; Deploy_AKS_Chart dry-runs the same chart.
+      condition: and(succeeded(), eq(variables.IS_MAIN_BRANCH, true))
       jobs:
       - deployment: Deploy_AKS_Chart_Test_Cluster
         displayName: "Deploy/Validate: AKS tests cluster"
