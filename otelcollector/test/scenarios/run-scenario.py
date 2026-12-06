@@ -1570,9 +1570,64 @@ def acquire_workflow_hold(host):
                   f"--from-literal=runId={run_id}")
         return
     hold = json.loads(hold)
-    if hold.get("data", {}).get("runId") != "":
-        raise RuntimeError("Existing TestKube workflow hold blocks cluster reuse; verify the prior execution before clearing it")
-    patch_workflow_hold(host, hold, "", run_id)
+    stale = hold.get("data", {}).get("runId", "")
+    if stale:
+        # The per-cluster pipeline ExclusiveLock is held, so any existing hold is from an abandoned run.
+        print(f"Taking over stale TestKube workflow hold from run {stale}", flush=True)
+        abort_orphaned_executions(host)
+        cleanup_orphaned_fixtures(host, stale)
+    patch_workflow_hold(host, hold, stale, run_id)
+
+
+def abort_orphaned_executions(host):
+    # A run abandoned before bootstrap_testkube leaves no TestKube to abort.
+    if not host.kube("get", "namespace", "testkube", "--ignore-not-found", "-o", "name").strip():
+        return
+    env = dict(os.environ, KUBECONFIG=str(host.kubeconfig))
+    if getattr(host.args, "tools_bin", None):
+        env["PATH"] = os.pathsep.join([str(host.args.tools_bin), env.get("PATH", "")])
+    terminal = {"passed", "failed", "aborted", "canceled", "cancelled", "timeout", "skipped"}
+    deadline = time.monotonic() + 300
+    while True:
+        executions = host.commands.run([host.args.kubectl, "testkube", "get", "testworkflowexecution",
+                                        "--output", "json"], env=env, json_output=True, private=True)
+        if not isinstance(executions, list):
+            raise RuntimeError("Cannot list TestKube executions; refusing to take over the stale hold")
+        active = [execution for execution in executions
+                  if (execution.get("result") or {}).get("status") not in terminal]
+        if not active:
+            return
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Orphaned TestKube executions still running: "
+                               + ", ".join(str(execution.get("id")) for execution in active))
+        for execution in active:
+            print(f"Aborting orphaned TestKube execution {execution.get('id')} "
+                  f"({(execution.get('workflow') or {}).get('name')}, "
+                  f"{(execution.get('result') or {}).get('status')})", flush=True)
+            try:
+                host.commands.run([host.args.kubectl, "testkube", "abort", "testworkflowexecution",
+                                   str(execution["id"])], env=env, private=True)
+            except RuntimeError as failure:
+                print(f"Abort of {execution.get('id')} failed: {failure}; rechecking", flush=True)
+        time.sleep(10)
+
+
+def cleanup_orphaned_fixtures(host, stale):
+    # Setup recreates fixed-name fixtures; only the abandoned run's run-scoped resources would leak.
+    stale = uuid.UUID(stale)
+    host.kube("delete", "namespace", *(name + "-" + stale.hex for name in FIXTURE_NAMESPACES),
+              "--ignore-not-found", "--wait=true", "--timeout=5m")
+    host.kube("delete", "role,rolebinding", "ama-settings-runner-" + stale.hex, "-n", "default",
+              "--ignore-not-found")
+    # A run abandoned before the addon install leaves no monitor CRDs, and deleting an unknown type fails.
+    if host.kube("get", "crd", "servicemonitors.azmonitoring.coreos.com", "--ignore-not-found", "-o", "name").strip():
+        host.kube("delete", "servicemonitors.azmonitoring.coreos.com,podmonitors.azmonitoring.coreos.com",
+                  "-n", "default", "-l", f"ama-metrics.azure.com/scenario-run={stale}",
+                  "--ignore-not-found", "--wait=true", "--timeout=5m")
+        host.kube("delete", "servicemonitors.azmonitoring.coreos.com",
+                  "scenario-network-probe-" + hashlib.sha256(str(stale).encode("utf-8")).hexdigest()[:16],
+                  "-n", "default", "--ignore-not-found", "--wait=true", "--timeout=5m")
+    print(f"Cleared run-scoped fixtures of stale run {stale}", flush=True)
 
 
 def patch_workflow_hold(host, hold, old_run_id, new_run_id):

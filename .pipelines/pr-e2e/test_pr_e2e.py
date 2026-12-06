@@ -2310,12 +2310,27 @@ def test_workflow_hold_and_unsettled_cleanup_fail_closed():
     hold = {"metadata": {"uid": "hold-uid", "resourceVersion": "1"}, "data": {"runId": previous_run}}
 
     class LockedHost:
-        def __init__(self, run_id):
-            self.args = SimpleNamespace(run_id=run_id)
+        def __init__(self, run_id, listings=()):
+            self.args = SimpleNamespace(run_id=run_id, kubectl="kubectl", tools_bin=None)
+            self.kubeconfig = Path("unused-kubeconfig")
             self.calls = []
+            self.commands_run = []
+            self.listings = list(listings)
+            self.commands = SimpleNamespace(run=self.run)
+
+        def run(self, command, **kwargs):
+            self.commands_run.append(command[2:4])
+            if command[2] == "get":
+                return self.listings.pop(0)
+            assert command[2] == "abort", f"Unexpected TestKube command: {command}"
+            return ""
 
         def kube(self, *args, **kwargs):
             self.calls.append(args)
+            if args[0] == "delete":
+                return ""
+            if args[0] == "get" and args[1] in ("namespace", "crd"):
+                return args[2]
             assert args[1:3] == ("configmap", "ama-e2e-workflow-hold"), f"Unexpected hold operation: {args}"
             if args[0] == "get":
                 return copy.deepcopy(hold) if kwargs.get("json_output") else json.dumps(hold)
@@ -2331,22 +2346,37 @@ def test_workflow_hold_and_unsettled_cleanup_fail_closed():
             hold["metadata"]["resourceVersion"] = str(int(hold["metadata"]["resourceVersion"]) + 1)
             return ""
 
-    for run_id in (previous_run, "123e4567-e89b-12d3-a456-426614174001"):
-        host = LockedHost(run_id)
+    clock = [0]
+    module["abort_orphaned_executions"].__globals__["time"] = SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    running = [{"id": "orphan", "workflow": {"name": "querymetrics"}, "result": {"status": "running"}}]
+    for listings in ([{"results": []}], [running] * 40):
+        host = LockedHost("123e4567-e89b-12d3-a456-426614174001", listings)
         try:
             module["acquire_workflow_hold"](host)
         except RuntimeError as error:
-            assert "blocks cluster reuse" in str(error)
+            assert "stale hold" in str(error) or "still running" in str(error)
         else:
-            raise AssertionError("A nonempty workflow hold was bypassed")
-        assert len(host.calls) == 1
+            raise AssertionError("A stale hold was taken over without confirming TestKube executions stopped")
+        assert not any(call[0] in ("delete", "patch") for call in host.calls)
         assert hold["data"]["runId"] == previous_run
 
-    module["release_workflow_hold"](LockedHost(previous_run))
-    assert hold["data"]["runId"] == ""
     next_run = "123e4567-e89b-12d3-a456-426614174001"
-    module["acquire_workflow_hold"](LockedHost(next_run))
+    aborted = [dict(running[0], result={"status": "aborted"})]
+    host = LockedHost(next_run, [running, aborted])
+    module["acquire_workflow_hold"](host)
+    assert host.commands_run == [["get", "testworkflowexecution"], ["abort", "testworkflowexecution"],
+                                 ["get", "testworkflowexecution"]]
+    deleted = [call for call in host.calls if call[0] == "delete"]
+    assert deleted[0][1] == "namespace" and deleted[0][2].endswith("-" + previous_run.replace("-", ""))
+    assert deleted[1][:3] == ("delete", "role,rolebinding", "ama-settings-runner-" + previous_run.replace("-", ""))
+    assert len(deleted) == 4
     assert hold["data"]["runId"] == next_run
+
+    module["release_workflow_hold"](LockedHost(next_run))
+    assert hold["data"]["runId"] == ""
+    module["acquire_workflow_hold"](LockedHost(previous_run))
+    assert hold["data"]["runId"] == previous_run
 
     calls = []
 

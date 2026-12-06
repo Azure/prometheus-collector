@@ -79,11 +79,10 @@ Settings fixture namespaces and runner RBAC are unique to each
 run. Each settings slot snapshots and restores its resources and refuses to reuse
 an existing run-scoped namespace. Only one run may use a cluster at a time
 (`kube-system/ama-e2e-workflow-hold`). The runner does not restore fixtures until
-TestKube termination is confirmed. If a stateless agent is discarded, reacquire
-the kubeconfig from an agent with cluster access, verify the prior execution stopped,
-and reconcile fixture resources against a trusted baseline before clearing its
-hold. If the baseline cannot be verified, keep the hold. Never clear an active
-run's hold.
+TestKube termination is confirmed. The per-cluster pipeline lock already serializes
+runs, so a run that finds a hold left by an abandoned run aborts still-running TestKube
+executions (failing closed if it cannot confirm they stopped), deletes that run's
+run-scoped fixtures, and takes the hold over; setup recreates the fixed-name fixtures.
 
 ## Add a scenario
 
