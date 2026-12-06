@@ -132,3 +132,38 @@ func TestLivenessCallersUseSpecificMarkers(t *testing.T) {
 		}
 	}
 }
+
+func TestReplicaSetRestartSpecsWaitUntilSettled(t *testing.T) {
+	_, file, _, _ := runtime.Caller(0)
+	source, err := parser.ParseFile(token.NewFileSet(), filepath.Join(filepath.Dir(file), "liveness_test.go"), nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ast.Inspect(source, func(node ast.Node) bool {
+		body, ok := node.(*ast.FuncLit)
+		if !ok {
+			return true
+		}
+		watches, settles := false, false
+		for _, stmt := range body.Body.List {
+			ast.Inspect(stmt, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				if selector, ok := call.Fun.(*ast.SelectorExpr); ok {
+					if selector.Sel.Name == "WatchForPodRestart" && len(call.Args) > 2 {
+						key, ok := call.Args[2].(*ast.BasicLit)
+						watches = watches || ok && key.Value == `"rsName"`
+					}
+					settles = settles || selector.Sel.Name == "WaitForReplicaSetSettled"
+				}
+				return true
+			})
+		}
+		if watches && !settles {
+			t.Errorf("replicaset restart spec at offset %d must wait for WaitForReplicaSetSettled; the next suite queries replicas immediately", body.Pos())
+		}
+		return true
+	})
+}
