@@ -297,7 +297,8 @@ stages:
       outputs:
       - output: pipelineArtifact
         condition: always()
-        targetPath: $(Agent.TempDirectory)/scenario-approval.json
+        # 1ES SBOM writes _manifest under targetPath, so it must be a directory.
+        targetPath: $(Agent.TempDirectory)/scenario-approval
         artifactName: scenario-approval-$(Build.BuildId)-$(System.JobAttempt)
     steps:
     - checkout: self
@@ -318,6 +319,7 @@ stages:
           vulnerability-*/**
     - bash: |
         set -euo pipefail
+        mkdir -p "$AGENT_TEMPDIRECTORY/scenario-approval"
         python3 -m venv "$AGENT_TEMPDIRECTORY/aggregate-python"
         python="$AGENT_TEMPDIRECTORY/aggregate-python/bin/python"
         "$python" -m pip install -r "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/requirements.txt"
@@ -325,7 +327,7 @@ stages:
           --evidence "$AGENT_TEMPDIRECTORY/scenario-aggregate" \
           --build-id "$BUILD_BUILDID" --source-sha "$BUILD_SOURCEVERSION" \
           --windows-manifest-digest "$WINDOWS_MANIFEST_DIGEST" \
-          --output "$AGENT_TEMPDIRECTORY/scenario-approval.json"
+          --output "$AGENT_TEMPDIRECTORY/scenario-approval/scenario-approval.json"
       displayName: Require all retained scenarios and complete scanner evidence
       env:
         WINDOWS_MANIFEST_DIGEST: $(windowsManifestDigest)
