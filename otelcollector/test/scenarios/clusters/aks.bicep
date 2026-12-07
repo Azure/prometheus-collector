@@ -257,11 +257,12 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = if (!
     nodeResourceGroup: '${clusterName}-nodes'
     kubernetesVersion: kubernetesVersion
     enableRBAC: true
-    aadProfile: effectivePrivateApi ? {
+    // Policy Azure_KubernetesService_AuthN_Enabled_Microsoft_Entra_ID denies clusters without it; local accounts stay on for get-credentials --admin.
+    aadProfile: {
       managed: true
       enableAzureRBAC: true
       tenantID: tenant().tenantId
-    } : null
+    }
     oidcIssuerProfile: { enabled: workloadIdentityEnabled }
     securityProfile: { workloadIdentity: { enabled: workloadIdentityEnabled } }
     autoUpgradeProfile: {
