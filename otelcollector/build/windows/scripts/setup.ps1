@@ -22,11 +22,11 @@ try {
     $nugetConfigPath = '\installation\NuGet.Config'
     Invoke-WebRequest -Uri 'https://dist.nuget.org/win-x86-commandline/v6.14.3/nuget.exe' -OutFile $nugetPath -ErrorAction Stop
     Set-Content -LiteralPath $nugetConfigPath -Value '<configuration />' -Encoding UTF8 -ErrorAction Stop
-    $metricsExtensionPackage = '\installation\ME\mdmmetricsextension.2.2026.227.1509.nupkg'
-    Invoke-WebRequest -Uri "https://github.com/Azure/prometheus-collector/releases/download/v6.25.0-main-02-26-2026-12118731/MdmMetricsExtension.2.2026.227.1509.nupkg" -OutFile $metricsExtensionPackage -ErrorAction Stop
+    $metricsExtensionPackage = '\installation\ME\mdmmetricsextension.2.2026.1127.1615.nupkg'
+    Invoke-WebRequest -Uri "https://github.com/Azure/prometheus-collector/releases/download/Prometheus-ME-Windows-2-2026-1127-1615/MdmMetricsExtension.2.2026.1127.1615.nupkg" -OutFile $metricsExtensionPackage -ErrorAction Stop
     Test-MicrosoftNuGetSignature -LiteralPath $metricsExtensionPackage -NuGetPath $nugetPath -ConfigPath $nugetConfigPath
-    Move-Item -LiteralPath $metricsExtensionPackage -Destination '\installation\ME\mdmmetricsextension.2.2026.227.1509.zip' -ErrorAction Stop
-    Expand-Archive -Path /installation/ME/mdmmetricsextension.2.2026.227.1509.zip -Destination /installation/ME/ -ErrorAction Stop
+    Move-Item -LiteralPath $metricsExtensionPackage -Destination '\installation\ME\mdmmetricsextension.2.2026.1127.1615.zip' -ErrorAction Stop
+    Expand-Archive -Path /installation/ME/mdmmetricsextension.2.2026.1127.1615.zip -Destination /installation/ME/ -ErrorAction Stop
     Move-Item /installation/ME/MetricsExtension /opt/metricextension/ -ErrorAction Stop
 }
 catch {
@@ -103,7 +103,7 @@ Write-Host ('Finished downloading Telegraf')
 ############################################################################################
 Write-Host ('Installing GenevaMonitoringAgent');
 try {
-    $genevamonitoringagentUri = 'https://github.com/Azure/prometheus-collector/releases/download/Prometheus-MA-Windows-47-14-2/genevamonitoringagent.47.14.2.zip'
+    $genevamonitoringagentUri = 'https://github.com/Azure/prometheus-collector/releases/download/Prometheus-MA-Windows-47-15-1/genevamonitoringagent.47.15.1.zip'
     Invoke-WebRequest -Uri $genevamonitoringagentUri -OutFile /installation/genevamonitoringagent.zip -ErrorAction Stop
     Expand-Archive -Path /installation/genevamonitoringagent.zip -Destination /installation/genevamonitoringagent -ErrorAction Stop
     # This archive is not NuGet-signed; these checks cover the Microsoft executables we launch, not the entire archive.
