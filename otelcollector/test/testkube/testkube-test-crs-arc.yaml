@@ -141,6 +141,8 @@ spec:
         env:
         - name: AMW_QUERY_ENDPOINT
           value: "$AMW_QUERY_ENDPOINT"
+        - name: CRD_TEST_RUN_ID
+          value: "$CRD_TEST_RUN_ID"
         - name: AZURE_CLIENT_ID
           value: "$AZURE_CLIENT_ID"
         - name: GOTOOLCHAIN
