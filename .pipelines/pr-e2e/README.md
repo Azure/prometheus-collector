@@ -64,7 +64,7 @@ still requires every runnable scenario. If both are true, proxy takes precedence
    Private and AMPLS scenarios require pre-existing protected fixtures; private
    scenarios also require direct private API access.
    They do not open SSH ingress. The three private scenarios use matching
-   `ama-e2e-private-<scenario>` VNet agent pools. After cancellation, cleanup
+   `ama-e2e-private-<scenario>` VNet agent pools ([setup](private-pools.md)). After cancellation, cleanup
    waits for the runner and leaves private files on the agent if it does not
    stop. Stateless agents can discard those files when the job ends; the
    cluster hold must remain until the execution and fixture state are resolved.
