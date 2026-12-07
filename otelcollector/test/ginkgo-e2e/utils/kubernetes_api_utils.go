@@ -818,6 +818,13 @@ var PendingReload = func(pod corev1.Pod, container string, windows bool) error {
 		`for f in /opt/inotifyoutput*.txt; do if [ -s "$f" ]; then echo "$f"; exit 1; fi; done`}); err != nil {
 		return fmt.Errorf("%s/%s has a pending config-change restart: %v", pod.Name, container, err)
 	}
+	// Run 134711: replicas serve :9090 only after the first target-allocator sync, and have no readinessProbe.
+	if container == "prometheus-collector" {
+		if _, _, err := probe(pod.Name, container, pod.Namespace, []string{"sh", "-c",
+			`curl -sf -o /dev/null http://localhost:9090/api/v1/scrape_pools`}); err != nil {
+			return fmt.Errorf("%s/%s is not serving scrape_pools yet: %v", pod.Name, container, err)
+		}
+	}
 	for _, c := range pod.Spec.Containers {
 		for _, mount := range c.VolumeMounts {
 			if c.Name != container || mount.MountPath != operatorClientCerts {
