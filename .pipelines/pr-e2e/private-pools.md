@@ -66,16 +66,17 @@ delegated to `Microsoft.CloudTest/hostedPools`, has no NSG and
 `defaultOutboundAccess: false`, and egresses through the proxy NAT gateway
 `<cluster>-proxy-nat` (checked on the proxy VNet).
 
-API server name resolution relies on the AKS private DNS zone that AKS links to
-the cluster VNet (*unverified*; not inspected).
+API server name resolution uses the AKS-managed private DNS zone
+(`privateDNSZone: system`), which AKS links to the cluster VNet.
 
 ### Identity and RBAC
 
 Scenario steps authenticate with the
 `ContainerInsights_Build_Subscription(9b96ebbd-…)` service connection
 ([stages template](templates/azure-template-e2e-stages.yml)), not with a pool
-identity. The 1ES service needs network join rights on each `pipeline-agents`
-subnet; the exact role assignment was not inspected (*unverified*).
+identity. `aks.bicep` grants the 1ES first-party principals `DevOpsInfrastructure`
+and `1ES Resource Management` Reader on the VNet and Network Contributor on
+`pipeline-agents`, matching the live grants.
 
 ## Environment locks
 
@@ -101,11 +102,17 @@ fixture"), so do this by hand:
 
 1. Deploy the scenario cluster from `otelcollector/test/scenarios/clusters/<scenario>.bicepparam`
    into `ama-e2e-persistent-<scenario>`. `aks.bicep` adds the `pipeline-agents`
-   subnet whenever the API is private.
-2. Set the subnet delegation to `Microsoft.CloudTest/hostedPools`.
-   **Drift:** `aks.bicep` currently declares `Microsoft.DevOpsInfrastructure/pools`
-   (Managed DevOps Pools), but the live pools are 1ES Hosted Pools. Either fix the
-   bicep or switch the delegation after deployment.
+   subnet (delegated to `Microsoft.CloudTest/hostedPools`), the proxy NSGs and the
+   1ES subnet grants whenever the API is private. For `proxy-custom-ca`, deploy
+   twice as `run-scenario.py` does: first with `SCENARIO_PROXY_BOOTSTRAP_ONLY=true`,
+   then with `SCENARIO_PROXY_TRUST_CERTIFICATE` set to the trimmed
+   `instanceView.output` of the proxy VM's `proxy-bootstrap` run-command (base64
+   PEM; `az vm run-command show ... --expand instanceView`). Don't redeploy
+   over a live fixture: it strips the policy NRMS NSG rules, and the 1ES grants
+   conflict (`RoleAssignmentExists`) with the existing hand-made assignments.
+2. Add `scenario-retain` CanNotDelete locks, either one on the resource group or
+   one on each resource `protect_private_host` checks in `run-scenario.py`. Live
+   fixtures use per-resource locks; bicep doesn't create them.
 3. Through the 1ES Hosted Pools portal or ARM, create
    `Microsoft.CloudTest/hostedpools/ama-e2e-private-<scenario>` in
    `ama-e2e-devops-agents` using the settings above, `networkProfile.subnetId` set

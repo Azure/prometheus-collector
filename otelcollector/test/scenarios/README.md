@@ -71,8 +71,8 @@ logs, JUnit/Ginkgo results and `result.json`.
 
 Clusters are kept between runs and reused only after ownership checks; the runner
 never deletes them. Private API and AMPLS scenarios require existing protected
-fixtures. Private API scenarios also require existing NSGs and direct network
-access to the private API. The runner does not create NSG rules or deletion locks.
+fixtures. Private API scenarios also require direct network access to the private
+API; `aks.bicep` creates the proxy NSGs and 1ES pool subnet grants, but not deletion locks.
 Each AMPLS run verifies its private-link configuration;
 AMPLS-proxy also checks fresh ME configuration after restarting collectors.
 Settings fixture namespaces and runner RBAC are unique to each

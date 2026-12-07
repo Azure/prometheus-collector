@@ -130,7 +130,7 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
         natGateway: proxyEnabled ? { id: proxyNat!.id } : null
         delegations: [{
           name: '0'
-          properties: { serviceName: 'Microsoft.DevOpsInfrastructure/pools' }
+          properties: { serviceName: 'Microsoft.CloudTest/hostedPools' }
         }]
       }
     }] : [])
@@ -154,12 +154,66 @@ resource proxyNat 'Microsoft.Network/natGateways@2024-05-01' = if (proxyEnabled)
   sku: { name: 'Standard' }
   properties: { publicIpAddresses: [{ id: proxyIp!.id }] }
 }
-resource proxyNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' existing = if (proxyEnabled) {
+// Policy appends NRMS-Rule-1xx rules after creation; redeploying over a live fixture strips them until policy re-adds.
+resource proxyNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (proxyEnabled) {
   name: '${clusterName}-proxy-nsg'
+  location: location
+  tags: tags
+  properties: {
+    securityRules: [
+      {
+        name: 'AllowNodesProxy'
+        properties: { priority: 100, direction: 'Inbound', access: 'Allow', protocol: 'Tcp', sourceAddressPrefix: '10.224.0.0/16', sourcePortRange: '*', destinationAddressPrefix: '10.226.0.4', destinationPortRange: '3128' }
+      }
+      {
+        name: 'DenyOtherInbound'
+        properties: { priority: 200, direction: 'Inbound', access: 'Deny', protocol: '*', sourceAddressPrefix: '*', sourcePortRange: '*', destinationAddressPrefix: '*', destinationPortRange: '*' }
+      }
+    ]
+  }
 }
-resource nodeEgressNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' existing = if (proxyEnabled) {
+resource nodeEgressNsg 'Microsoft.Network/networkSecurityGroups@2024-05-01' = if (proxyEnabled) {
   name: '${clusterName}-node-egress-nsg'
+  location: location
+  tags: tags
+  properties: {
+    securityRules: [
+      {
+        name: 'AllowOwnedNetwork'
+        properties: { priority: 100, direction: 'Outbound', access: 'Allow', protocol: '*', sourceAddressPrefix: '*', sourcePortRange: '*', destinationAddressPrefix: '10.224.0.0/12', destinationPortRange: '*' }
+      }
+      {
+        name: 'DenyDirectWeb'
+        properties: { priority: 200, direction: 'Outbound', access: 'Deny', protocol: 'Tcp', sourceAddressPrefix: '*', sourcePortRange: '*', destinationAddressPrefix: 'Internet', destinationPortRanges: ['80', '443'] }
+      }
+    ]
+  }
 }
+
+// 1ES hosted pools join pipeline-agents as these first-party service principals (Microsoft tenant object IDs).
+var poolJoinPrincipals = ['db93b58e-a60e-48f7-a5c3-683072c3e7ab', '1a59497d-7230-45aa-802e-d57bf83e48f4'] // DevOpsInfrastructure, 1ES Resource Management
+resource agentSubnet 'Microsoft.Network/virtualNetworks/subnets@2024-05-01' existing = if (effectivePrivateApi) {
+  parent: vnet
+  name: 'pipeline-agents'
+}
+resource poolVnetReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principal in poolJoinPrincipals: if (effectivePrivateApi) {
+  name: guid(vnet.id, principal, 'acdd72a7-3385-48ef-bd42-f606fba81ae7')
+  scope: vnet
+  properties: {
+    principalId: principal
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'acdd72a7-3385-48ef-bd42-f606fba81ae7')
+  }
+}]
+resource poolSubnetJoin 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principal in poolJoinPrincipals: if (effectivePrivateApi) {
+  name: guid(vnet.id, 'pipeline-agents', principal, networkContributor)
+  scope: agentSubnet
+  properties: {
+    principalId: principal
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: networkContributor
+  }
+}]
 
 module proxyHost 'proxy.bicep' = if (proxyEnabled) {
   name: '${clusterName}-proxy-0'
