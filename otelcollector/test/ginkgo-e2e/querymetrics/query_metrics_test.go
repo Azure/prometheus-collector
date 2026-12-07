@@ -2,6 +2,8 @@ package querymetrics
 
 import (
 	"fmt"
+	"os"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -13,6 +15,30 @@ import (
 )
 
 var _ = Describe("Query Metrics Test Suite", func() {
+
+	DescribeTable("should ingest fresh application metrics from CRD scrape configs",
+		func(ctx SpecContext, job string) {
+			runID := os.Getenv("CRD_TEST_RUN_ID")
+			Expect(runID).NotTo(BeEmpty(), "CRD_TEST_RUN_ID must match the value used to render the monitor fixtures")
+			startedAt := time.Now().Unix()
+			selector := fmt.Sprintf("{job=%q,crd_test_run_id=%q}", job, runID)
+			query := fmt.Sprintf(
+				"(up%s == 1) and (timestamp(up%s) > %d) and on (cluster, job, instance) (timestamp(myapp_temperature%s) > %d)",
+				selector, selector, startedAt, selector, startedAt,
+			)
+
+			Eventually(ctx, func(g Gomega) {
+				result, warnings, _, err := PrometheusQueryClient.Query(ctx, query, time.Now())
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(warnings).To(BeEmpty())
+				vector, ok := result.(model.Vector)
+				g.Expect(ok).To(BeTrue(), "expected a vector for query %s", query)
+				g.Expect(vector).NotTo(BeEmpty(), "expected fresh up=1 and myapp_temperature from %s for run %s", job, runID)
+			}, 10*time.Minute, 15*time.Second).Should(Succeed())
+		},
+		Entry("PodMonitor", "default/referenceapp", SpecTimeout(11*time.Minute)),
+		Entry("ServiceMonitor", "prometheus-reference-service", SpecTimeout(11*time.Minute)),
+	)
 
 	DescribeTable("should return the expected results for specified Prometheus metrics in each job",
 		func(job string, expectedMetrics []string) {

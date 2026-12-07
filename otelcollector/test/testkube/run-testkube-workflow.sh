@@ -89,6 +89,7 @@ echo "BRANCH_NAME: $BRANCH_NAME"
 export AMW_QUERY_ENDPOINT
 export AZURE_CLIENT_ID
 export BRANCH_NAME
+export CRD_TEST_RUN_ID="${BUILD_BUILDID:-local}-$(date +%s)-${RANDOM}"
 
 # Generate the test CRs from template
 if [[ "$TARGET_ENV" == "ConfigTests" ]]; then
@@ -134,8 +135,12 @@ else
 fi
 
 if [[ "$TARGET_ENV" != "ConfigTests" ]]; then
-    # Apply reference app
-    kubectl apply -f ./test-cluster-yamls/customresources/prometheus-reference-app.yaml
+    # A new target label proves the allocator consumed this run's monitor configs.
+    monitor_config="./testkube/${TARGET_OUTPUT%.yaml}-monitors.yaml"
+    envsubst '${CRD_TEST_RUN_ID}' < ./test-cluster-yamls/customresources/prometheus-reference-app.yaml > "$monitor_config" \
+        || fail_setup "Failed to render CRD monitor fixtures"
+    kubectl apply -f "$monitor_config" \
+        || fail_setup "Failed to apply CRD monitor fixtures"
     echo "✓ TestKube environment setup completed"
 fi
 
@@ -261,12 +266,16 @@ if [[ ${#workflows[@]} -eq 0 ]]; then
     echo "No testworkflows found via kubectl testkube get testworkflows"
     exit 1
 fi
+if [[ "$TARGET_ENV" != "ConfigTests" && " ${workflows[*]} " != *" querymetrics "* ]]; then
+    fail_setup "Required querymetrics workflow is missing"
+fi
 failed_workflows=()
 successful_workflows=()
 
 for wf in "${workflows[@]}"; do
     echo "Running workflow: $wf"
-    kubectl testkube run testworkflow "$wf"
+    kubectl testkube run testworkflow "$wf" \
+        || fail_setup "Failed to start $wf workflow"
 
     echo "Waiting for execution to be created..."
     sleep 5
@@ -297,10 +306,10 @@ for wf in "${workflows[@]}"; do
         exit 1
     fi
 
-    # For any test that has failed, print out the logs
-    if [[ $(jq -r '.result.status' "testkube-results-${TARGET_ENV}-${wf}.json") == "failed" ]]; then
+    workflow_status=$(jq -r '.result.status' "testkube-results-${TARGET_ENV}-${wf}.json")
+    if [[ "$workflow_status" != "passed" ]]; then
 
-        echo "$wf TestWorkflow failed. Execution ID: $execution_id"
+        echo "$wf TestWorkflow did not pass (status: $workflow_status). Execution ID: $execution_id"
 
         failed_workflows+=("${wf}")
     else
