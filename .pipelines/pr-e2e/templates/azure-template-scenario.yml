@@ -164,7 +164,9 @@ steps:
     mkdir -p "$SCENARIO_PUBLICATION"
     if [[ -d "$SCENARIO_EVIDENCE" ]]; then
       cd "$SCENARIO_EVIDENCE"
-      find . -type f \( -name '*.json' -o -name '*.xml' \) ! -name commands.json ! -name environment.json \
+      # ponytail: allowlist of what aggregate and test publishing read; deployment/ampls/ownership JSON stay unpublished.
+      find . -type f \( -name result.json -o -name 'images*.json' -o -name selection.json -o -name junit.xml \
+        -o -name ginkgo.json -o -name execution.json -o -name record.json -o -name 'testkube-results-*.json' \) \
         -exec cp --parents -t "$SCENARIO_PUBLICATION" {} +
     fi
   displayName: "Stage safe scenario evidence"

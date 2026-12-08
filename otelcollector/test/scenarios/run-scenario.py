@@ -636,8 +636,6 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
         raise ValueError("select exactly one existing TestWorkflow by metadata.name")
     document = matches[0]
     spec = document["spec"]
-    if "use" in spec:
-        raise ValueError("workflow must define its content, steps and pod inline")
     container_defaults = spec.get("container", {})
     spec["content"]["git"]["revision"] = sha
     spec.setdefault("pod", {}).setdefault("nodeSelector", {}).update({
@@ -648,38 +646,24 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
     paths = spec["content"]["git"].setdefault("paths", [])
     if "otelcollector/test/scenarios/settings" not in paths:
         paths.append("otelcollector/test/scenarios/settings")
-    runs = 0
     for step in spec["steps"]:
         shell = step.get("shell", "")
         lines = shell.splitlines()
         for index, line in enumerate(lines):
             if not line.strip().startswith("ginkgo run "):
                 continue
-            if "{{" in line or "}}" in line:
-                raise ValueError("unsupported workflow template expression")
             args = shlex.split(line)
             suite = args[-1]
-            if not re.fullmatch(r"\./[A-Za-z][A-Za-z0-9]*", suite):
-                raise ValueError("workflow must select an existing Ginkgo suite")
-            options = []
-            offset = 2
-            while offset < len(args) - 1:
-                arg = args[offset]
-                if arg in {"--json-report", "--junit-report", "--label-filter"}:
-                    value = args[offset + 1]
-                    offset += 2
-                    if arg == "--label-filter" and label_filter is None:
-                        options.extend([arg, value])
+            options, rest = [], iter(args[2:-1])
+            for arg in rest:
+                name = arg.split("=", 1)[0]
+                if name in {"--json-report", "--junit-report", "--fail-on-empty"} or (
+                        name == "--label-filter" and label_filter is not None):
+                    if "=" not in arg and name != "--fail-on-empty":
+                        next(rest, None)
                     continue
-                if arg.startswith("--label-filter=") and label_filter is not None:
-                    offset += 1
-                    continue
-                if not arg.startswith(("--json-report=", "--junit-report=")) and arg != "--fail-on-empty":
-                    options.append(arg)
-                offset += 1
+                options.append(arg)
             if label_filter is not None:
-                if not label_filter.strip():
-                    raise ValueError("label override cannot be empty")
                 options.extend(["--label-filter", label_filter])
             if suite == "./querymetrics" and "--fail-fast" not in options:
                 options.append("--fail-fast")
@@ -700,13 +684,10 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
             # the cache is trusted across runs on these dedicated clusters. ponytail: unbounded; prune if disk fills.
             values = {"GOTOOLCHAIN": "local", "GOFLAGS": "-mod=readonly",
                       "GOMODCACHE": "/ama-e2e-gocache/mod", "GOCACHE": "/ama-e2e-gocache/build"}
-            container["volumeMounts"] = [mount for mount in container.get("volumeMounts", [])
-                                         if mount["name"] != "ama-e2e-gocache"]
-            container["volumeMounts"].append({"name": "ama-e2e-gocache", "mountPath": "/ama-e2e-gocache"})
-            volumes = spec["pod"].setdefault("volumes", [])
-            if not any(volume["name"] == "ama-e2e-gocache" for volume in volumes):
-                volumes.append({"name": "ama-e2e-gocache",
-                                "hostPath": {"path": "/var/lib/ama-e2e-gocache", "type": "DirectoryOrCreate"}})
+            container["volumeMounts"] = [*container.get("volumeMounts", []),
+                                         {"name": "ama-e2e-gocache", "mountPath": "/ama-e2e-gocache"}]
+            spec["pod"].setdefault("volumes", []).append(
+                {"name": "ama-e2e-gocache", "hostPath": {"path": "/var/lib/ama-e2e-gocache", "type": "DirectoryOrCreate"}})
             if suite == "./operator":
                 values["EXPECT_OPERATOR_HTTPS"] = "true"
             if suite == "./querymetrics":
@@ -721,13 +702,10 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
                 env[:] = [item for item in env if item["name"] not in pod_fields]
                 env.extend({"name": name, "valueFrom": {"fieldRef": {"fieldPath": field}}}
                            for name, field in pod_fields.items())
-            runs += 1
         if "go run github.com/onsi/ginkgo/v2/ginkgo@" in "\n".join(lines):
             step["shell"] = "mkdir -p /data/reports\n" + "\n".join(
                 line for line in lines if line.strip() != "mkdir -p /data/reports"
             ) + "\n"
-    if runs != 1:
-        raise ValueError("workflow must contain exactly one Ginkgo invocation")
     spec["steps"] = [step for step in spec["steps"] if "artifacts" not in step]
     spec["steps"].append({
         "name": "Retain Ginkgo evidence", "condition": "always",
@@ -2737,7 +2715,9 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
                     outcome.update(status="FAIL", retentionError=str(failure))
                     raise
                 finally:
-                    save(args.evidence / "result.json", outcome)
+                    save(args.evidence / "result.json", {
+                        key: redact_failure(value) if key.endswith(("error", "Error")) else value
+                        for key, value in outcome.items()})
     return outcome
 
 

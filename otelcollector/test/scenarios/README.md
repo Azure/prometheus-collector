@@ -13,6 +13,9 @@ for stages, environment locks, evidence and the aggregate gate.
 
 Settings variants run one at a time on the scenario's cluster; the runner snapshots and
 restores the cluster-wide ConfigMaps around each one, and fixture namespaces are run-scoped.
+`settings/shared/auth-targets.yaml` deliberately doesn't reuse main's `test-cluster-yamls/basic-auth`:
+it needs a run-scoped namespace, a PodMonitor, and a runner Role that can rotate `settings-auth-creds`,
+and main's config tests still own the shared `basic-auth-test` fixtures.
 Clusters are never deleted. Private API, AMPLS and secret-watch scenarios require their
 existing lock-protected fixtures.
 

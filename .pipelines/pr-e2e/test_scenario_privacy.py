@@ -1,5 +1,8 @@
 import ast
 import json
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +10,7 @@ from unittest.mock import patch
 import runpy
 
 import pytest
+import yaml
 
 
 RUNNER = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
@@ -60,6 +64,24 @@ def test_failure_messages_are_redacted_before_publication(tmp_path, capsys, monk
     for secret in ("secret-token", "key-value", "environment-secret", "user:pass", "signed-value",
                    "raw-writer-output", "##vso["):
         assert secret not in published
+
+
+def test_staged_artifact_publishes_only_allowlisted_evidence(tmp_path):
+    bash = shutil.which("bash")
+    if not bash:
+        pytest.skip("bash unavailable")
+    template = RUNNER.parents[3] / ".pipelines/pr-e2e/templates/azure-template-scenario.yml"
+    script = next(step["bash"] for step in yaml.safe_load(template.read_text(encoding="utf-8"))["steps"]
+                  if step.get("displayName") == "Stage safe scenario evidence")
+    evidence, published = tmp_path / "evidence", tmp_path / "published"
+    kept = {"result.json", "images-before.json", "v1/selection.json",
+            "v1/cp/testkube-executions/ConfigTests/w/id/artifacts/junit.xml"}
+    for name in kept | {"deployment.json", "ampls.json", "ownership.json", "commands.json", "preflight.json"}:
+        (evidence / name).parent.mkdir(parents=True, exist_ok=True)
+        (evidence / name).write_text("{}")
+    subprocess.run([bash, "-c", script], check=True, timeout=60, env={
+        **os.environ, "SCENARIO_EVIDENCE": evidence.as_posix(), "SCENARIO_PUBLICATION": published.as_posix()})
+    assert {path.relative_to(published).as_posix() for path in published.rglob("*") if path.is_file()} == kept
 
 
 def test_sensitive_scenario_reads_are_private():
