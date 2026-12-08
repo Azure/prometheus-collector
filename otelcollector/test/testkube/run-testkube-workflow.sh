@@ -10,6 +10,41 @@
 # $6 - Sleep duration in seconds (optional, defaults to 360)
 # $7 - Target environment name (e.g., ARC, AKS, OTel)
 
+# Scenario harness mode: run the TestWorkflows already applied from a rendered manifest and keep
+# exact per-execution evidence. The pipeline modes below are unchanged.
+if [[ "${1:-}" == "--run-existing" ]]; then
+    if [ $# -ne 3 ]; then
+        echo "Usage: $0 --run-existing <RENDERED_WORKFLOW_MANIFEST> <EXECUTION_EVIDENCE_DIRECTORY>" >&2
+        exit 2
+    fi
+    evidence_directory="$3"
+    deadline=$((SECONDS + 12500))
+    mapfile -t workflows < <(kubectl get -f "$2" -o json \
+        | jq -r '(if .kind == "List" then .items[] else . end) | select(.kind == "TestWorkflow") | .metadata.name' | tr -d '\r')
+    (( ${#workflows[@]} > 0 )) || { echo "Error: No TestWorkflows found in $2" >&2; exit 1; }
+
+    for workflow in "${workflows[@]}"; do
+        echo "Running workflow: $workflow"
+        submission=$(kubectl testkube run testworkflow "$workflow" --output json) || exit 1
+        execution_id=$(jq -er '.id' <<< "$submission") || exit 1
+        case_directory="$evidence_directory/$execution_id"
+        mkdir -p "$case_directory" && printf '%s\n' "$submission" > "$case_directory/submission.json" || exit 1
+
+        status=""
+        until [[ "$status" =~ ^(passed|failed|aborted|canceled)$ ]] || (( SECONDS >= deadline )); do
+            sleep 5
+            execution=$(timeout 15s kubectl testkube get testworkflowexecution "$execution_id" --output json) || continue
+            printf '%s\n' "$execution" > "$case_directory/execution.json" || exit 1
+            status=$(jq -r '.result.status' <<< "$execution")
+        done
+        [[ "$status" =~ ^(passed|failed|aborted|canceled)$ ]] || {
+            echo "Error: TestWorkflow $workflow did not reach a terminal status before the deadline" >&2; exit 1; }
+        kubectl testkube download artifacts "$execution_id" --download-dir "$case_directory/artifacts" --format folder || exit 1
+        echo "TestWorkflow $workflow completed with status $status (execution $execution_id)"
+    done
+    exit 0
+fi
+
 if [ $# -lt 4 ]; then
     echo "Usage: $0 <AMW_QUERY_ENDPOINT> <AZURE_CLIENT_ID> <SOURCE_TEMPLATE> <TARGET_OUTPUT> [APPLY_SETTINGS_CONFIGMAP] [SLEEP_DURATION] [TARGET_ENV]"
     exit 0

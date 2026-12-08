@@ -1,6 +1,8 @@
 package containerstatus
 
 import (
+	"time"
+
 	"prometheus-collector/otelcollector/test/utils"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -64,8 +66,10 @@ var _ = DescribeTable("The pods should be scheduled in all Fips and ARM64 nodes"
  */
 var _ = DescribeTable("All processes are running",
 	func(namespace, labelName, labelValue, containerName string, processes []string) {
-		err := utils.CheckAllProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
-		Expect(err).NotTo(HaveOccurred())
+		// The collector has no readiness probe; its processes start up to about a minute after the container.
+		Eventually(func() error {
+			return utils.CheckAllProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
+		}, 3*time.Minute, 10*time.Second).Should(Succeed())
 	},
 	Entry("when checking the ama-metrics replica pod(s) with mdsd", "kube-system", "rsName", "ama-metrics", "prometheus-collector",
 		[]string{
@@ -137,8 +141,9 @@ var _ = DescribeTable("All processes are running",
  */
 var _ = DescribeTable("All processes are running",
 	func(namespace, labelName, labelValue, containerName string, processes []string) {
-		err := utils.CheckAllWindowsProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
-		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() error {
+			return utils.CheckAllWindowsProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
+		}, 3*time.Minute, 10*time.Second).Should(Succeed())
 	},
 	Entry("when checking the ama-metrics-win-node daemonset pods with MA", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector",
 		[]string{
