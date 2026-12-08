@@ -19,24 +19,18 @@ param windowsAdminPassword string = ''
 
 @minLength(1)
 param nodePools nodePool[]
-@allowed(['azure', 'cilium', 'kubenet'])
+@allowed(['azure', 'cilium'])
 param dataplane string = 'azure'
-param workloadIdentityEnabled bool = true
 param privateApi bool = false
-param userAssignedIdentity bool = false
 param acns bool = false
 param privateMonitoring bool = false
 param proxyEnabled bool = false
 param proxyCustomCa bool = false
 param proxyBootstrapOnly bool = false
 param proxyTrustCertificate string = ''
-param noProxy string[] = []
 @description('Initial public key for the owned proxy VM; inbound SSH is denied by default.')
 param proxyAdminSshPublicKey string = ''
-@description('Optional DNS servers reachable from the owned VNet; caller owns forwarding of private zones.')
-param dnsServers string[] = []
 var windows = !empty(filter(nodePools, pool => pool.osType == 'Windows'))
-var useUai = userAssignedIdentity || dataplane == 'kubenet'
 var clusterName = 'sc-${uniqueString(resourceGroup().id, runName, scenarioId)}'
 var tags = {
   owner: owner
@@ -46,22 +40,11 @@ var tags = {
 var networkContributor = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', '4d97b98b-1d4f-4787-a291-c67834d212e7')
 var srePrincipalId = 'e2bd6e9c-e75e-438b-8f57-2bb62327f346'
 var monitoringDataReader = subscriptionResourceId('Microsoft.Authorization/roleDefinitions', 'b0d8363b-8ddd-447d-831f-62ca05bff136')
-var sreWorkspaceScope = resourceId('Microsoft.Monitor/accounts', '${clusterName}-amw')
-// An owned AMW is not necessarily the AMW this deployment creates.
-var sreWorkspaceAssignmentValid = empty(sreWorkspaceAssignmentId) || startsWith(toLower(sreWorkspaceAssignmentId), '${toLower(sreWorkspaceScope)}/providers/microsoft.authorization/roleassignments/')
 var effectivePrivateApi = privateApi || proxyEnabled
 var effectiveNoProxy = union(
   ['localhost', '127.0.0.1', '169.254.169.254', '168.63.129.16', '10.224.0.0/12', '10.244.0.0/16', '10.0.0.0/16', '.svc', '.cluster.local', '.azmk8s.io'],
-  privateMonitoring ? ['.monitor.azure.com', '.opinsights.azure.com', '.agentsvc.azure-automation.net'] : [],
-  noProxy
+  privateMonitoring ? ['.monitor.azure.com', '.opinsights.azure.com', '.agentsvc.azure-automation.net'] : []
 )
-
-resource routes 'Microsoft.Network/routeTables@2024-05-01' = if (dataplane == 'kubenet') {
-  name: '${clusterName}-routes'
-  location: location
-  tags: tags
-  properties: { disableBgpRoutePropagation: false }
-}
 
 resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   name: '${clusterName}-vnet'
@@ -69,14 +52,12 @@ resource vnet 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   tags: tags
   properties: {
     addressSpace: { addressPrefixes: ['10.224.0.0/12'] }
-    dhcpOptions: { dnsServers: dnsServers }
     subnets: concat([
       {
         name: 'nodes'
         properties: {
           addressPrefix: '10.224.0.0/16'
           defaultOutboundAccess: false
-          routeTable: dataplane == 'kubenet' ? { id: routes!.id } : null
           networkSecurityGroup: proxyEnabled ? { id: nodeEgressNsg!.id } : null
         }
       }
@@ -209,30 +190,12 @@ module proxyHost 'proxy.bicep' = if (proxyEnabled) {
   }
 }
 
-resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (useUai) {
-  name: '${clusterName}-identity'
-  location: location
-  tags: tags
-}
-
-resource uaiNetworkRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (useUai) {
-  name: guid(resourceGroup().id, identity!.id, networkContributor)
-  properties: {
-    principalId: identity!.properties.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: networkContributor
-  }
-}
-
 resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = if (!proxyBootstrapOnly) {
   name: clusterName
   location: location
   tags: tags
   sku: { name: 'Base', tier: 'Free' }
-  identity: useUai ? {
-    type: 'UserAssigned'
-    userAssignedIdentities: { '${identity!.id}': {} }
-  } : { type: 'SystemAssigned' }
+  identity: { type: 'SystemAssigned' }
   properties: {
     dnsPrefix: clusterName
     nodeResourceGroup: '${clusterName}-nodes'
@@ -244,8 +207,8 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = if (!
       enableAzureRBAC: true
       tenantID: tenant().tenantId
     }
-    oidcIssuerProfile: { enabled: workloadIdentityEnabled }
-    securityProfile: { workloadIdentity: { enabled: workloadIdentityEnabled } }
+    oidcIssuerProfile: { enabled: true }
+    securityProfile: { workloadIdentity: { enabled: true } }
     autoUpgradeProfile: {
       upgradeChannel: 'stable'
       nodeOSUpgradeChannel: 'NodeImage'
@@ -267,9 +230,9 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = if (!
       trustedCa: proxyCustomCa ? proxyTrustCertificate : null
     } : null
     networkProfile: {
-      networkPlugin: dataplane == 'kubenet' ? 'kubenet' : 'azure'
-      networkPluginMode: dataplane != 'kubenet' ? 'overlay' : null
-      networkDataplane: dataplane == 'kubenet' ? null : dataplane
+      networkPlugin: 'azure'
+      networkPluginMode: 'overlay'
+      networkDataplane: dataplane
       networkPolicy: dataplane == 'cilium' ? 'cilium' : null
       outboundType: 'loadBalancer'
       loadBalancerSku: 'standard'
@@ -296,10 +259,8 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = if (!
       osDiskType: 'Managed'
       osDiskSizeGB: 128
       enableNodePublicIP: false
-      enableAutoScaling: pool.autoscaling
-      minCount: pool.autoscaling ? pool.minCount : null
-      maxCount: pool.autoscaling ? pool.maxCount : null
-      upgradeSettings: { maxSurge: pool.maxSurge }
+      enableAutoScaling: false
+      upgradeSettings: { maxSurge: '1' }
       nodeLabels: {
         'scenario-pool': pool.name
         'scenario-fips': string(pool.fips)
@@ -307,11 +268,10 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = if (!
       tags: tags
     }]
   }
-  dependsOn: [uaiNetworkRole]
 }
 
 // SAI is allocated by AKS creation; grant subsequent subnet/LB operations on the owned VNet.
-resource saiNetworkRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!useUai && !proxyBootstrapOnly) {
+resource saiNetworkRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!proxyBootstrapOnly) {
   name: guid(vnet.id, cluster!.id, networkContributor)
   scope: vnet
   properties: {
@@ -519,13 +479,10 @@ output dcrId string = dcr.id
 output dceId string = dce.id
 output dceConfigurationEndpoint string = dce.properties.configurationAccess.endpoint
 output dceMetricsIngestionEndpoint string = dce.properties.metricsIngestion.endpoint
-output configurationDceId string = privateMonitoring ? dce.id : ''
 output configurationAssociationId string = privateMonitoring && !proxyBootstrapOnly ? configurationAssociation!.id : ''
 output ruleAssociationId string = proxyBootstrapOnly ? '' : ruleAssociation!.id
 output workspaceDefaultDceId string = workspace.properties.defaultIngestionSettings.dataCollectionEndpointResourceId
 output vnetId string = vnet.id
-output subnetId string = nodeSubnetId
-output outboundType string = 'loadBalancer'
 output amplsId string = privateMonitoring ? ampls!.id : ''
 output monitorPrivateEndpointId string = privateMonitoring ? monitorEndpoint!.id : ''
 output queryPrivateEndpointId string = privateMonitoring ? queryEndpoint!.id : ''
@@ -533,22 +490,14 @@ output privateDnsZoneNames array = privateMonitoring ? zoneNames : []
 output expectedPools array = nodePools
 output addonEnabled bool = false
 output installationMode string = 'candidate-addon'
-output identityType string = useUai ? 'UserAssigned' : 'SystemAssigned'
-output oidcIssuerUrl string = workloadIdentityEnabled && !proxyBootstrapOnly ? cluster!.properties.oidcIssuerProfile!.issuerURL! : ''
-output workloadIdentityEnabled bool = workloadIdentityEnabled
+output identityType string = 'SystemAssigned'
 output resourceTags object = tags
-output privateApiEnabled bool = effectivePrivateApi
 output proxyVmId string = proxyEnabled ? proxyHost!.outputs.vmId : ''
 output proxyVmName string = proxyEnabled ? proxyHost!.outputs.vmName : ''
 output proxyEndpoint string = proxyEnabled ? proxyHost!.outputs.endpoint : ''
 output proxyTrustedCa string = proxyTrustCertificate
-output proxyNodeNsgId string = proxyEnabled ? nodeEgressNsg!.id : ''
-output proxySubnetId string = proxyEnabled ? proxySubnetId : ''
 output proxyNatGatewayId string = proxyEnabled ? proxyNat!.id : ''
-output proxyNsgId string = proxyEnabled ? proxyNsg!.id : ''
-output proxyEgressPublicIp string = proxyEnabled ? proxyIp!.properties.ipAddress : ''
 output proxyNoProxy array = proxyEnabled ? effectiveNoProxy : []
 output proxyNoProxyCsv string = proxyEnabled ? join(effectiveNoProxy, ',') : ''
-output proxyTlsInterceptionEnabled bool = proxyEnabled && proxyCustomCa
 output nodeResourceGroupName string = proxyBootstrapOnly ? '' : cluster!.properties.nodeResourceGroup
 output amwManagedResourceGroupName string = split(workspace.properties.defaultIngestionSettings.dataCollectionEndpointResourceId, '/')[4]

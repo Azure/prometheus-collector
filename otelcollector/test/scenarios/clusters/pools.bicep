@@ -11,12 +11,6 @@ type nodePool = {
   fips: bool
   @minValue(1)
   count: int
-  autoscaling: bool
-  @minValue(1)
-  minCount: int
-  @minValue(1)
-  maxCount: int
-  maxSurge: '1'
 }
 
 @export()
@@ -30,10 +24,6 @@ var linuxPools = [
     vmSize: 'Standard_D4s_v4'
     fips: false
     count: 1
-    autoscaling: false
-    minCount: 1
-    maxCount: 1
-    maxSurge: '1'
   }
 ]
 
@@ -46,10 +36,6 @@ var windowsPool = {
   vmSize: 'Standard_D4s_v4'
   fips: false
   count: 1
-  autoscaling: false
-  minCount: 1
-  maxCount: 1
-  maxSurge: '1'
 }
 
 @export()
@@ -68,10 +54,6 @@ var normalizedExtraLinuxPools = [for pool in extraLinuxPools: union(pool, {
   osType: 'Linux'
   mode: 'User'
   count: 1
-  autoscaling: false
-  minCount: 1
-  maxCount: 1
-  maxSurge: '1'
 })]
 
 @export()

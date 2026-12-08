@@ -32,8 +32,8 @@ stage IDs and must match the runnable rows in `matrix.json`.
    Ginkgo suites through TestKube; see the
    [scenarios README](../../otelcollector/test/scenarios/README.md). The three
    private scenarios use `ama-e2e-private-<scenario>` VNet agent pools
-   ([setup](private-pools.md)). Published scenario artifacts contain sanitized
-   JSON/XML only.
+   ([setup](private-pools.md)). Published scenario artifacts contain the
+   harness's JSON/XML evidence only.
 4. `ScenarioApproval` depends on every scenario and scanner stage succeeding and
    aggregates their published artifacts, including scan-to-runtime collector
    digest agreement. A skipped aggregate stage is not approval. No gate approves

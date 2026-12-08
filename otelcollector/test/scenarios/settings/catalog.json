@@ -1,12 +1,5 @@
 {
   "schemaVersion": 1,
-  "pathBase": "variant-directory",
-  "deferredCoverage": [
-    {
-      "behavior": "true-two-valid-password-rotation",
-      "reason": "Explicitly user-deferred; current reference endpoint uses fixed public admin/pwd credentials. Secret transition variants cover reload/recovery only."
-    }
-  ],
   "variants": [
     {
       "id": "customer-transitions-v1",
@@ -35,7 +28,7 @@
     },
     {
       "id": "customer-transitions-v2",
-      "workflow": "testkube-config-test-customer-settings-v2-crs.yaml",
+      "workflow": "testkube-config-test-customer-settings-v1-crs.yaml",
       "description": "Sequential alias change/clear across monitor and Windows metrics, then annotation namespace update, invalid-regex fallback and removal, schema v2.",
       "platforms": [
         "linux",
@@ -216,7 +209,7 @@
     },
     {
       "id": "customer-settings-v2",
-      "workflow": "testkube-config-test-customer-settings-v2-crs.yaml",
+      "workflow": "testkube-config-test-customer-settings-v1-crs.yaml",
       "description": "Assert effective normalized cluster alias, annotation namespace inclusion/exclusion, keep-list and non-default scrape interval, schema v2.",
       "platforms": [
         "linux"

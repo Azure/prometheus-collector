@@ -37,7 +37,7 @@
     {
       "id": "operator-secret-watch",
       "location": "eastus2",
-      "cluster": "clusters/linux.bicepparam",
+      "cluster": "clusters/operator-secret-watch.bicepparam",
       "clusterFeatures": ["aks", "workload-identity", "operator", "secrets-watch-enforcement"],
       "settingsVariants": ["secret-transitions-v1", "secret-transitions-v2"],
       "platforms": ["linux"],

@@ -16,7 +16,6 @@ promconfigvalidator
 
 # Python bytecode
 __pycache__/
-*.py[cod]
 
 # Dependency directories (remove the comment below to include it)
 # vendor/

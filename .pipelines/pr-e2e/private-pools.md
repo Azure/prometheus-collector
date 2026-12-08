@@ -111,7 +111,7 @@ fixture"), so do this by hand:
    over a live fixture: it strips the policy NRMS NSG rules, and the 1ES grants
    conflict (`RoleAssignmentExists`) with the existing hand-made assignments.
 2. Add `scenario-retain` CanNotDelete locks, either one on the resource group or
-   one on each resource `protect_private_host` checks in `run-scenario.py`. Live
+   one on each fixture resource. Live
    fixtures use per-resource locks; bicep doesn't create them.
 3. Through the 1ES Hosted Pools portal or ARM, create
    `Microsoft.CloudTest/hostedpools/ama-e2e-private-<scenario>` in

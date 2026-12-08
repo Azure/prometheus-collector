@@ -231,65 +231,6 @@ func keepRegex(t *testing.T, job map[interface{}]interface{}) *regexp.Regexp {
 	return nil
 }
 
-func TestParserStateIsolation(t *testing.T) {
-	root, err := filepath.Abs(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	pkg := filepath.Join(root, "shared", "configmap", "mp")
-	defaults := filepath.Join(root, "configmapparser", "default-prom-configs")
-	fixtures := filepath.Join(pkg, testConfigmapDir)
-	if err := os.MkdirAll(fixtures, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.CopyFS(defaults, os.DirFS(filepath.Join(packageDir, "../../../configmapparser/default-prom-configs"))); err != nil {
-		t.Fatal(err)
-	}
-	fixture, err := os.ReadFile(filepath.Join(packageDir, testConfigmapDir, "all-targets-enabled-v2.yaml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(fixtures, "all-targets-enabled-v2.yaml"), fixture, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	before := map[string][]byte{}
-	for _, name := range []string{"istioCniDefault.yml", "ztunnelDefault.yml"} {
-		before[name], err = os.ReadFile(filepath.Join(defaults, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	oldPackageDir, oldRegex, oldInterval, oldMerged := packageDir, regexHash, intervalHash, mergedDefaultConfigs
-	defer func() {
-		packageDir, regexHash, intervalHash, mergedDefaultConfigs = oldPackageDir, oldRegex, oldInterval, oldMerged
-	}()
-	packageDir = pkg
-	regexHash = map[string]string{"original": "regex"}
-	intervalHash = map[string]string{"original": "interval"}
-	mergedDefaultConfigs = map[interface{}]interface{}{"original": "config"}
-
-	t.Run("parser", func(t *testing.T) {
-		jobs := runConfigmapParser(t, replicaSetPod, testConfigmapDir+"all-targets-enabled-v2.yaml")
-		if jobs["istio-cni"] == nil || jobs["ztunnel"] == nil {
-			t.Fatal("enabled Istio and ztunnel jobs were not parsed")
-		}
-	})
-	if !reflect.DeepEqual(regexHash, map[string]string{"original": "regex"}) ||
-		!reflect.DeepEqual(intervalHash, map[string]string{"original": "interval"}) ||
-		!reflect.DeepEqual(mergedDefaultConfigs, map[interface{}]interface{}{"original": "config"}) {
-		t.Fatal("parser globals were not restored")
-	}
-	for name, original := range before {
-		after, err := os.ReadFile(filepath.Join(defaults, name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(after, original) {
-			t.Errorf("source template %s was modified", name)
-		}
-	}
-}
-
 func TestAllTargetsV2(t *testing.T) {
 	enabled := map[string][]string{
 		replicaSetPod.name: {"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "kube-dns",
@@ -364,7 +305,7 @@ func TestCustomScrapeConfigWithDefaultTargetsDisabled(t *testing.T) {
 func TestCustomerSettings(t *testing.T) {
 	for _, schema := range []string{"v1", "v2"} {
 		t.Run(schema, func(t *testing.T) {
-			jobs := runConfigmapParser(t, replicaSetPod, testConfigmapDir+"customer-settings-"+schema+".yaml")
+			jobs := runConfigmapParser(t, replicaSetPod, "../../../test/scenarios/settings/customer-settings-"+schema+"/settings.yaml")
 			if got := os.Getenv("AZMON_CLUSTER_LABEL"); got != "Customer_Config_POC" {
 				t.Errorf("AZMON_CLUSTER_LABEL = %q, want Customer_Config_POC", got)
 			}

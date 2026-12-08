@@ -690,7 +690,7 @@ func TransitionFixture(parts ...string) []byte {
 		names := map[string]bool{}
 		for _, name := range []string{
 			"ama-settings-included-similar", "ama-settings-included", "ama-settings-excluded",
-			"ama-settings-auth", "ama-secret-watch-test", "candidate-ksm-allowlist", "ama-settings-runner",
+			"ama-settings-auth", "candidate-ksm-allowlist", "ama-settings-runner",
 		} {
 			names[name] = true
 		}

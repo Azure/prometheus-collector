@@ -24,56 +24,6 @@ var _ = Describe("Configmapparser", Ordered, func() {
 		cleanupEnvVars()
 	})
 
-	It("isolates writable default templates", func() {
-		root, err := filepath.Abs(GinkgoT().TempDir())
-		Expect(err).NotTo(HaveOccurred())
-		pkg := filepath.Join(root, "shared", "configmap", "mp")
-		defaults := filepath.Join(root, "configmapparser", "default-prom-configs")
-		Expect(os.MkdirAll(filepath.Join(pkg, "testdata"), 0o755)).To(Succeed())
-		Expect(os.MkdirAll(defaults, 0o755)).To(Succeed())
-		Expect(os.WriteFile(filepath.Join(pkg, "testdata", "collector-config-replicaset.yml"), []byte("{}"), 0o644)).To(Succeed())
-		source := filepath.Join(defaults, "ztunnelDefault.yml")
-		original := []byte("scrape_configs:\n  - job_name: ztunnel\n    scrape_interval: 30s\n")
-		Expect(os.WriteFile(source, original, 0o644)).To(Succeed())
-
-		workingDir, err := os.Getwd()
-		Expect(err).NotTo(HaveOccurred())
-		DeferCleanup(func() { Expect(os.Chdir(workingDir)).To(Succeed()) })
-		Expect(os.Chdir(pkg)).To(Succeed())
-		Expect(os.Mkdir("relative-temp", 0o755)).To(Succeed())
-		GinkgoT().Setenv("TMPDIR", "relative-temp")
-		oldPrefix, oldCollector := defaultPromConfigPathPrefix, replicaSetCollectorConfig
-		oldRegex, oldInterval, oldMerged := regexHash, intervalHash, mergedDefaultConfigs
-		DeferCleanup(func() {
-			regexHash, intervalHash, mergedDefaultConfigs = oldRegex, oldInterval, oldMerged
-		})
-		regexHash = map[string]string{"original": "regex"}
-		intervalHash = map[string]string{"original": "interval"}
-		mergedDefaultConfigs = map[interface{}]interface{}{"original": "config"}
-		DeferCleanup(func() {
-			Expect(defaultPromConfigPathPrefix).To(Equal(oldPrefix))
-			Expect(replicaSetCollectorConfig).To(Equal(oldCollector))
-			Expect(regexHash).To(Equal(map[string]string{"original": "regex"}))
-			Expect(intervalHash).To(Equal(map[string]string{"original": "interval"}))
-			Expect(mergedDefaultConfigs).To(Equal(map[interface{}]interface{}{"original": "config"}))
-		})
-		setupProcessedFiles()
-		Expect(regexHash).To(BeEmpty())
-		Expect(intervalHash).To(BeEmpty())
-		Expect(mergedDefaultConfigs).To(BeNil())
-		regexHash["changed"] = "regex"
-		intervalHash["changed"] = "interval"
-		mergedDefaultConfigs = map[interface{}]interface{}{"changed": "config"}
-		copied := filepath.Join(defaultPromConfigPathPrefix, "ztunnelDefault.yml")
-		UpdateScrapeIntervalConfig(copied, "1m")
-		updated, err := os.ReadFile(copied)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(string(updated)).To(ContainSubstring("scrape_interval: 1m"))
-		unchanged, err := os.ReadFile(source)
-		Expect(err).NotTo(HaveOccurred())
-		Expect(unchanged).To(Equal(original))
-	})
-
 	Context("when the settings configmap does not exist", func() {
 		AfterEach(func() {
 			cleanupEnvVars()

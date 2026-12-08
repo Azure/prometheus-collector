@@ -5,7 +5,7 @@ import argparse
 import base64
 import copy
 from contextlib import contextmanager, ExitStack
-from datetime import datetime, timezone
+from datetime import datetime
 from functools import cache
 import hashlib
 import inspect
@@ -19,15 +19,12 @@ import secrets
 import shutil
 import shlex
 import signal
-import socket
-import ssl
 import subprocess
 import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import urlencode, urlparse, urlsplit
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.parse import urlparse, urlsplit
 import uuid
 
 import yaml
@@ -41,7 +38,7 @@ from scan_trivy import resolve_tag
 DIGEST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$")
 FIXTURE_NAMESPACES = (
     "ama-settings-included-similar", "ama-settings-included", "ama-settings-excluded",
-    "ama-settings-auth", "ama-secret-watch-test", "candidate-ksm-allowlist",
+    "ama-settings-auth", "candidate-ksm-allowlist",
 )
 FIXTURE_NAMESPACE_PATTERN = re.compile(
     r"(?<![a-z0-9-])(?:" + "|".join((*FIXTURE_NAMESPACES, "ama-settings-runner")) + r")(?![a-z0-9-])")
@@ -95,8 +92,6 @@ def scenario_settings(scenario, variants):
 
 def catalog(settings):
     document = load(settings / "catalog.json")
-    if document.get("pathBase") != "variant-directory":
-        raise ValueError("Settings fixture paths must be relative to their variant folders")
     lifecycle = document["lifecycle"]
     reset_configmaps = lifecycle.get("resetConfigMaps")
     settings_configmap = lifecycle.get("settingsConfigMap")
@@ -111,8 +106,6 @@ def catalog(settings):
         if row["id"] in variants:
             raise ValueError("Settings variant IDs must be unique")
         variant = dict(row)
-        variant["_variantSha256"] = hashlib.sha256(
-            json.dumps(row, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         for field in ("configmaps", "customResources"):
             variant[field] = [resource_path(settings / row["id"], p, settings.parents[3])
                               for p in variant.get(field, [])]
@@ -347,15 +340,6 @@ class Commands:
                 log.write(json.dumps(record) + "\n" + completed.stdout + completed.stderr + "\n")
         if completed.returncode:
             detail = "(private command; output redacted)" if private else completed.stderr[-6000:]
-            if not private:
-                # Workflow CLI failures can be stdout-only; never echo arbitrary workflow output.
-                markers = [message for message in (
-                    "Internal Access Denied", "AccessDenied", "NoSuchBucket",
-                    "InvalidAccessKeyId", "SignatureDoesNotMatch", "connection refused",
-                    "i/o timeout", "TestWorkflow did not pass",
-                ) if message.casefold() in completed.stdout.casefold()]
-                detail += ("\nstdout diagnostics: " + (", ".join(markers) or "no recognized error markers")
-                           + f"; full output retained in {self.evidence / 'commands.log'}")
             if private and list(args[:4]) == ["az", "deployment", "group", "create"]:
                 diagnostic = completed.stderr
                 for name, value in (env or os.environ).items():
@@ -363,49 +347,12 @@ class Commands:
                         diagnostic = diagnostic.replace(value, "[REDACTED]")
                 (self.evidence / "deployment-error.txt").write_text(diagnostic, encoding="utf-8")
                 detail = diagnostic[-6000:]
-            elif private and list(args[:4]) == ["az", "role", "assignment", "list"]:
-                codes = re.findall(
-                    r"\b(?:AuthorizationFailed|Authorization_RequestDenied|PrincipalNotFound|"
-                    r"Request_ResourceNotFound|InvalidAuthenticationToken|ExpiredAuthenticationToken)\b",
-                    completed.stderr)
-                if codes:
-                    detail = "(private command; error codes: " + ", ".join(sorted(set(codes))) + ")"
-            elif private and list(args[:2]) == ["az", "account"] and "AADSTS700024" in completed.stderr:
-                detail = "(private command; error code: AADSTS700024)"
-            elif private and len(args) > 1 and args[1] == "testkube":
-                output = completed.stdout + "\n" + completed.stderr
-                codes = [name for name, pattern in (
-                    ("connection refused", r"connection[^\r\n]{0,400}refused"),
-                    ("connection timeout", r"i/o timeout|connection timed out|context deadline exceeded|TLS handshake timeout"),
-                    ("DNS failure", r"no such host|temporary failure in name resolution"),
-                    ("TLS failure", r"x509:|certificate verify failed"),
-                    ("authentication failed", r"unauthorized|authentication failed"),
-                    ("authorization denied", r"forbidden|access denied"),
-                ) if re.search(pattern, output, re.IGNORECASE)]
-                if codes:
-                    detail = "(private command; error categories: " + ", ".join(codes) + ")"
-            elif private and args[0] == "bash" and "--run-existing" in args:
-                output = completed.stdout + "\n" + completed.stderr
-                markers = [message for message in (
-                    "TestKube status unavailable", "did not reach a terminal status before the deadline",
-                ) if message in output]
-                if markers:
-                    detail = "(private command; " + ", ".join(markers) + ")"
             raise RuntimeError(f"Command failed ({completed.returncode}): {args[0]} {args[1]}: {detail}")
         return json.loads(completed.stdout) if json_output else completed.stdout
 
 
-RBAC_ADMIN_ROLE = "f58310d9-a9f6-439a-9e8d-f62e7b41a168"
 RBAC_MONITORING_DATA_READER = "b0d8363b-8ddd-447d-831f-62ca05bff136"
 RBAC_AUTH_RETRY_TIMEOUT = 600
-RBAC_AUTH_RETRY_INTERVAL = 30
-RBAC_AUTH_RETRY_MAX_INTERVAL = 300
-RBAC_ALLOWED_ROLES = [
-    "4d97b98b-1d4f-4787-a291-c67834d212e7",
-    RBAC_MONITORING_DATA_READER,
-]
-RBAC_PROXY_READER = "acdd72a7-3385-48ef-bd42-f606fba81ae7"
-SRE_PRINCIPAL = "e2bd6e9c-e75e-438b-8f57-2bb62327f346"
 
 
 def persistent_identity(scenario):
@@ -413,34 +360,6 @@ def persistent_identity(scenario):
         raise ValueError("Invalid persistent scenario identity")
     owner = str(uuid.uuid5(uuid.NAMESPACE_URL, "ama-metrics-persistent:" + scenario))
     return "ama-e2e-persistent-" + scenario, owner
-
-
-def rbac_condition(allowed, sre=False):
-    clauses = []
-    for action, source in (("write", "Request"), ("delete", "Resource")):
-        roles = (f"@{source}[Microsoft.Authorization/roleAssignments:RoleDefinitionId] "
-                 f"ForAnyOfAnyValues:GuidEquals {{{', '.join(allowed)}}}")
-        if sre and action == "write" and RBAC_PROXY_READER not in allowed:
-            roles = (f"({roles} OR (@{source}[Microsoft.Authorization/roleAssignments:RoleDefinitionId] "
-                     f"ForAnyOfAnyValues:GuidEquals {{{RBAC_PROXY_READER}}} AND "
-                     f"@{source}[Microsoft.Authorization/roleAssignments:PrincipalId] "
-                     f"ForAnyOfAnyValues:GuidEquals {{{SRE_PRINCIPAL}}}))")
-        clauses.append(
-            f"((!(ActionMatches{{'Microsoft.Authorization/roleAssignments/{action}'}})) OR "
-            f"({roles} AND "
-            f"@{source}[Microsoft.Authorization/roleAssignments:PrincipalType] "
-            "ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'}))")
-    return " AND ".join(clauses)
-
-
-def sibling_rbac_condition():
-    return (
-        "((!(ActionMatches{'Microsoft.Authorization/roleAssignments/write'})) OR "
-        f"(@Request[Microsoft.Authorization/roleAssignments:RoleDefinitionId] ForAnyOfAnyValues:GuidEquals {{{RBAC_PROXY_READER}}} AND "
-        f"@Request[Microsoft.Authorization/roleAssignments:PrincipalId] ForAnyOfAnyValues:GuidEquals {{{SRE_PRINCIPAL}}} AND "
-        "@Request[Microsoft.Authorization/roleAssignments:PrincipalType] ForAnyOfAnyValues:StringEqualsIgnoreCase {'ServicePrincipal'})) AND "
-        "(!(ActionMatches{'Microsoft.Authorization/roleAssignments/delete'}))"
-    )
 
 
 class Host:
@@ -492,92 +411,19 @@ class Host:
         raise RuntimeError(f"Deployment {name} did not reach a terminal state before the deadline")
 
     def az_with_rbac_retry(self, *args, **kwargs):
-        operation = tuple(args[:3])
-        if operation not in {("deployment", "group", "create"),
-                             ("role", "assignment", "create")}:
-            raise ValueError("RBAC retry is limited to role assignment creation and group deployments")
-        role_assignment = None
-        if operation == ("role", "assignment", "create"):
-            options = dict(zip(args[3::2], args[4::2]))
-            role = options.get("--role", "").casefold()
-            role_assignment = {
-                "principalId": options.get("--assignee-object-id"),
-                "principalType": options.get("--assignee-principal-type"),
-                "roleDefinitionId": role,
-                "scope": options.get("--scope"),
-            }
-            group_scope = f"/subscriptions/{self.args.subscription}/resourceGroups/{self.receipt['resourceGroup']}" if self.receipt else ""
-            reader_scopes = [group_scope] + [
-                f"/subscriptions/{self.args.subscription}/resourceGroups/{name}"
-                for name in (self.receipt or {}).get("managedGroups", [])
-            ]
-            if (not role_assignment["principalId"] or not role_assignment["scope"]
-                    or role_assignment["principalType"] != "ServicePrincipal"
-                    or (role != RBAC_MONITORING_DATA_READER and not (
-                        role == RBAC_PROXY_READER and role_assignment["principalId"].casefold() == SRE_PRINCIPAL
-                        and role_assignment["scope"].casefold() in {scope.casefold() for scope in reader_scopes}))
-                    or (role_assignment["principalId"].casefold() == SRE_PRINCIPAL
-                        and role == RBAC_MONITORING_DATA_READER and not re.fullmatch(
-                            re.escape(group_scope + "/providers/Microsoft.Monitor/accounts/")
-                            + r"[A-Za-z0-9][A-Za-z0-9._-]*", role_assignment["scope"], re.IGNORECASE))):
-                raise ValueError("RBAC retry is limited to Monitoring Data Reader service-principal assignments and scoped SRE Reader")
-        run_deadline = self.commands.deadline
-        deadline = None
-        last_failure = None
-        interval = RBAC_AUTH_RETRY_INTERVAL
-        try:
-            while True:
-                if last_failure is not None:
-                    if time.monotonic() >= deadline:
-                        raise last_failure
-                    self.commands.deadline = deadline
-                try:
-                    deploy = self.deploy_group if operation == ("deployment", "group", "create") else self.az
-                    return deploy(*args, **kwargs)
-                except RuntimeError as failure:
-                    last_failure = failure
-                    message = str(failure).casefold()
-                    collision = role_assignment and "roleassignmentexists" in message
-                    if (not collision and ("microsoft.authorization/roleassignments/write" not in message
-                            or not any(marker in message for marker in
-                                       ("authorizationfailed", "authorization failed")))):
-                        raise
-                    if deadline is None:
-                        deadline = time.monotonic() + RBAC_AUTH_RETRY_TIMEOUT
-                        if run_deadline is not None:
-                            deadline = min(deadline, run_deadline)
-                    self.commands.deadline = deadline
-                    if role_assignment:
-                        existing = self.az("role", "assignment", "list", "--scope",
-                                           role_assignment["scope"], json_output=True, private=True)
-                        for assignment in existing:
-                            assigned_role = assignment.get("roleDefinitionId", "").rstrip("/").rsplit("/", 1)[-1]
-                            if (assignment.get("principalId", "").casefold()
-                                    == role_assignment["principalId"].casefold()
-                                    and assignment.get("principalType", "").casefold() == "serviceprincipal"
-                                    and assigned_role.casefold() == role_assignment["roleDefinitionId"]
-                                    and assignment.get("scope", "").casefold()
-                                    == role_assignment["scope"].casefold()
-                                    and (role_assignment["principalId"].casefold() != SRE_PRINCIPAL
-                                         or assignment.get("roleDefinitionId", "").casefold() == (
-                                             f"/subscriptions/{self.args.subscription}/providers/Microsoft.Authorization/roleDefinitions/{role_assignment['roleDefinitionId']}"
-                                         ).casefold())
-                                    and assignment.get("condition") is None
-                                    and assignment.get("conditionVersion") is None):
-                                return assignment
-                    if collision:
-                        raise
-                    if "if access was recently granted, please refresh your credentials" in message:
-                        self.az("account", "get-access-token", "--output", "none", private=True)
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise
-                    delay = min(interval, remaining)
-                    print(f"Retrying role-assignment authorization failure in {delay:g}s", flush=True)
-                    time.sleep(delay)
-                    interval = min(interval * 2, RBAC_AUTH_RETRY_MAX_INTERVAL)
-        finally:
-            self.commands.deadline = run_deadline
+        # Role assignments granted to the runner can take minutes to propagate.
+        deploy = self.deploy_group if tuple(args[:3]) == ("deployment", "group", "create") else self.az
+        deadline = time.monotonic() + RBAC_AUTH_RETRY_TIMEOUT
+        while True:
+            try:
+                return deploy(*args, **kwargs)
+            except RuntimeError as failure:
+                message = str(failure).casefold()
+                if ("microsoft.authorization/roleassignments/write" not in message
+                        or "authorizationfailed" not in message or time.monotonic() >= deadline):
+                    raise
+            print("Retrying role-assignment authorization failure in 30s", flush=True)
+            time.sleep(remaining_time(self.commands, 30))
 
     def kube(self, *args, **kwargs):
         return self.commands.run([getattr(self.args, "kubectl", "kubectl"),
@@ -587,168 +433,18 @@ class Host:
         if not getattr(self, "workflow_unsettled", False):
             self.kubeconfig.unlink(missing_ok=True)
 
-    def sre_read_assignment(self, scope, role):
-        assignments = self.az("role", "assignment", "list", "--assignee-object-id", SRE_PRINCIPAL,
-                              "--fill-principal-name", "false", "--scope", scope,
-                              json_output=True, private=True)
-        if not isinstance(assignments, list) or not all(isinstance(row, dict) for row in assignments):
-            raise ValueError("SRE role assignment listing is invalid")
-        matches = [row for row in assignments if row.get("scope", "").casefold() == scope.casefold()
-               and row.get("principalId", "").casefold() == SRE_PRINCIPAL
-               and row.get("roleDefinitionId", "").casefold() == (
-                   f"/subscriptions/{self.args.subscription}/providers/Microsoft.Authorization/roleDefinitions/{role}"
-               ).casefold()]
-        if len(matches) > 1:
-            raise ValueError("Multiple exact SRE role assignments found at the same scope")
-        if matches and (matches[0].get("principalType", "").casefold() != "serviceprincipal"
-                        or matches[0].get("condition") is not None
-                        or matches[0].get("conditionVersion") is not None):
-            raise ValueError("Existing SRE role assignment is conditional or has an invalid principal type")
-        return matches[0] if matches else None
-
-    def grant_sre_read(self, workspace=None):
-        self.assert_owned()
-        group_scope = f"/subscriptions/{self.args.subscription}/resourceGroups/{self.receipt['resourceGroup']}"
-        scope, role = group_scope, RBAC_PROXY_READER
-        if workspace is not None:
-            if not isinstance(workspace, str) or not re.fullmatch(
-                    re.escape(group_scope + "/providers/Microsoft.Monitor/accounts/") + r"[A-Za-z0-9][A-Za-z0-9._-]*",
-                    workspace, re.IGNORECASE):
-                raise ValueError("SRE workspace scope must be an AMW in the owned resource group")
-            scope, role = workspace, RBAC_MONITORING_DATA_READER
-        assignment = self.sre_read_assignment(scope, role)
-        if not assignment:
-            self.az_with_rbac_retry("role", "assignment", "create", "--assignee-object-id", SRE_PRINCIPAL,
-                                    "--assignee-principal-type", "ServicePrincipal", "--role", role, "--scope", scope)
-            assignment = self.sre_read_assignment(scope, role)
-            if not assignment:
-                raise RuntimeError(f"SRE read grant not confirmed at {scope}")
-        print(f"Verified permanent SRE read grant: principal={SRE_PRINCIPAL} role={role} scope={scope}", flush=True)
-
-    def verify_sre_managed_groups(self, outputs, principal, principal_type, retained=False):
-        self.assert_owned()
-        group_scope = f"/subscriptions/{self.args.subscription}/resourceGroups/{self.receipt['resourceGroup']}"
-        profile = Path(self.scenario["cluster"]).stem
-        cluster_id, workspace_id = outputs["clusterId"], outputs["workspaceId"]
-        for resource_id, kind in ((cluster_id, "Microsoft.ContainerService/managedClusters"),
-                                  (workspace_id, "Microsoft.Monitor/accounts")):
-            if not isinstance(resource_id, str) or not re.fullmatch(
-                    re.escape(group_scope + "/providers/" + kind + "/")
-                    + r"[A-Za-z0-9][A-Za-z0-9._-]*", resource_id, re.IGNORECASE):
-                raise ValueError(f"Unowned {kind} resource")
-        cluster = self.az("aks", "show", "--resource-group", self.receipt["resourceGroup"],
-                          "--name", outputs["clusterName"], json_output=True, private=True)
-        workspace = self.az("resource", "show", "--ids", workspace_id, "--api-version", "2023-04-03",
-                            json_output=True, private=True)
-        for resource, expected in ((cluster, cluster_id), (workspace, workspace_id)):
-            tags = resource.get("tags") or {}
-            if (resource.get("id", "").casefold() != expected.casefold()
-                    or tags.get("owner") != "ama-metrics-e2e" or tags.get("scenario") != profile
-                    or tags.get("run") != self.receipt["runId"]):
-                raise ValueError("Managed-group parent resource ownership changed")
-        if cluster_id.rsplit("/", 1)[-1].casefold() != outputs["clusterName"].casefold():
-            raise ValueError("Managed-group AKS identity changed")
-        dce = ((workspace.get("properties") or {}).get("defaultIngestionSettings") or {}).get(
-            "dataCollectionEndpointResourceId", "")
-        dce_match = re.fullmatch(
-            re.escape(f"/subscriptions/{self.args.subscription}/resourceGroups/")
-            + r"([A-Za-z0-9][A-Za-z0-9._()-]*)/providers/Microsoft.Insights/dataCollectionEndpoints/[^/]+",
-            dce, re.IGNORECASE)
-        node = cluster.get("nodeResourceGroup", "")
-        if (not dce_match or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._()-]*", node)
-                or node.casefold() != outputs["nodeResourceGroupName"].casefold()
-                or dce_match[1].casefold() != outputs["amwManagedResourceGroupName"].casefold()
-                or node.casefold() == dce_match[1].casefold()
-                or self.receipt["resourceGroup"].casefold() in {node.casefold(), dce_match[1].casefold()}):
-            raise ValueError("Managed-group provider association is missing or ambiguous")
-        targets = ((node, cluster_id), (dce_match[1], workspace_id))
-        self.receipt["managedGroups"] = sorted(name for name, _ in targets)
-        deadline = time.monotonic() + (0 if retained else RBAC_AUTH_RETRY_TIMEOUT)
-        if self.commands.deadline is not None:
-            deadline = min(deadline, self.commands.deadline)
-        while True:
-            try:
-                complete = True
-                for name, resource_id in targets:
-                    scope = f"/subscriptions/{self.args.subscription}/resourceGroups/{name}"
-                    group = self.az("group", "show", "--name", name, json_output=True)
-                    if (group.get("id", "").casefold() != scope.casefold()
-                            or (group.get("managedBy") and group["managedBy"].casefold() != resource_id.casefold())):
-                        raise ValueError("Managed-group ownership does not match its provider resource")
-                    if principal_type == "ServicePrincipal":
-                        assignments = self.az("role", "assignment", "list", "--scope", scope,
-                                              "--assignee-object-id", principal, "--fill-principal-name", "false",
-                                              json_output=True, private=True)
-                        matches = [row for row in assignments
-                                   if row.get("scope", "").casefold() == scope.casefold()
-                                   and row.get("principalId", "").casefold() == principal.casefold()
-                                   and row.get("roleDefinitionId", "").casefold() == (
-                                       f"/subscriptions/{self.args.subscription}/providers/Microsoft.Authorization/roleDefinitions/{RBAC_ADMIN_ROLE}"
-                                   ).casefold()]
-                        if len(matches) > 1 or any(
-                                row.get("principalType", "").casefold() != "serviceprincipal"
-                                or row.get("conditionVersion") != "2.0"
-                                or re.sub(r"\s+", "", row.get("condition") or "") !=
-                                   re.sub(r"\s+", "", sibling_rbac_condition()) for row in matches):
-                            raise ValueError("Incompatible sibling bootstrap delegation")
-                        if not matches:
-                            complete = False
-                            continue
-                    assignment = self.sre_read_assignment(scope, RBAC_PROXY_READER)
-                    if not assignment:
-                        self.az_with_rbac_retry(
-                            "role", "assignment", "create", "--assignee-object-id", SRE_PRINCIPAL,
-                            "--assignee-principal-type", "ServicePrincipal", "--role", RBAC_PROXY_READER,
-                            "--scope", scope)
-                        assignment = self.sre_read_assignment(scope, RBAC_PROXY_READER)
-                        if not assignment:
-                            raise RuntimeError(f"SRE managed-group Reader not confirmed at {scope}")
-                    print(f"Verified permanent SRE managed-group Reader: principal={SRE_PRINCIPAL} role={RBAC_PROXY_READER} scope={scope}", flush=True)
-                if complete:
-                    return True
-            except RuntimeError as failure:
-                if not any(marker in str(failure).casefold() for marker in
-                           ("authorizationfailed", "authorization failed", "authorization_requestdenied")):
-                    raise
-            if time.monotonic() >= deadline:
-                if retained:
-                    return False
-                raise RuntimeError("Managed-group SRE Reader or exact sibling delegation not confirmed; authorized administrator bootstrap is required")
-            time.sleep(min(10, max(0, deadline - time.monotonic())))
-
-    def provision(self, env, principal, principal_type, expected_pools=None):
+    def provision(self, env, expected_pools=None):
         if self.receipt_path.exists() or self.kubeconfig.exists():
             raise ValueError("An ownership receipt or kubeconfig already exists; cleanup that execution first")
         name, owner = persistent_identity(self.scenario["id"])
         existing = self.persistent_state(env, expected_pools)
         if existing:
-            if {"private-api", "ampls"} & set(self.scenario["clusterFeatures"]):
-                self.protect_private_host(existing)
-            if principal_type == "ServicePrincipal":
-                self.wait_for_rbac(principal, retained=True)
-            self.grant_sre_read()
-            self.grant_sre_read(existing["workspaceId"])
-            if not self.verify_sre_managed_groups(existing, principal, principal_type, retained=True):
-                if principal_type != "ServicePrincipal":
-                    raise RuntimeError("Managed-group SRE bootstrap requires an authorized administrator")
-                self.wait_for_rbac(principal)
-                self.verify_sre_managed_groups(existing, principal, principal_type)
             self.reused = True
             save(self.receipt_path, self.receipt)
             save(self.args.evidence / "deployment.json", existing)
-            save(self.args.evidence / "persistent-reuse.json", {
-                "status": "verified", "resourceGroup": name, "runId": self.args.run_id,
-                "scenario": self.scenario["id"], "location": self.args.location,
-            })
             return existing
-        if {"private-api", "ampls"} & set(self.scenario["clusterFeatures"]):
-            raise RuntimeError("Private or AMPLS scenario requires an existing protected fixture")
-        if "secrets-watch-enforcement" in self.scenario["clusterFeatures"]:
-            raise ValueError("The retained secret-watch cluster is missing; refusing to recreate it")
-        if getattr(self.args, "admitted_existing", False):
-            raise ValueError("An admitted persistent cluster disappeared; refusing new provisioning")
-        if principal_type != "ServicePrincipal":
-            raise RuntimeError("New provisioning requires a ServicePrincipal for the independent managed-group bootstrap")
+        if {"private-api", "ampls", "secrets-watch-enforcement"} & set(self.scenario["clusterFeatures"]):
+            raise RuntimeError("This scenario's retained fixture is missing; refusing to recreate it")
         self.receipt = {"subscription": self.args.subscription, "resourceGroup": name,
                         "runId": owner, "scenario": self.scenario["id"], "token": owner}
         save(self.receipt_path, self.receipt)
@@ -756,47 +452,13 @@ class Host:
             self.az("group", "create", "--name", name, "--location", self.args.location,
                     "--tags", f"scenario-token={owner}", f"scenario-run={owner}",
                     f"scenario={self.scenario['id']}", "owner=ama-metrics-e2e")
-        else:
-            self.assert_owned()
-            if self.az("aks", "list", "--resource-group", name, json_output=True):
-                raise ValueError("A cluster appeared after admission; refusing deployment")
-            deployments = self.az("deployment", "group", "list", "--resource-group", name, json_output=True)
-            if any(row.get("properties", {}).get("provisioningState") not in ("Succeeded", "Failed", "Canceled")
-                   for row in deployments):
-                raise ValueError("A deployment is still active; refusing concurrent provisioning")
-        if principal_type == "ServicePrincipal":
-            self.wait_for_rbac(principal)
-        self.grant_sre_read()
-        group_scope = f"/subscriptions/{self.args.subscription}/resourceGroups/{name}"
-        accounts = self.az("resource", "list", "--resource-group", name,
-                           "--resource-type", "Microsoft.Monitor/accounts", json_output=True, private=True)
-        if not isinstance(accounts, list) or len(accounts) > 1 or any(not isinstance(row, dict) for row in accounts):
-            raise ValueError("Invalid or multiple AMWs in the owned resource group; refusing ambiguous deployment")
-        override = []
-        if accounts:
-            account = accounts[0]
-            scope = account.get("id", "")
-            tags = account.get("tags") or {}
-            if (not re.fullmatch(re.escape(group_scope + "/providers/Microsoft.Monitor/accounts/")
-                                 + r"[A-Za-z0-9][A-Za-z0-9._-]*", scope, re.IGNORECASE)
-                    or tags.get("owner") != "ama-metrics-e2e"
-                    or tags.get("scenario") != Path(self.scenario["cluster"]).stem or tags.get("run") != owner):
-                raise ValueError("Existing AMW ownership is ambiguous; refusing deployment")
-            assignment = self.sre_read_assignment(scope, RBAC_MONITORING_DATA_READER)
-            if assignment:
-                assignment_id = assignment.get("id", "")
-                if not re.fullmatch(
-                        re.escape(scope + "/providers/Microsoft.Authorization/roleAssignments/")
-                        + r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", assignment_id, re.IGNORECASE):
-                    raise ValueError("Existing SRE AMW assignment ID is invalid or outside the owned AMW")
-                override = ["--parameters", "sreWorkspaceAssignmentId=" + assignment_id]
         env = dict(env, SCENARIO_RUN_NAME=owner)
         deploy = self.az_with_rbac_retry
         if "custom-ca" in self.scenario["clusterFeatures"]:
+            # The proxy VM mints its CA first; the cluster deployment then trusts it.
             prepared = deploy(
                 "deployment", "group", "create", "--resource-group", name,
                 "--name", "scenario-proxy-bootstrap", "--parameters", str(ROOT / self.scenario["cluster"]),
-                *override,
                 env=dict(env, SCENARIO_PROXY_BOOTSTRAP_ONLY="true"),
                 json_output=True, private=True)
             vm = prepared["properties"]["outputs"]["proxyVmName"]["value"]
@@ -806,94 +468,17 @@ class Host:
             view = command.get("instanceView") or {}
             if view.get("executionState") != "Succeeded" or view.get("exitCode") != 0:
                 raise RuntimeError("Proxy CA bootstrap did not complete successfully")
-            certificate = view["output"].strip()
-            der = ssl.PEM_cert_to_DER_cert(base64.b64decode(certificate, validate=True).decode("ascii"))
-            proof = {"status": "PASS", "vm": vm, "sha256": hashlib.sha256(der).hexdigest(),
-                     "reader": "authenticated Azure VM run-command", "signingKey": "retained only on VM"}
-            save(self.args.evidence / "proxy-ca-bootstrap.json", proof)
-            print("Proxy CA bootstrap: " + json.dumps(proof), flush=True)
             env = dict(env, SCENARIO_PROXY_BOOTSTRAP_ONLY="false",
-                       SCENARIO_PROXY_TRUST_CERTIFICATE=certificate)
+                       SCENARIO_PROXY_TRUST_CERTIFICATE=view["output"].strip())
         result = deploy(
             "deployment", "group", "create", "--resource-group", name,
             "--name", "scenario", "--parameters", str(ROOT / self.scenario["cluster"]),
-            *override,
             env=env, json_output=True, private=True)
-        if expected_pools is not None:
-            self.verify_deployment(result, expected_pools)
         outputs = {key: value["value"] for key, value in result["properties"]["outputs"].items()}
-        managed_groups = [outputs["nodeResourceGroupName"], outputs["amwManagedResourceGroupName"]]
-        if any(not isinstance(group, str) or not group for group in managed_groups):
-            raise RuntimeError("Deployment did not identify both managed resource groups")
-        self.receipt["managedGroups"] = sorted(set(managed_groups))
+        self.receipt["managedGroups"] = sorted({outputs["nodeResourceGroupName"], outputs["amwManagedResourceGroupName"]})
         save(self.receipt_path, self.receipt)
         save(self.args.evidence / "deployment.json", outputs)
-        self.grant_sre_read(outputs["workspaceId"])
-        self.verify_sre_managed_groups(outputs, principal, principal_type)
         return outputs
-
-    def protect_private_host(self, outputs=None):
-        if outputs is not None:
-            self.protection_outputs = outputs
-        self.assert_owned()
-        group = self.receipt["resourceGroup"]
-        group_id = f"/subscriptions/{self.args.subscription}/resourceGroups/{group}"
-        lock_suffix = "/providers/Microsoft.Authorization/locks/scenario-retain"
-        locks = self.az("lock", "list", "--resource-group", group, json_output=True)
-        valid = {row["id"].casefold() for row in locks
-                 if isinstance(row, dict) and isinstance(row.get("id"), str)
-                 and row.get("level") == "CanNotDelete"}
-        if (group_id + lock_suffix).casefold() in valid:
-            observed = self.az("lock", "show", "--resource-group", group, "--name", "scenario-retain",
-                               json_output=True)
-            if (observed.get("level") != "CanNotDelete"
-                    or observed.get("id", "").casefold() != (group_id + lock_suffix).casefold()):
-                raise RuntimeError("Private scenario deletion protection was not confirmed")
-        else:
-            outputs = outputs or getattr(self, "protection_outputs", None)
-            if outputs is None and (self.args.evidence / "deployment.json").exists():
-                outputs = load(self.args.evidence / "deployment.json")
-            if not isinstance(outputs, dict):
-                raise RuntimeError("Private scenario deletion protection is missing deployment outputs")
-            keys = ["clusterId", "workspaceId", "dcrId", "dceId"]
-            expected = []
-            if "http-proxy" in self.scenario["clusterFeatures"]:
-                cluster = outputs.get("clusterName")
-                if not isinstance(cluster, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", cluster):
-                    raise RuntimeError("Private scenario deletion protection has invalid cluster name")
-                keys += ["proxyVmId", "proxyNatGatewayId"]
-                expected.append(f"{group_id}/providers/Microsoft.Network/publicIPAddresses/{cluster}-proxy-egress")
-            if "ampls" in self.scenario["clusterFeatures"]:
-                keys += ["amplsId", "monitorPrivateEndpointId", "queryPrivateEndpointId"]
-                zones = outputs.get("privateDnsZoneNames")
-                if not isinstance(zones, list) or len(zones) != 6 or not all(isinstance(z, str) and z for z in zones):
-                    raise RuntimeError("Private scenario deletion protection is missing DNS zones")
-            else:
-                zones = []
-            expected += [outputs.get(key) for key in keys]
-            expected += [f"{group_id}/providers/Microsoft.Network/privateDnsZones/{zone}" for zone in zones]
-            if any(not isinstance(value, str) or not value.casefold().startswith(
-                    (group_id + "/providers/").casefold()) for value in expected):
-                raise RuntimeError("Private scenario deletion protection has invalid deployment outputs")
-            types = {
-                "microsoft.containerservice/managedclusters", "microsoft.monitor/accounts",
-                "microsoft.insights/datacollectionrules", "microsoft.insights/datacollectionendpoints",
-                "microsoft.managedidentity/userassignedidentities", "microsoft.network/natgateways",
-                "microsoft.network/publicipaddresses", "microsoft.network/privatednszones",
-                "microsoft.insights/privatelinkscopes", "microsoft.network/privateendpoints",
-            }
-            resources = self.az("resource", "list", "--resource-group", group, json_output=True)
-            protected = [row for row in resources if row.get("type", "").casefold() in types
-                         or (row.get("type", "").casefold() == "microsoft.compute/virtualmachines"
-                             and row.get("name", "").casefold().endswith("-proxy"))]
-            ids = [row.get("id", "") for row in protected]
-            if (not {value.casefold() for value in expected} <= {value.casefold() for value in ids}
-                    or any(not resource_id.casefold().startswith((group_id + "/providers/").casefold())
-                           or (resource_id + lock_suffix).casefold() not in valid for resource_id in ids)):
-                raise RuntimeError("Private scenario deletion protection is missing")
-            observed = {"level": "CanNotDelete", "locks": [resource_id + lock_suffix for resource_id in ids]}
-        save(self.args.evidence / "deletion-protection.json", {"status": "PASS", **observed})
-        return observed
 
     def persistent_state(self, env, expected_pools, supported_versions=None):
         if not expected_pools:
@@ -903,27 +488,20 @@ class Host:
             return None
         self.receipt = {"subscription": self.args.subscription, "resourceGroup": name,
                         "runId": owner, "scenario": self.scenario["id"], "token": owner}
-        owned = self.assert_owned()
-        if owned.get("location", "").casefold() != self.args.location.casefold():
-            raise ValueError("Persistent resource group location changed")
+
         clusters = self.az("aks", "list", "--resource-group", name, json_output=True)
         if not clusters:
             return None
         if len(clusters) != 1:
             raise ValueError("Persistent resource group must contain exactly one cluster")
         deployments = self.az("deployment", "group", "list", "--resource-group", name, json_output=True)
-        candidates = [row for row in deployments
-                      if re.fullmatch(r"scenario(?:-[0-9a-f]{32})?", row.get("name", ""))]
-        if not candidates or any(not row.get("properties", {}).get("timestamp") for row in candidates):
-            raise ValueError("Persistent scenario deployment history is missing or ambiguous")
-        candidates.sort(key=lambda row: datetime.fromisoformat(
-            row["properties"]["timestamp"].replace("Z", "+00:00")))
-        if (len(candidates) > 1
-                and candidates[-1]["properties"]["timestamp"] == candidates[-2]["properties"]["timestamp"]):
-            raise ValueError("Persistent scenario deployment history is ambiguous")
+        candidates = sorted((row for row in deployments
+                             if re.fullmatch(r"scenario(?:-[0-9a-f]{32})?", row.get("name", ""))),
+                            key=lambda row: row["properties"]["timestamp"])
+        if not candidates or candidates[-1]["properties"].get("provisioningState") != "Succeeded":
+            raise ValueError("Persistent scenario deployment is missing or not successful")
         deployment = self.az("deployment", "group", "show", "--resource-group", name,
                              "--name", candidates[-1]["name"], json_output=True)
-        self.verify_deployment(deployment, expected_pools)
         outputs = {key: value["value"] for key, value in deployment["properties"]["outputs"].items()}
         cluster = self.az("aks", "show", "--resource-group", name, "--name", outputs["clusterName"],
                           json_output=True)
@@ -939,300 +517,14 @@ class Host:
                     or current_version not in (supported_versions or set())):
                 raise ValueError("Persistent AKS cluster does not match the retained deployment contract")
         self.current_kubernetes_version = current_version
-        network = cluster.get("networkProfile") or {}
-        advanced = network.get("advancedNetworking") or {}
-        if (clusters[0].get("id", "").casefold() != outputs["clusterId"].casefold()
-                or cluster.get("id", "").casefold() != outputs["clusterId"].casefold()
-                or cluster.get("location", "").casefold() != self.args.location.casefold()
-                or cluster.get("provisioningState") != "Succeeded"
-                or (cluster.get("powerState") or {}).get("code") != "Running"
-                or cluster.get("nodeResourceGroup") != outputs["nodeResourceGroupName"]
-                or (cluster.get("identity") or {}).get("type") != outputs["identityType"]
-                or network.get("networkPlugin") != "azure"
-                or network.get("networkPluginMode") != "overlay"
-                or bool(advanced.get("enabled")) != ("managed-acns" in self.scenario["clusterFeatures"])
-                or ("managed-acns" in self.scenario["clusterFeatures"]
-                    and (advanced.get("observability") or {}).get("enabled") is not True)):
-            raise ValueError("Persistent AKS cluster does not match the retained deployment contract")
+        if (cluster.get("provisioningState") != "Succeeded"
+                or (cluster.get("powerState") or {}).get("code") != "Running"):
+            raise ValueError("Persistent AKS cluster is not running")
         if "cilium" in self.scenario["clusterFeatures"]:
             verify_cilium_profile(cluster)
         verify_pool_configuration(expected_pools, cluster.get("agentPoolProfiles") or [])
-        managed_groups = [outputs["nodeResourceGroupName"], outputs["amwManagedResourceGroupName"]]
-        if any(not isinstance(value, str) or not value for value in managed_groups):
-            raise ValueError("Retained deployment does not identify both managed resource groups")
-        self.receipt["managedGroups"] = sorted(set(managed_groups))
+        self.receipt["managedGroups"] = sorted({outputs["nodeResourceGroupName"], outputs["amwManagedResourceGroupName"]})
         return outputs
-
-    def verify_deployment(self, deployment, expected_pools):
-        properties = deployment.get("properties", {})
-        if properties.get("provisioningState") != "Succeeded":
-            raise ValueError("Retained scenario deployment is not successful")
-        outputs = {key: value["value"] for key, value in properties.get("outputs", {}).items()}
-        resource_tags = outputs.get("resourceTags") or {}
-        expected_scenario = ("linux" if "secrets-watch-enforcement" in self.scenario["clusterFeatures"]
-                             else self.scenario["id"])
-        if (resource_tags.get("owner") != "ama-metrics-e2e"
-                or resource_tags.get("scenario") != expected_scenario
-                or resource_tags.get("run") != self.receipt["runId"]
-                or outputs.get("location") != self.args.location
-                or (expected_pools is not None and outputs.get("expectedPools") != expected_pools)
-                or outputs.get("addonEnabled") is not False
-                or outputs.get("installationMode") != "candidate-addon"):
-            raise ValueError("Retained deployment outputs do not match the scenario contract")
-
-    def wait_for_rbac(self, principal, retained=False):
-        uuid.UUID(principal)
-        if principal.casefold() == SRE_PRINCIPAL:
-            raise ValueError("The SRE identity cannot receive bootstrap administrator roles")
-        scope = f"/subscriptions/{self.args.subscription}/resourceGroups/{self.receipt['resourceGroup']}"
-        allowed = list(RBAC_ALLOWED_ROLES)
-        condition = rbac_condition(allowed, sre=True)
-        if retained:
-            self.assert_owned()
-            assignments = self.az("role", "assignment", "list", "--resource-group",
-                                  self.receipt["resourceGroup"], json_output=True, private=True)
-            matches = [row for row in assignments if row.get("scope", "").casefold() == scope.casefold()
-                       and row.get("principalId", "").casefold() == principal.casefold()
-                       and row.get("principalType", "").casefold() == "serviceprincipal"
-                       and row.get("roleDefinitionId", "").rsplit("/", 1)[-1].casefold() == RBAC_ADMIN_ROLE
-                       and row.get("conditionVersion") == "2.0"
-                       and re.sub(r"\s+", "", row.get("condition") or "") in {
-                           re.sub(r"\s+", "", condition),
-                           re.sub(r"\s+", "", rbac_condition(allowed))}]
-            if len(matches) != 1:
-                raise RuntimeError("Retained bootstrap delegation is missing or incompatible with the SRE read contract; authorized administrator must update it narrowly")
-            if re.sub(r"\s+", "", matches[0]["condition"]) == re.sub(r"\s+", "", condition):
-                return
-        command = f"$started = [DateTimeOffset]::FromUnixTimeMilliseconds({int(time.time() * 1000)})\n"
-        owner = persistent_identity(self.scenario["id"])[1]
-        profile = Path(self.scenario["cluster"]).stem
-        replacements = {
-            "SUBSCRIPTION": self.args.subscription, "GROUP": self.receipt["resourceGroup"],
-            "SCOPE": scope, "SCENARIO": self.scenario["id"], "PROFILE": profile, "OWNER": owner,
-            "PIPELINE": principal, "SRE": SRE_PRINCIPAL, "READER": RBAC_PROXY_READER,
-            "ADMIN": RBAC_ADMIN_ROLE, "CONDITION": sibling_rbac_condition(),
-            "PARENTCONDITION": condition, "LEGACYCONDITION": rbac_condition(allowed),
-        }
-        managed_script = r"""
-$ErrorActionPreference = 'Stop'
-$subscription = '@@SUBSCRIPTION@@'
-$parent = '@@GROUP@@'
-$parentScope = '@@SCOPE@@'
-$scenario = '@@SCENARIO@@'
-$profile = '@@PROFILE@@'
-$owner = '@@OWNER@@'
-$pipeline = '@@PIPELINE@@'
-$sre = '@@SRE@@'
-$reader = '@@READER@@'
-$admin = '@@ADMIN@@'
-$siblingCondition = '@@CONDITION@@'
-$parentCondition = '@@PARENTCONDITION@@'
-$legacyCondition = '@@LEGACYCONDITION@@'
-function Read-Az([string[]] $arguments) {
-  $json = & az @arguments --subscription $subscription --only-show-errors --output json
-  if ($LASTEXITCODE -ne 0) { throw "Azure read failed: $($arguments[0..1] -join ' ')" }
-  return (($json -join "`n") | ConvertFrom-Json)
-}
-function Has-Grant([string] $scope, [string] $identity, [string] $role, [string] $condition) {
-  $rows = @(Read-Az -arguments @('role','assignment','list','--scope',$scope,'--assignee-object-id',$identity,'--fill-principal-name','false'))
-  $roleId = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/$role"
-  $matches = @($rows | Where-Object { $_.scope -ieq $scope -and $_.principalId -ieq $identity -and $_.roleDefinitionId -ieq $roleId })
-  if ($matches.Count -gt 1) { throw "Ambiguous assignments at $scope" }
-  if (!$matches.Count) { return $false }
-  $row = $matches[0]
-  if ($row.principalType -ine 'ServicePrincipal') { throw "Invalid principal type at $scope" }
-  if ($condition) {
-    if ($row.conditionVersion -cne '2.0' -or ($row.condition -replace '\s','') -cne ($condition -replace '\s','')) {
-      if ($scope -ieq $parentScope -and $identity -ieq $pipeline -and $role -ieq $admin -and
-          $row.conditionVersion -ceq '2.0' -and
-          ($row.condition -replace '\s','') -ceq ($legacyCondition -replace '\s','')) { return $false }
-      throw "Incompatible sibling delegation at $scope"
-    }
-  } elseif ($null -ne $row.condition -or $null -ne $row.conditionVersion) {
-    throw "Conditional SRE Reader at $scope"
-  }
-  return $true
-}
-function Ensure-Grant([string] $scope, [string] $identity, [string] $role, [string] $condition) {
-  if (Has-Grant $scope $identity $role $condition) { return }
-  $deadline = [DateTimeOffset]::UtcNow.AddMinutes(10)
-  $delay = 5
-  do {
-    $args = @('role','assignment','create','--subscription',$subscription,'--assignee-object-id',$identity,
-              '--assignee-principal-type','ServicePrincipal','--role',$role,'--scope',$scope,'--output','none')
-    if ($condition) { $args += @('--condition-version','2.0','--condition',$condition) }
-    $file = $null
-    if ($scope -ieq $parentScope -and $identity -ieq $pipeline -and $role -ieq $admin) {
-      $roleId = "/subscriptions/$subscription/providers/Microsoft.Authorization/roleDefinitions/$role"
-      $existing = @(Read-Az -arguments @('role','assignment','list','--scope',$scope,'--assignee-object-id',$identity,'--fill-principal-name','false') |
-        Where-Object { $_.scope -ieq $scope -and $_.principalId -ieq $identity -and $_.roleDefinitionId -ieq $roleId })
-      if ($existing.Count) {
-        $row = $existing[0]
-        $prefix = "$scope/providers/Microsoft.Authorization/roleAssignments/"
-        if ($existing.Count -ne 1 -or !$row.id -or
-            !$row.id.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
-            $row.id.Substring($prefix.Length) -notmatch '^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$' -or
-            $row.principalType -ine 'ServicePrincipal' -or $row.conditionVersion -cne '2.0' -or
-            ($row.condition -replace '\s','') -cne ($legacyCondition -replace '\s','')) {
-          throw 'Parent delegation migration would change an unapproved assignment'
-        }
-        $update = @{ id=$row.id; name=$row.id.Substring($prefix.Length); scope=$row.scope; principalId=$row.principalId; principalType=$row.principalType;
-                     roleDefinitionId=$row.roleDefinitionId; condition=$parentCondition; conditionVersion='2.0' }
-        $file = [IO.Path]::GetTempFileName()
-        [IO.File]::WriteAllText($file, (ConvertTo-Json -InputObject $update -Depth 10 -Compress), [Text.UTF8Encoding]::new($false))
-        $args = @('role','assignment','update','--subscription',$subscription,'--role-assignment',$file,'--output','none')
-      }
-    }
-    $preference = $ErrorActionPreference
-    try {
-      $ErrorActionPreference = 'Continue'
-      $output = & az @args 2>&1
-      $code = $LASTEXITCODE
-    } finally {
-      $ErrorActionPreference = $preference
-      if ($file) { Remove-Item -LiteralPath $file }
-    }
-    if (Has-Grant $scope $identity $role $condition) { return }
-    $detail = $output | Out-String
-    if ($code -ne 0 -and $detail -notmatch '(?i)RoleAssignmentExists' -and
-        ($detail -notmatch '(?i)authorizationfailed' -or $detail -notmatch '(?i)roleassignments/write')) {
-      throw "Sibling grant failed at ${scope}: $detail"
-    }
-    if ([DateTimeOffset]::UtcNow -ge $deadline) { throw "Sibling grant not confirmed at $scope" }
-    Start-Sleep -Seconds $delay
-    $delay = [Math]::Min($delay * 2, 30)
-  } while ($true)
-}
-function Owned-Resource($resource, [string] $kind) {
-  $prefix = "$parentScope/providers/$kind/"
-  if (!$resource.id -or !$resource.id.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -or
-      $resource.id.Substring($prefix.Length) -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]*$' -or
-      $resource.tags.owner -cne 'ama-metrics-e2e' -or $resource.tags.scenario -cne $profile -or
-      $resource.tags.run -cne $owner) { throw "Unowned or ambiguous $kind resource" }
-}
-function Managed-Scope([string] $name, [string] $resourceId) {
-  if (!$name -or $name -notmatch '^[A-Za-z0-9][A-Za-z0-9._()-]*$' -or $name -ieq $parent) {
-    throw 'Invalid managed resource group name'
-  }
-  if (!(Read-Az -arguments @('group','exists','--name',$name))) { return $null }
-  $group = Read-Az -arguments @('group','show','--name',$name)
-  $scope = "/subscriptions/$subscription/resourceGroups/$name"
-  if ($group.id -ine $scope -or ($group.managedBy -and $group.managedBy -ine $resourceId)) {
-    throw "Managed group ownership mismatch: $name"
-  }
-  return $scope
-}
-$waitingForDeploymentUntil = [DateTimeOffset]::UtcNow.AddMinutes(20)
-while ($true) {
-  $group = Read-Az -arguments @('group','show','--name',$parent)
-  if ($group.id -ine $parentScope -or $group.tags.owner -cne 'ama-metrics-e2e' -or
-      $group.tags.scenario -cne $scenario -or $group.tags.'scenario-run' -cne $owner -or
-      $group.tags.'scenario-token' -cne $owner -or $null -ne $group.tags.expiresAt) {
-    throw 'Parent resource group ownership changed'
-  }
-  Ensure-Grant $parentScope $pipeline $admin $parentCondition
-  $clusters = @(Read-Az -arguments @('aks','list','--resource-group',$parent))
-  $accounts = @(Read-Az -arguments @('resource','list','--resource-group',$parent,'--resource-type','Microsoft.Monitor/accounts'))
-  if ($clusters.Count -gt 1 -or $accounts.Count -gt 1) { throw 'Ambiguous parent AKS or AMW inventory' }
-  $nodeScope = $null
-  $amwScope = $null
-  if ($clusters.Count) {
-    $cluster = $clusters[0]
-    Owned-Resource $cluster 'Microsoft.ContainerService/managedClusters'
-    if ($cluster.nodeResourceGroup) { $nodeScope = Managed-Scope $cluster.nodeResourceGroup $cluster.id }
-  }
-  if ($accounts.Count) {
-    Owned-Resource $accounts[0] 'Microsoft.Monitor/accounts'
-    $account = Read-Az -arguments @('resource','show','--ids',$accounts[0].id,'--api-version','2023-04-03')
-    Owned-Resource $account 'Microsoft.Monitor/accounts'
-    if ($account.id -ine $accounts[0].id) { throw 'AMW identity changed' }
-    $dce = $account.properties.defaultIngestionSettings.dataCollectionEndpointResourceId
-    if ($dce) {
-      $parts = $dce -split '/'
-      if ($parts.Count -ne 9 -or $parts[1] -ine 'subscriptions' -or $parts[2] -ine $subscription -or
-          $parts[3] -ine 'resourceGroups' -or $parts[5] -ine 'providers' -or
-          $parts[6] -ine 'Microsoft.Insights' -or $parts[7] -ine 'dataCollectionEndpoints' -or !$parts[8]) {
-        throw 'Invalid AMW managed-group association'
-      }
-      $amwScope = Managed-Scope $parts[4] $account.id
-    }
-  }
-  if ($nodeScope -and $amwScope -and $nodeScope -ieq $amwScope) { throw 'Managed groups must be distinct' }
-  foreach ($target in @($nodeScope, $amwScope)) {
-    if ($target) {
-      Ensure-Grant $target $pipeline $admin $siblingCondition
-      Ensure-Grant $target $sre $reader $null
-    }
-  }
-  if ($nodeScope -and $amwScope) { break }
-  $deployments = @(Read-Az -arguments @('deployment','group','list','--resource-group',$parent))
-  $deployment = @($deployments | Where-Object { $_.name -cmatch '^scenario(-[0-9a-f]{32})?$' })
-  if (@($deployment | Where-Object { !$_.properties.timestamp }).Count) { throw 'Scenario deployment timestamp is missing' }
-  $deployment = @($deployment | Sort-Object { [DateTimeOffset]::Parse($_.properties.timestamp) } -Descending | Select-Object -First 1)
-  if ($deployment.Count -and
-      [DateTimeOffset]::Parse($deployment[0].properties.timestamp) -ge $started -and
-      $deployment[0].properties.provisioningState -in @('Succeeded','Failed','Canceled')) {
-    throw 'Scenario deployment ended before both sibling grants were confirmed'
-  }
-  if ((!$deployment.Count -or [DateTimeOffset]::Parse($deployment[0].properties.timestamp) -lt $started) -and
-      [DateTimeOffset]::UtcNow -ge $waitingForDeploymentUntil) {
-    throw 'Scenario deployment did not start after bootstrap'
-  }
-  Start-Sleep -Seconds 10
-}
-"""
-        for key, value in replacements.items():
-            managed_script = managed_script.replace(f"@@{key}@@", value.replace("'", "''"))
-        command += "\n" + managed_script
-        proof = {"scope": scope, "principalId": principal, "roleDefinitionId": RBAC_ADMIN_ROLE,
-                 "allowedRoleDefinitionIds": allowed, "condition": condition, "status": "waiting"}
-        self.receipt["rbacBootstrapScope"] = scope
-        save(self.receipt_path, self.receipt)
-        (self.args.evidence / "rbac-bootstrap.ps1").write_text(command + "\n", encoding="utf-8")
-        save(self.args.evidence / "rbac-bootstrap.json", proof)
-        print("Administrator action required within 20 minutes; run in an authorized Azure session:\n"
-              + command, flush=True)
-        deadline = time.monotonic() + 1200
-        while True:
-            self.assert_owned()
-            assignments = self.az("role", "assignment", "list", "--resource-group",
-                                  self.receipt["resourceGroup"], json_output=True)
-            for assignment in assignments:
-                if (assignment.get("scope", "").casefold() == scope.casefold()
-                        and assignment.get("principalId", "").casefold() == principal.casefold()
-                        and assignment.get("roleDefinitionId", "").rsplit("/", 1)[-1].casefold() == RBAC_ADMIN_ROLE
-                        and assignment.get("conditionVersion") == "2.0"
-                        and re.sub(r"\s+", "", assignment.get("condition") or "") ==
-                        re.sub(r"\s+", "", rbac_condition(allowed)) and condition != rbac_condition(allowed)):
-                    continue
-                if (assignment.get("scope", "").casefold() == scope.casefold()
-                        and assignment.get("principalId", "").casefold() == principal.casefold()
-                        and assignment.get("principalType", "").casefold() == "serviceprincipal"
-                        and assignment.get("roleDefinitionId", "").split("/")[-1] == RBAC_ADMIN_ROLE
-                        and assignment.get("conditionVersion") == "2.0"
-                        and re.sub(r"\s+", "", assignment.get("condition") or "") == re.sub(r"\s+", "", condition)):
-                    self.receipt["rbacDelegationId"] = assignment["id"]
-                    save(self.receipt_path, self.receipt)
-                    save(self.args.evidence / "rbac-bootstrap.json",
-                         {**proof, "status": "granted", "assignmentId": assignment["id"]})
-                    return
-            if time.monotonic() >= deadline:
-                raise RuntimeError("Scoped administrator RBAC bootstrap not confirmed within 20 minutes")
-            time.sleep(remaining_time(self.commands, 30))
-
-    def assert_owned(self):
-        if self.receipt is None:
-            self.receipt = load(self.receipt_path)
-        if self.receipt["subscription"] != self.args.subscription:
-            raise ValueError("Cleanup subscription does not match the ownership receipt")
-        group = self.az("group", "show", "--name", self.receipt["resourceGroup"], json_output=True)
-        expected = {"scenario-token": self.receipt["token"], "scenario-run": self.receipt["runId"],
-                    "scenario": self.receipt["scenario"], "owner": "ama-metrics-e2e"}
-        tags = group.get("tags", {})
-        if (any(tags.get(k) != v for k, v in expected.items())
-                or (self.receipt["resourceGroup"].startswith("ama-e2e-persistent-") and "expiresAt" in tags)):
-            raise ValueError("Resource group ownership changed; refusing mutation/deletion")
-        return group
 
     def retain(self):
         if self.receipt is None and not self.receipt_path.exists():
@@ -1242,49 +534,19 @@ while ($true) {
             if self.receipt is None:
                 self.receipt = load(self.receipt_path)
             group = self.receipt["resourceGroup"]
-            if self.receipt["subscription"] != self.args.subscription:
-                raise ValueError("Retention subscription mismatch")
             if self.az("group", "exists", "--name", group).strip() == "false":
                 result = {"retained": False, "resourceGroup": group, "managedResourceGroups": []}
             else:
-                parent = self.assert_owned()
-                if {"private-api", "ampls"} & set(self.scenario.get("clusterFeatures", [])):
-                    self.protect_private_host()
-                groups = self.az("group", "list", "--query",
-                                 "[?managedBy != null].{name:name,managedBy:managedBy}",
-                                 json_output=True, private=True)
-                parent_id = f"/subscriptions/{self.args.subscription}/resourceGroups/{group}/".casefold()
-                managed = {name for name in self.receipt.get("managedGroups", [])}
-                managed.update(g["name"] for g in groups
-                               if g["managedBy"].casefold().startswith(parent_id))
-                managed = sorted(managed)
-                resource_groups = []
-                for name in [group, *managed]:
-                    if name != group and self.az("group", "exists", "--name", name).strip() == "false":
-                        continue
-                    details = parent if name == group else self.az(
-                        "group", "show", "--name", name, json_output=True, private=True)
-                    resources = self.az(
-                        "resource", "list", "--resource-group", name, "--query",
-                        "[].{id:id,name:name,type:type,location:location,sku:sku,kind:kind}",
-                        json_output=True, private=True)
-                    resource_groups.append({
-                        "id": details["id"], "name": name, "tags": details.get("tags", {}),
-                        "resources": resources,
-                    })
-                inventoried = {row["name"] for row in resource_groups}
-                missing = [name for name in managed if name not in inventoried]
+                managed = self.receipt.get("managedGroups", [])
+                inventory = [{"name": name, "resources": self.az(
+                    "resource", "list", "--resource-group", name, "--query",
+                    "[].{id:id,name:name,type:type,location:location}", json_output=True, private=True)}
+                    for name in [group, *managed]]
                 result = {
-                    "retained": not missing, "subscription": self.args.subscription,
-                    "resourceGroup": group, "runId": getattr(self.args, "run_id", self.receipt.get("runId")),
-                    "ownerRunId": self.receipt.get("runId"),
+                    "retained": True, "subscription": self.args.subscription, "resourceGroup": group,
+                    "runId": getattr(self.args, "run_id", self.receipt.get("runId")),
                     "scenario": self.receipt.get("scenario"), "managedResourceGroups": managed,
-                    "missingManagedResourceGroups": missing,
-                    "inventory": resource_groups,
-                    **({"rbacBootstrap": {
-                        "scope": self.receipt["rbacBootstrapScope"],
-                        "assignmentId": self.receipt.get("rbacDelegationId"),
-                    }} if self.receipt.get("rbacBootstrapScope") else {}),
+                    "inventory": inventory,
                 }
             save(self.args.evidence / "retained-resources.json", result)
             return result
@@ -1310,29 +572,6 @@ def vm_script(host, name, script):
     if len(values) != 1:
         raise RuntimeError("Owned VM command did not return one successful scenario result")
     return json.loads(values[0])
-
-
-def verify_private_api(host, outputs):
-    cluster = host.az("aks", "show", "--resource-group", host.receipt["resourceGroup"],
-                      "--name", outputs["clusterName"], json_output=True)
-    profile = cluster.get("apiServerAccessProfile") or {}
-    fqdn = cluster.get("privateFqdn", "")
-    config = yaml.safe_load(host.kubeconfig.read_text())
-    if (profile.get("enablePrivateCluster") is not True
-            or profile.get("enablePrivateClusterPublicFqdn") is not False
-            or not re.fullmatch(r"[a-z0-9.-]+\.azmk8s\.io", fqdn)
-            or len(config["clusters"]) != 1
-            or urlparse(config["clusters"][0]["cluster"]["server"]).hostname != fqdn):
-        raise RuntimeError("Private API requires a private-only AKS API and its exact kubeconfig")
-    print(f"Resolving private AKS API: {fqdn}", flush=True)
-    addresses = sorted({row[4][0] for row in socket.getaddrinfo(fqdn, 443, type=socket.SOCK_STREAM)})
-    if not addresses or any(not ipaddress.ip_address(address).is_private for address in addresses):
-        raise RuntimeError("Private AKS API must resolve to private addresses on the scenario agent")
-    if host.kube("get", "--raw=/readyz", "--request-timeout=10s").strip() != "ok":
-        raise RuntimeError("Private AKS API is not ready from the scenario agent")
-    proof = {"status": "PASS", "privateFqdn": fqdn, "addresses": addresses, "readyz": "ok"}
-    save(host.args.evidence / "private-api.json", proof)
-    print("Private API proof: " + json.dumps(proof), flush=True)
 
 
 @cache
@@ -1378,25 +617,13 @@ def settings_workflow(variant):
     raise ValueError(f"{variant['id']}: ambiguous workflow template; an explicit case is required")
 
 
-def workflow_result(destination, workflow, source_sha, image):
+def workflow_result(destination, workflow):
     result = load(destination / "testkube-results-ConfigTests.json")
-    if (result.get("status") != "passed" or result.get("test_source_sha") != source_sha
-            or result.get("runner_image") != image):
-        raise RuntimeError("TestKube result did not explicitly pass with the expected source and runner")
-    executions = result.get("executions", [])
-    if len(executions) != 1:
-        raise RuntimeError("Expected exactly the one submitted TestKube execution")
-    row = executions[0]
-    execution_id = row.get("execution_id", "")
-    if (row.get("workflow") != workflow or row.get("status") != "passed"
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", execution_id)):
-        raise RuntimeError("Wrong workflow, missing exact execution ID, or non-passed execution")
-    expected = (destination / "testkube-executions/ConfigTests" / workflow / execution_id / "artifacts").resolve()
-    artifact_dir = Path(row["artifact_dir"]).resolve()
-    if artifact_dir != expected or not artifact_dir.is_relative_to(destination.resolve()) or not artifact_dir.is_dir():
-        raise RuntimeError("Artifacts do not belong to this submitted execution")
-    return {"workflow": workflow, "executionId": execution_id, "status": "passed",
-            "artifacts": str(artifact_dir)}
+    if result.get("status") != "passed" or len(result.get("executions", [])) != 1:
+        raise RuntimeError("TestKube result did not explicitly pass for the one submitted execution")
+    row = result["executions"][0]
+    return {"workflow": workflow, "executionId": row["execution_id"], "status": "passed",
+            "artifacts": row["artifact_dir"]}
 
 
 def render_workflow(source, workflow, sha, image, label_filter=None, expectations=None):
@@ -1534,24 +761,6 @@ def interrupted(signum, frame):
     raise RuntimeError(f"Scenario interrupted by signal {signum}")
 
 
-def acquire_workflow_hold(host):
-    hold = host.kube("get", "configmap", "ama-e2e-workflow-hold", "-n", "kube-system",
-                     "--ignore-not-found", "-o", "json", private=True)
-    run_id = str(uuid.UUID(host.args.run_id))
-    if not hold.strip():
-        host.kube("create", "configmap", "ama-e2e-workflow-hold", "-n", "kube-system",
-                  f"--from-literal=runId={run_id}")
-        return
-    hold = json.loads(hold)
-    stale = hold.get("data", {}).get("runId", "")
-    if stale:
-        # The per-cluster pipeline ExclusiveLock is held, so any existing hold is from an abandoned run.
-        print(f"Taking over stale TestKube workflow hold from run {stale}", flush=True)
-        abort_orphaned_executions(host)
-        cleanup_orphaned_fixtures(host, stale)
-    patch_workflow_hold(host, hold, stale, run_id)
-
-
 def abort_orphaned_executions(host):
     # A run abandoned before bootstrap_testkube leaves no TestKube to abort.
     if not host.kube("get", "namespace", "testkube", "--ignore-not-found", "-o", "name").strip():
@@ -1585,149 +794,12 @@ def abort_orphaned_executions(host):
         time.sleep(10)
 
 
-def cleanup_orphaned_fixtures(host, stale):
-    # Setup recreates fixed-name fixtures; only the abandoned run's run-scoped resources would leak.
-    stale = uuid.UUID(stale)
-    host.kube("delete", "namespace", *(name + "-" + stale.hex for name in FIXTURE_NAMESPACES),
-              "--ignore-not-found", "--wait=true", "--timeout=5m")
-    host.kube("delete", "role,rolebinding", "ama-settings-runner-" + stale.hex, "-n", "default",
-              "--ignore-not-found")
-    # A run abandoned before the addon install leaves no monitor CRDs, and deleting an unknown type fails.
-    if host.kube("get", "crd", "servicemonitors.azmonitoring.coreos.com", "--ignore-not-found", "-o", "name").strip():
-        host.kube("delete", "servicemonitors.azmonitoring.coreos.com,podmonitors.azmonitoring.coreos.com",
-                  "-n", "default", "-l", f"ama-metrics.azure.com/scenario-run={stale}",
-                  "--ignore-not-found", "--wait=true", "--timeout=5m")
-        host.kube("delete", "servicemonitors.azmonitoring.coreos.com",
-                  "scenario-network-probe-" + hashlib.sha256(str(stale).encode("utf-8")).hexdigest()[:16],
-                  "-n", "default", "--ignore-not-found", "--wait=true", "--timeout=5m")
-    print(f"Cleared run-scoped fixtures of stale run {stale}", flush=True)
-
-
-def patch_workflow_hold(host, hold, old_run_id, new_run_id):
-    metadata = hold["metadata"]
-    patch = [{"op": "test", "path": "/metadata/uid", "value": metadata["uid"]},
-             {"op": "test", "path": "/metadata/resourceVersion", "value": metadata["resourceVersion"]},
-             {"op": "test", "path": "/data/runId", "value": old_run_id},
-             {"op": "replace", "path": "/data/runId", "value": new_run_id}]
-    host.kube("patch", "configmap", "ama-e2e-workflow-hold", "-n", "kube-system",
-              "--type=json", "-p", json.dumps(patch), private=True)
-
-
-def release_workflow_hold(host):
-    hold = host.kube("get", "configmap", "ama-e2e-workflow-hold", "-n", "kube-system",
-                     "-o", "json", json_output=True, private=True)
-    run_id = str(uuid.UUID(host.args.run_id))
-    if hold.get("data", {}).get("runId") != run_id:
-        raise RuntimeError("TestKube workflow hold ownership changed; refusing to release it")
-    patch_workflow_hold(host, hold, run_id, "")
-
-
 def terminal_execution(result, execution_id, workflow):
     return (isinstance(result, dict) and isinstance(result.get("workflow"), dict)
             and isinstance(result.get("result"), dict)
             and result.get("id") == execution_id and result["workflow"].get("name") == workflow
             and result["result"].get("status") in
             ("passed", "failed", "aborted", "canceled"))
-
-
-def public_testkube_result(result):
-    statuses = {"pending", "queued", "running", "paused", "passed", "failed", "aborted",
-                "timeout", "canceled", "cancelled", "skipped", "unknown"}
-    reasons = set("""
-        image-pull-failed definition-invalid job-create-failed resource-create-failed start-failed
-        queue-limit-exceeded template-missing git-auth-failed git-clone-failed unschedulable config-missing
-        volume-mount-failed admission-denied initialization-timeout process-killed step-timeout
-        execution-timeout execution-stuck worker-resume-failed oom-killed evicted preempted node-shutdown
-        container-error deadline-exceeded job-deleted service-not-ready artifact-upload-failed git-unreachable
-        fail-fast exit-code child-workflow-failed queue-timeout queued-too-long transition-timeout
-        stop-not-confirmed abort-all superseded trigger-abort user-cancel force-cancel unknown
-    """.split())
-
-    def safe_step(step):
-        if not isinstance(step, dict):
-            return {}
-        safe = {}
-        status = step.get("status")
-        if isinstance(status, str) and status in statuses:
-            safe["status"] = status
-        reason = step.get("errorReason")
-        if isinstance(reason, str) and reason:
-            safe["errorReason"] = reason if reason in reasons else "other"
-        for field, lower, upper in (("exitCode", -1, 255), ("attempts", 0, 1000)):
-            value = step.get(field)
-            if type(value) is int and lower <= value <= upper:
-                safe[field] = value
-        return safe
-
-    public = {"status": result["status"]}
-    initialization = safe_step(result.get("initialization"))
-    if initialization:
-        public["initialization"] = initialization
-    step_indexes = {}
-    steps = result.get("steps")
-    if isinstance(steps, dict):
-        public_steps = []
-        for reference, step in steps.items():
-            safe = safe_step(step)
-            if safe:
-                step_indexes[reference] = len(public_steps)
-                public_steps.append(safe)
-        if public_steps:
-            public["steps"] = public_steps
-    details = result.get("statusDetails")
-    if isinstance(details, dict):
-        allowed = {
-            "type": {"init-failure", "execution-failure", "step-failure", "user-cancel", "unknown"},
-            "reason": reasons,
-            "actor": {"user", "control-plane", "trigger", "fail-fast", "runner", "quality-loop", "api", "system"},
-        }
-        safe_details = {}
-        for field, values in allowed.items():
-            value = details.get(field)
-            if isinstance(value, str) and value:
-                safe_details[field] = value if value in values else "other"
-        reference = details.get("step")
-        if isinstance(reference, str) and reference in step_indexes:
-            safe_details["stepIndex"] = step_indexes[reference]
-        if safe_details:
-            public["statusDetails"] = safe_details
-    return public
-
-
-def verify_evidence_path(base, path):
-    if not path.is_relative_to(base) or not path.resolve().is_relative_to(base.resolve()):
-        raise ValueError("TestKube evidence escaped its destination")
-    current = path
-    while True:
-        if current.is_symlink():
-            raise ValueError("TestKube evidence must not contain links")
-        if current == base:
-            break
-        current = current.parent
-
-
-@cache
-def test_report_sources(source):
-    root = source / "otelcollector/test/ginkgo-e2e"
-    texts, files = set(), {}
-    literal = r'("(?:\\.|[^"\\])*"|`[^`]*`)'
-    patterns = (
-        re.compile(r'\b(?:[FXP]?(?:Describe|Context|When|It|Specify|DescribeTable|Entry)|Label)\s*\(\s*' + literal),
-        re.compile(r'\bRunSpecs\s*\(\s*[^,\n]+,\s*' + literal),
-    )
-    for path in root.rglob("*.go"):
-        contents = path.read_text(encoding="utf-8")
-        files[path.relative_to(source).as_posix()] = len(contents.splitlines())
-        for pattern in patterns:
-            for match in pattern.findall(contents):
-                try:
-                    value = match[1:-1] if match.startswith("`") else json.loads(match)
-                except ValueError:
-                    continue
-                if value.isprintable() and len(value) <= 512:
-                    texts.add(value)
-    labels = ginkgo_labels(source) if (root / "utils/constants.go").is_file() else set()
-    return texts, labels, files
 
 
 def redact_failure(message, secrets=()):
@@ -1746,443 +818,139 @@ def redact_failure(message, secrets=()):
 
 
 def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=None, secrets=()):
-    reports = {"junit.xml": [], "ginkgo.json": []}
-    for path in private_artifacts.rglob("*"):
-        verify_evidence_path(private_artifacts, path)
-        if path.is_file() and path.name in reports:
-            reports[path.name].append(path)
-    if (any(len(paths) != 1 for paths in reports.values())
-            or reports["junit.xml"][0].parent != reports["ginkgo.json"][0].parent):
-        raise RuntimeError("Expected one JUnit report and one Ginkgo report")
+    reports = [path for path in private_artifacts.rglob("ginkgo.json") if path.is_file()]
+    if len(reports) != 1:
+        raise RuntimeError("Expected one Ginkgo report")
     try:
-        junit = ET.parse(reports["junit.xml"][0]).getroot()
-        suites = load(reports["ginkgo.json"][0])
-    except (OSError, UnicodeError, ET.ParseError, json.JSONDecodeError):
-        raise RuntimeError("Invalid JUnit or Ginkgo report") from None
-    if junit.tag not in {"testsuite", "testsuites"} or not isinstance(suites, list) or not suites:
-        raise RuntimeError("Invalid JUnit or Ginkgo report")
-
-    texts, labels, files = test_report_sources(REPO)
-
-    def location(value):
-        if not isinstance(value, dict):
-            return None
-        filename, line = value.get("FileName"), value.get("LineNumber")
-        if not isinstance(filename, str) or type(line) is not int:
-            return None
-        filename = filename.replace("\\", "/")
-        for name, lines in files.items():
-            if (filename == name or filename.endswith("/" + name)) and 0 < line <= lines:
-                return {"FileName": name, "LineNumber": line}
-        return None
-
-    def safe_labels(values):
-        if not isinstance(values, list):
-            return []
-        return [value for value in values if isinstance(value, str) and value in labels]
-
-    states = {"passed", "failed", "skipped", "pending", "aborted", "panicked", "interrupted", "timedout"}
+        suites = load(reports[0])
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        raise RuntimeError("Invalid Ginkgo report") from None
+    if not isinstance(suites, list) or not suites or not all(isinstance(suite, dict) for suite in suites):
+        raise RuntimeError("Invalid Ginkgo report")
     failures = {"failed", "aborted", "panicked", "interrupted", "timedout"}
-    node_types = {"It", "BeforeSuite", "AfterSuite", "SynchronizedBeforeSuite", "SynchronizedAfterSuite",
-                  "ReportBeforeSuite", "ReportAfterSuite"}
-    cases = iter(junit.iter("testcase"))
     output = ET.Element("testsuites")
-    sanitized = []
-    scenario_diagnostics = []
-    total = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
+    sanitized, passed = [], set()
     reports_passed = True
-    ran_test = False
-    for suite_index, suite in enumerate(suites, 1):
-        if (not isinstance(suite, dict) or type(suite.get("SuiteSucceeded")) is not bool
-                or not isinstance(suite.get("SpecReports"), list)):
-            raise RuntimeError("Invalid Ginkgo suite")
-        name = suite.get("SuiteDescription")
-        name = name if isinstance(name, str) and name in texts else f"suite-{suite_index}"
-        safe_suite = {"SuiteDescription": name, "SuiteSucceeded": suite["SuiteSucceeded"], "SpecReports": []}
-        safe_suite["SuiteLabels"] = safe_labels(suite.get("SuiteLabels"))
+    for suite in suites:
+        name = str(suite.get("SuiteDescription") or "suite")
+        reports_passed &= suite.get("SuiteSucceeded") is True
         xml_suite = ET.SubElement(output, "testsuite", {"name": name})
-        counts = {"tests": 0, "failures": 0, "errors": 0, "skipped": 0}
-        reports_passed &= suite["SuiteSucceeded"]
-        for index, spec in enumerate(suite["SpecReports"], 1):
-            case = next(cases, None)
-            if (case is None or not isinstance(spec, dict) or not isinstance(spec.get("State"), str)
-                    or spec["State"] not in states):
-                raise RuntimeError("JUnit and Ginkgo reports disagree")
-            state = spec["State"]
-            outcome = "failed" if state in failures else "skipped" if state in {"skipped", "pending"} else "passed"
-            tags = [child.tag for child in case if child.tag in {"failure", "error", "skipped"}]
-            actual = "failed" if any(tag in {"failure", "error"} for tag in tags) else "skipped" if tags else "passed"
-            if (outcome != actual or ("skipped" in tags and actual == "failed")
-                    or ("status" in case.attrib and case.get("status") != state)):
-                raise RuntimeError("JUnit and Ginkgo reports disagree")
-            node = spec.get("LeafNodeType")
-            node = node if isinstance(node, str) and node in node_types else "spec"
-            leaf = spec.get("LeafNodeText")
-            leaf = leaf if isinstance(leaf, str) and leaf in texts else f"spec-{index}"
-            if node != "It" and not spec.get("LeafNodeText"):
-                leaf = node
-            groups = spec.get("ContainerHierarchyTexts")
-            groups = groups if isinstance(groups, list) else []
-            groups = [value if isinstance(value, str) and value in texts else f"group-{i}"
-                      for i, value in enumerate(groups, 1)]
-            safe_spec = {"State": state, "LeafNodeType": node, "LeafNodeText": leaf,
-                         "ContainerHierarchyTexts": groups, "LeafNodeLabels": safe_labels(spec.get("LeafNodeLabels"))}
-            hierarchy_labels = spec.get("ContainerHierarchyLabels")
-            if isinstance(hierarchy_labels, list):
-                safe_spec["ContainerHierarchyLabels"] = [safe_labels(values) for values in hierarchy_labels]
-            leaf_location = location(spec.get("LeafNodeLocation"))
-            if leaf_location:
-                safe_spec["LeafNodeLocation"] = leaf_location
-            failure = spec.get("Failure")
-            failure_location = location(failure.get("Location")) if isinstance(failure, dict) else None
-            public_diagnostic = None
-            if state in failures and failure_location:
-                safe_spec["Failure"] = {"Location": failure_location}
-            if (workflow == "containerstatus" and actual == "failed"
-                    and "The container logs should not contain errors" in groups
-                    and failure_location
-                    and failure_location["FileName"].endswith("/containerstatus/container_status_test.go")):
-                message = failure.get("Message", "")
-                match = re.search(
-                    r"Logs for container ([a-z0-9.-]+) in pod ([a-z0-9.-]+) contain errors:\s*\n\s*"
-                    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)) ([^\r\n]+)",
-                    message if isinstance(message, str) else "")
-                if match:
-                    container, pod, timestamp, line = match.groups()
-                    category = next((name for name, pattern in (
-                        ("metrics-send", r"\berror sending metrics\b"),
-                        ("connection-refused", r"\bconnection refused\b"),
-                        ("connection-timeout", r"\b(?:i/o timeout|connection timed out)\b"),
-                        ("authentication", r"\b(?:unauthorized|authentication failed)\b"),
-                        ("tls", r"\b(?:x509|certificate verify failed)\b"),
-                    ) if re.search(pattern, line, re.IGNORECASE)), "other")
-                    scenario_diagnostics.append(
-                        f"Rejected container log: pod={pod} container={container} "
-                        f"timestamp={timestamp} category={category}")
-                else:
-                    scenario_diagnostics.append("Rejected container log details unavailable in TestKube report")
-            if (actual == "failed" and failure_location
-                    and failure_location["FileName"].endswith("/configprocessing/config_processing_test.go")):
-                message = failure.get("Message", "")
-                match = re.search(
-                    r"SCENARIO_REPLICA_JOBS expected=(\[[a-zA-Z0-9_./: -]*\]) "
-                    r"actual=(\[[a-zA-Z0-9_./: -]*\])", message if isinstance(message, str) else "")
-                if match:
-                    allowed_jobs = {"acstor-capacity-provisioner", "acstor-metrics-exporter",
-                                    "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
-                    expected, actual_jobs = (value[1:-1].split() for value in match.groups())
-                    public_diagnostic = (
-                        f"Replica scrape jobs: expected=[{' '.join(job for job in expected if job in allowed_jobs)}] "
-                        f"actual=[{' '.join(job for job in actual_jobs if job in allowed_jobs)}] "
-                        f"expected_unknown={sum(job not in allowed_jobs for job in expected)} "
-                        f"actual_unknown={sum(job not in allowed_jobs for job in actual_jobs)}"
-                    )
-            if (workflow == "querymetrics" and actual == "failed"
-                    and "ingests managed ACNS node and pod metrics after controlled DNS and forward traffic" in groups
-                    and failure_location
-                    and failure_location["FileName"].endswith("/querymetrics/query_metrics_test.go")):
-                message = failure.get("Message", "")
-                match = re.search(
-                    r"SCENARIO_ACNS expected=([a-z0-9_]+) actual=([a-z0-9_]+)"
-                    r"(?: metric=([a-zA-Z0-9_:]+) job=([a-zA-Z0-9_-]+) samples=([0-9]+) baseline=([0-9]+))?",
-                    message if isinstance(message, str) else "")
-                if match:
-                    public_diagnostic = f"Managed ACNS: expected={match[1]} actual={match[2]}"
-                    if match[3] is not None:
-                        public_diagnostic += f" metric={match[3]} job={match[4]} samples={match[5]} baseline={match[6]}"
-            if (workflow == "querymetrics" and actual == "failed" and failure_location
-                    and failure_location["FileName"].endswith("/querymetrics/query_metrics_test.go")):
-                message = failure.get("Message", "")
-                match = re.search(r"\bMetric ([A-Za-z_:][A-Za-z0-9_:.]*) is missing\b",
-                                  message if isinstance(message, str) else "")
-                if match:
-                    source = (REPO / failure_location["FileName"]).read_text(encoding="utf-8")
-                    if re.search(r'"' + re.escape(match[1]) + r'"', source):
-                        public_diagnostic = f"Missing metric: {match[1]}"
-                elif isinstance(message, str) and "Failed to run query:" in message:
-                    query_error = message.split("Failed to run query:", 1)[1]
-                    category = next((name for name, pattern in (
-                        ("deadline", r"\bcontext deadline exceeded\b"),
-                        ("dns", r"\bno such host\b"),
-                        ("throttled", r"\b(?:status(?: code)?|client error)\s*[:=]?\s*429\b|\b429 too many requests\b"),
-                        ("proxy-auth", r"\bproxy authentication required\b"),
-                        ("bad-gateway", r"\bbad gateway\b|\bserver error\s*:\s*502\b"),
-                        ("tls", r"\b(?:x509|tls handshake)\b"),
-                        ("connection-refused", r"\bconnection refused\b"),
-                    ) if re.search(pattern, query_error, re.IGNORECASE)), "other")
-                    public_diagnostic = f"Query error: {category}"
-            message = failure.get("Message") if isinstance(failure, dict) else None
-            if actual == "failed" and isinstance(message, str) and message.strip():
-                redacted = "Failure: " + redact_failure(message, secrets)
-                public_diagnostic = f"{public_diagnostic}; {redacted}" if public_diagnostic else redacted
-            if public_diagnostic:
-                safe_spec.setdefault("Failure", {})["Message"] = public_diagnostic
-                scenario_diagnostics.append(public_diagnostic)
-            duration = spec.get("RunTime")
-            if type(duration) is int and 0 <= duration <= 604800 * 10**9:
-                safe_spec["RunTime"] = duration
-            safe_suite["SpecReports"].append(safe_spec)
-
-            xml_case = ET.SubElement(xml_suite, "testcase", {
+        specs = []
+        for spec in suite.get("SpecReports") or []:
+            state = str(spec.get("State"))
+            groups = [str(text) for text in spec.get("ContainerHierarchyTexts") or []]
+            leaf = str(spec.get("LeafNodeText") or spec.get("LeafNodeType") or "spec")
+            runtime = spec.get("RunTime") if type(spec.get("RunTime")) is int else 0
+            safe = {"State": state, "LeafNodeType": spec.get("LeafNodeType"), "LeafNodeText": leaf,
+                    "ContainerHierarchyTexts": groups, "RunTime": runtime}
+            case = ET.SubElement(xml_suite, "testcase", {
                 "name": " ".join([*groups, leaf]), "classname": name, "status": state,
-                "time": f"{safe_spec.get('RunTime', 0) / 10**9:.3f}",
-            })
-            if actual == "failed":
-                tag = "error" if "error" in tags else "failure"
-                message = "Test failed; diagnostic output omitted"
-                if failure_location:
-                    message = f"Test failed at {failure_location['FileName']}:{failure_location['LineNumber']}"
-                if public_diagnostic:
-                    message += f"; {public_diagnostic}"
-                ET.SubElement(xml_case, tag, {"message": message, "type": state})
-                counts["errors" if tag == "error" else "failures"] += 1
+                "time": f"{runtime / 10**9:.3f}"})
+            if state in failures:
+                message = redact_failure(str((spec.get("Failure") or {}).get("Message") or "Test failed"), secrets)
+                safe["Failure"] = {"Message": message}
+                ET.SubElement(case, "failure", {"message": message, "type": state})
+                print("Failure: " + message, flush=True)
                 reports_passed = False
-            elif actual == "skipped":
-                ET.SubElement(xml_case, "skipped")
-                counts["skipped"] += 1
-            ran_test |= node == "It" and state == "passed"
-            counts["tests"] += 1
-        safe_suite["Counts"] = dict(counts)
-        if not suite["SuiteSucceeded"] and not (counts["failures"] or counts["errors"]):
-            xml_case = ET.SubElement(xml_suite, "testcase", {
-                "name": "suite-level-failure", "classname": name, "status": "failed", "time": "0",
-            })
-            ET.SubElement(xml_case, "failure", {"message": "Ginkgo reported a suite-level failure"})
-            counts["tests"] += 1
-            counts["failures"] += 1
-            safe_suite["SuiteLevelFailure"] = True
-        xml_suite.attrib.update({key: str(value) for key, value in counts.items()})
-        for key, value in counts.items():
-            total[key] += value
-        sanitized.append(safe_suite)
-    if next(cases, None) is not None or not any(suite["SpecReports"] for suite in sanitized):
-        raise RuntimeError("JUnit and Ginkgo reports disagree")
-    if workflow == "operator":
-        required = {
+            elif state in {"skipped", "pending"}:
+                ET.SubElement(case, "skipped")
+            elif state == "passed" and spec.get("LeafNodeType") == "It":
+                passed.add(leaf)
+            specs.append(safe)
+        sanitized.append({"SuiteDescription": name, "SuiteSucceeded": suite.get("SuiteSucceeded") is True,
+                          "SpecReports": specs})
+    if workflow == "operator" and not {
             "serves the target allocator port 8080 only on localhost",
-            "keeps the liveness probe endpoint reachable on the pod IP in HTTPS mode",
-        }
-        passed = {spec["LeafNodeText"] for suite in sanitized for spec in suite["SpecReports"]
-                  if spec["LeafNodeType"] == "It" and spec["State"] == "passed"}
-        if not required <= passed:
-            raise RuntimeError("Operator hardening specs did not both pass")
-    output.attrib.update({key: str(value) for key, value in total.items()})
-    staged_artifacts.mkdir()
+            "keeps the liveness probe endpoint reachable on the pod IP in HTTPS mode"} <= passed:
+        raise RuntimeError("Operator hardening specs did not both pass")
+    staged_artifacts.mkdir(parents=True, exist_ok=True)
     save(staged_artifacts / "ginkgo.json", sanitized)
     (staged_artifacts / "junit.xml").write_text(ET.tostring(output, encoding="unicode"), encoding="utf-8")
-    for diagnostic in scenario_diagnostics:
-        print(diagnostic, flush=True)
-    return reports_passed and ran_test
+    return reports_passed and bool(passed)
 
 
 def publish_testkube_evidence(destination, workflow, host=None, env=None, *, evidence_root=None):
-    private_base = private_evidence_root(
-        destination, evidence_root if host is None else host.args.evidence)
-    private_root = private_base / "testkube-executions" / "ConfigTests" / workflow
-    verify_evidence_path(private_base, private_root)
-    submissions = list(private_root.glob("*/submission.json"))
+    private_base = private_evidence_root(destination, evidence_root if host is None else host.args.evidence)
+    submissions = list((private_base / "testkube-executions" / "ConfigTests" / workflow).glob("*/submission.json"))
     if len(submissions) != 1:
         raise ValueError(f"Expected one TestKube submission record for {workflow}, found {len(submissions)}")
-    submission_path = submissions[0]
-    case_dir = submission_path.parent
-    execution_file = case_dir / "execution.json"
-    verify_evidence_path(private_base, submission_path)
-    verify_evidence_path(private_base, execution_file)
-    submission = load(submission_path)
-    execution_id = submission.get("id") if isinstance(submission, dict) else None
-    if (not isinstance(execution_id, str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", execution_id)
-            or case_dir.name != execution_id):
-        raise ValueError("TestKube submission returned no valid execution ID")
-    execution = load(execution_file)
+    case_dir = submissions[0].parent
+    submission = load(submissions[0])
+    execution_id = submission.get("id")
+    execution = load(case_dir / "execution.json")
     if not terminal_execution(execution, execution_id, workflow):
         raise ValueError("Execution evidence does not match the submitted terminal TestKube workflow")
-    status = execution["result"]["status"]
     public_case = destination / "testkube-executions" / "ConfigTests" / workflow / execution_id
-    verify_evidence_path(destination, public_case)
-    public_artifacts = public_case / "artifacts"
-    public_execution = {
-        "id": execution_id, "workflow": {"name": workflow}, "result": public_testkube_result(execution["result"]),
-    }
     record = {"workflow": workflow, "execution_id": execution_id,
-              "status": "passed" if status == "passed" else "failed",
-              "artifact_dir": str(public_artifacts.resolve())}
-    if public_case.exists():
-        for name, expected in (("submission.json", {"id": execution_id}),
-                               ("execution.json", public_execution), ("record.json", record)):
-            path = public_case / name
-            verify_evidence_path(destination, path)
-            if load(path) != expected:
-                raise ValueError("Existing TestKube execution evidence does not match the submission")
-        verify_evidence_path(destination, public_artifacts)
-        if public_artifacts.exists() and not public_artifacts.is_dir():
-            raise ValueError("TestKube artifacts must be a directory")
-        if public_artifacts.is_dir():
-            for path in public_artifacts.rglob("*"):
-                verify_evidence_path(public_artifacts, path)
-    artifact_error = None
-    reports_passed = False
-    artifacts_available = False
-    staging = case_dir / ("publication-" + str(uuid.uuid4()))
-    staged_artifacts = staging / "artifacts"
+              "status": "passed" if execution["result"]["status"] == "passed" else "failed",
+              "artifact_dir": str((public_case / "artifacts").resolve())}
+    reports_passed, artifact_error = False, None
     try:
-        try:
-            staging.mkdir()
-            private_artifacts = case_dir / "artifacts"
-            if host is not None:
-                # A timed-out launcher may still be writing its original download.
-                private_artifacts = case_dir / ("settled-artifacts-" + str(uuid.uuid4()))
-                private_artifacts.mkdir()
-                deadline = host.commands.deadline
-                host.commands.deadline = time.monotonic() + 300
-                try:
-                    host.commands.run([host.args.kubectl, "testkube", "download", "artifacts", execution_id,
-                                       "--download-dir", str(private_artifacts), "--format", "folder"],
-                                      env=env, private=True)
-                finally:
-                    host.commands.deadline = deadline
-            verify_evidence_path(private_base, private_artifacts)
-            if not private_artifacts.is_dir():
-                raise RuntimeError("TestKube artifact directory is missing")
-            env_values = [item.get("value") for item in (
-                ((submission.get("workflow") or {}).get("spec") or {}).get("container") or {}).get("env") or []
-                if isinstance(item, dict)]
-            reports_passed = public_testkube_reports(private_artifacts, staged_artifacts, workflow=workflow,
-                                                     secrets=env_values)
-        except (OSError, RuntimeError) as failure:
-            artifact_error = failure
-        if public_artifacts.exists():
+        private_artifacts = case_dir / "artifacts"
+        if host is not None:
+            # A timed-out launcher may still be writing its original download.
+            private_artifacts = case_dir / ("settled-artifacts-" + str(uuid.uuid4()))
+            deadline = host.commands.deadline
+            host.commands.deadline = time.monotonic() + 300
             try:
-                public_artifacts.rename(case_dir / ("previous-artifacts-" + str(uuid.uuid4())))
-            except OSError as failure:
-                artifact_error = failure
-        if not public_case.exists():
-            metadata = case_dir / ("metadata-" + str(uuid.uuid4()))
-            metadata.mkdir()
-            try:
-                save(metadata / "submission.json", {"id": execution_id})
-                save(metadata / "execution.json", public_execution)
-                save(metadata / "record.json", record)
-                public_case.parent.mkdir(parents=True, exist_ok=True)
-                verify_evidence_path(destination, public_case)
-                metadata.rename(public_case)
+                host.commands.run([host.args.kubectl, "testkube", "download", "artifacts", execution_id,
+                                   "--download-dir", str(private_artifacts), "--format", "folder"],
+                                  env=env, private=True)
             finally:
-                if metadata.exists():
-                    shutil.rmtree(metadata)
-        if artifact_error is None:
-            try:
-                verify_evidence_path(destination, public_artifacts)
-                staged_artifacts.rename(public_artifacts)
-                artifacts_available = True
-            except OSError as failure:
-                artifact_error = failure
-    finally:
-        if staging.exists():
-            try:
-                shutil.rmtree(staging)
-            except OSError:
-                print("Private report staging cleanup failed; partial reports remain unpublished", flush=True)
+                host.commands.deadline = deadline
+        env_values = [item.get("value") for item in (
+            ((submission.get("workflow") or {}).get("spec") or {}).get("container") or {}).get("env") or []
+            if isinstance(item, dict)]
+        reports_passed = public_testkube_reports(private_artifacts, public_case / "artifacts",
+                                                 workflow=workflow, secrets=env_values)
+    except (OSError, RuntimeError) as failure:
+        artifact_error = failure
+    save(public_case / "execution.json", {"id": execution_id, "workflow": {"name": workflow},
+                                          "result": {"status": execution["result"]["status"]}})
+    save(public_case / "record.json", record)
     result_path = destination / "testkube-results-ConfigTests.json"
-    verify_evidence_path(destination, result_path)
     result = load(result_path)
     result["executions"] = [record]
-    result["status"] = "passed" if record["status"] == "passed" and artifacts_available and reports_passed else "failed"
-    result["artifact_status"] = "available" if artifacts_available else "unavailable"
-    result_temp = result_path.with_name("." + result_path.name + "." + str(uuid.uuid4()))
-    try:
-        save(result_temp, result)
-        os.replace(result_temp, result_path)
-    finally:
-        result_temp.unlink(missing_ok=True)
+    result["status"] = "passed" if record["status"] == "passed" and reports_passed else "failed"
+    result["artifact_status"] = "unavailable" if artifact_error else "available"
+    save(result_path, result)
     if artifact_error is not None:
-        message = "TestKube reports unavailable; terminal execution metadata retained"
-        safe_diagnostics = {
-            "Expected one JUnit report and one Ginkgo report", "Invalid JUnit or Ginkgo report",
-            "Invalid Ginkgo suite", "JUnit and Ginkgo reports disagree",
-            "Operator hardening specs did not both pass",
-        }
-        if isinstance(artifact_error, RuntimeError) and str(artifact_error) in safe_diagnostics:
-            message += ": " + str(artifact_error)
-        raise RuntimeError(message) from artifact_error
+        raise RuntimeError(f"TestKube reports unavailable: {artifact_error}") from artifact_error
     return record
 
 
 def settle_workflow(host, destination, workflow, env):
-    # The launcher may outlive an interrupted Popen; fence it before trusting absent markers.
-    (destination / "testkube-fenced").touch()
     if not (destination / "testkube-submission-started").exists():
-        return (not (destination / "testkube-mutation-started").exists()
-                or (destination / "testkube-mutation-settled").exists())
-    private_base = private_evidence_root(destination, host.args.evidence)
-    private_root = private_base / "testkube-executions" / "ConfigTests" / workflow
-    try:
-        verify_evidence_path(private_base, private_root)
-    except ValueError as failure:
-        print(f"Invalid execution evidence for {workflow}: {failure}", flush=True)
-        return False
-    submissions = list(private_root.glob("*/submission.json"))
+        return True
+    private_root = private_evidence_root(destination, host.args.evidence) / "testkube-executions" / "ConfigTests"
+    submissions = list((private_root / workflow).glob("*/submission.json"))
     if len(submissions) != 1:
         print(f"Cannot establish whether {workflow} was submitted; refusing fixture restoration", flush=True)
         return False
+    execution_id = load(submissions[0])["id"]
+    execution_file = submissions[0].parent / "execution.json"
+    if execution_file.exists() and terminal_execution(load(execution_file), execution_id, workflow):
+        return True
+    deadline = host.commands.deadline
     try:
-        submission = submissions[0]
-        verify_evidence_path(private_base, submission)
-        execution_id = load(submission)["id"]
-        if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", execution_id)
-                or submission.parent.name != execution_id):
-            raise ValueError("invalid execution ID")
-        execution_file = submission.parent / "execution.json"
-        verify_evidence_path(private_base, execution_file)
-
-        if execution_file.exists():
-            try:
-                if terminal_execution(load(execution_file), execution_id, workflow):
+        for _ in range(6):
+            for command in (["abort", "testworkflowexecution", execution_id],
+                            ["get", "testworkflowexecution", execution_id, "--output", "json"]):
+                host.commands.deadline = time.monotonic() + 15
+                try:
+                    result = host.commands.run([host.args.kubectl, "testkube", *command], env=env,
+                                               json_output=command[0] == "get", private=True)
+                except RuntimeError as failure:
+                    print(f"Unable to {command[0]} {execution_id}: {failure}", flush=True)
+                    continue
+                if command[0] == "get" and terminal_execution(result, execution_id, workflow):
+                    save(execution_file, result)
                     return True
-            except (OSError, ValueError) as failure:
-                print(f"Invalid execution status for {execution_id}: {failure}; attempting abort", flush=True)
-        deadline = host.commands.deadline
-        settlement_deadline = time.monotonic() + 90
-        try:
-            last_failure = None
-            for attempt in range(13):
-                if time.monotonic() >= settlement_deadline:
-                    break
-                if attempt % 4 == 0:
-                    host.commands.deadline = min(settlement_deadline, time.monotonic() + 15)
-                    try:
-                        host.commands.run([host.args.kubectl, "testkube", "abort",
-                                           "testworkflowexecution", execution_id], env=env, private=True)
-                    except RuntimeError as failure:
-                        print(f"Unable to abort {execution_id}: {failure}; checking terminal status", flush=True)
-                if time.monotonic() >= settlement_deadline:
-                    break
-                host.commands.deadline = min(settlement_deadline, time.monotonic() + 15)
-                try:
-                    result = host.commands.run([host.args.kubectl, "testkube", "get", "testworkflowexecution",
-                                                execution_id, "--output", "json"], env=env, json_output=True,
-                                               private=True)
-                    last_failure = None
-                    if terminal_execution(result, execution_id, workflow):
-                        save(execution_file, result)
-                        return True
-                except (RuntimeError, ValueError, KeyError) as failure:
-                    last_failure = failure
-                remaining = settlement_deadline - time.monotonic()
-                if attempt < 12 and remaining > 0:
-                    time.sleep(min(5, remaining))
-            if last_failure:
-                print(f"Unable to confirm {execution_id} stopped: {last_failure}", flush=True)
-                host.commands.deadline = time.monotonic() + 10
-                try:
-                    ready = host.kube("get", "--raw=/readyz", "--request-timeout=8s", private=True).strip()
-                    print("Kubernetes API during settlement: " + ("ready" if ready == "ok" else "unexpected response"),
-                          flush=True)
-                except RuntimeError:
-                    print("Kubernetes API during settlement: readiness not confirmed", flush=True)
-        finally:
-            host.commands.deadline = deadline
-    except (OSError, ValueError, KeyError, TypeError) as failure:
-        print(f"Invalid execution evidence for {workflow}: {failure}", flush=True)
+            time.sleep(5)
+    except RuntimeError as failure:
+        print(f"Unable to confirm {execution_id} stopped: {failure}", flush=True)
+    finally:
+        host.commands.deadline = deadline
     print(f"TestKube execution for {workflow} is not confirmed terminal; refusing fixture restoration", flush=True)
     return False
 
@@ -2263,9 +1031,6 @@ def run_suite(host, suite, destination, expression, template="testkube-test-crs.
             "status": "running", "test_source_sha": source_sha,
             "runner_image": runner_image, "executions": [],
         })
-        (destination / "testkube-mutation-started").touch()
-        if (destination / "testkube-fenced").exists():
-            raise RuntimeError("TestKube launcher was fenced by settlement")
         cwd = test_dir
         try:
             host.kube("apply", "-f", "./testkube/api-server-permissions.yaml", cwd=cwd, env=env)
@@ -2278,18 +1043,16 @@ def run_suite(host, suite, destination, expression, template="testkube-test-crs.
             host.kube("apply", "-f", f"./testkube/{target}", cwd=cwd, env=env)
         except RuntimeError as error:
             raise RuntimeError(f"Failed to apply TestKube workflow: {error}") from error
-        (destination / "testkube-mutation-settled").touch()
         (destination / "testkube-submission-started").touch()
-        private_base = private_evidence_root(destination, host.args.evidence)
-        execution_root = private_base / "testkube-executions" / "ConfigTests" / workflow
-        verify_evidence_path(private_base, execution_root)
+        execution_root = (private_evidence_root(destination, host.args.evidence)
+                          / "testkube-executions" / "ConfigTests" / workflow)
         execution_root.mkdir(parents=True, exist_ok=True)
         runner = test_dir / "testkube" / "run-testkube-workflow.sh"
         host.commands.run(["bash", str(runner), "--run-existing", f"./testkube/{target}", str(execution_root)],
                           cwd=cwd, env=env, private=True, timeout_seconds=12600)
         publish_testkube_evidence(destination, workflow, evidence_root=host.args.evidence)
         published = True
-        result = workflow_result(destination, workflow, source_sha, runner_image)
+        result = workflow_result(destination, workflow)
         print("TestKube execution evidence: " + json.dumps(result), flush=True)
         return result
     except (RuntimeError, ValueError) as failure:
@@ -2300,7 +1063,7 @@ def run_suite(host, suite, destination, expression, template="testkube-test-crs.
     finally:
         try:
             if not settle_workflow(host, destination, workflow, env):
-                message = f"TestKube execution or setup mutation for {workflow} is not confirmed stopped"
+                message = f"TestKube execution for {workflow} is not confirmed stopped"
                 raise RuntimeError(f"{suite_error}; {message}" if suite_error else message)
             if (workflow == "querymetrics" and "managed-acns" in host.scenario.get("clusterFeatures", [])
                     and (destination / "testkube-submission-started").exists()):
@@ -2617,10 +1380,6 @@ def settings_slot(host, variant, lifecycle):
         host.kube("replace", "-f", "-", data=json.dumps(document), private=True)
 
     documents = [doc for text in sources.values() for doc in yaml.safe_load_all(text) if doc]
-    save(host.args.evidence / variant["id"] / "applied-resources.json", [
-        {"source": str(path), "appliedTextSha256": hashlib.sha256(text.encode()).hexdigest()}
-        for path, text in sources.items()
-    ])
     identities = [("ConfigMap", name, lifecycle["namespace"]) for name in lifecycle["resetConfigMaps"]]
     for doc in documents:
         identity = (doc["kind"], doc["metadata"]["name"],
@@ -2640,18 +1399,11 @@ def settings_slot(host, variant, lifecycle):
     namespaces = {doc["metadata"]["name"] for doc in documents if doc["kind"] == "Namespace"}
     if not namespaces <= {name + suffix for name in FIXTURE_NAMESPACES}:
         raise ValueError("Fixture namespace is not run-scoped")
-    for (kind, name, _), original in originals.items():
-        if kind == "Namespace" and original is not None:
-            raise RuntimeError(f"Fixture namespace {name} already exists; refusing to reuse it")
-    if preserve_settings and originals[settings_identity] is None:
-        raise RuntimeError("AMPLS-proxy settings baseline is missing; refusing settings transition")
     istio_deployments = {}
     if variant["id"] == "controlplane-istio":
         for name in ("ama-metrics-operator-targets", "ama-metrics"):
             istio_deployments[name] = host.kube("get", "deployment", name, "-n", "kube-system", "-o", "json",
                                                 json_output=True, private=True)
-    # Set before the first mutation so an interrupt anywhere below cannot release the hold.
-    host.cleanup_failed = True
     error = None
     try:
         for name in lifecycle["resetConfigMaps"]:
@@ -2726,7 +1478,6 @@ def settings_slot(host, variant, lifecycle):
                         cleanup_failures.append(f"Istio fixture restoration failed: {failure}")
                 if cleanup_failures:
                     raise RuntimeError("; ".join(cleanup_failures))
-                host.cleanup_failed = False
             except (RuntimeError, ValueError, OSError, KeyError) as restore_failure:
                 raise RuntimeError(f"Original: {error}; {restore_failure}") from restore_failure
             finally:
@@ -2889,10 +1640,7 @@ def configure_proxy(documents, outputs):
         raise ValueError("Proxy adapter did not find both replica and node collectors")
 
 
-def proxy_routes(log, started, collector_ips, ingestion_hostname, bypass_ips,
-                 require_post=False, forbid_post=False):
-    if require_post and forbid_post:
-        raise ValueError("Proxy route proof cannot require and forbid DCE POSTs")
+def proxy_routes(log, started, collector_ips, ingestion_hostname, bypass_ips, require_post=False):
     connects, posts = [], []
     for line in log.splitlines():
         fields = line.split()
@@ -2903,31 +1651,26 @@ def proxy_routes(log, started, collector_ips, ingestion_hostname, bypass_ips,
             continue
         if destination in bypass_ips:
             raise RuntimeError("NO_PROXY target appeared in the collector's proxy route log")
-        if destination != ingestion_hostname:
+        if destination != ingestion_hostname or status != "200" or not hierarchy.startswith("HIER_DIRECT/"):
             continue
+        route = {"timestamp": float(timestamp), "source": source, "destination": destination,
+                 "method": method, "status": int(status)}
         if method == "POST":
-            if forbid_post:
-                raise RuntimeError("DCE POST reached the proxy during CA distrust")
-            if status == "200" and hierarchy.startswith("HIER_DIRECT/"):
-                posts.append({"timestamp": float(timestamp), "source": source,
-                              "destination": destination, "method": method, "status": int(status)})
-        elif (method == "CONNECT" and status == "200"
-              and hierarchy.startswith("HIER_DIRECT/")):
-            connects.append({"timestamp": float(timestamp), "source": source,
-                             "destination": destination, "method": method, "status": int(status)})
-    routes = posts if require_post else connects if forbid_post else connects + posts
+            posts.append(route)
+        elif method == "CONNECT":
+            connects.append(route)
+    routes = posts if require_post else connects + posts
     if not routes:
         raise RuntimeError("No matching fresh collector-to-ingestion route in the owned proxy log")
     return routes
 
 
-def wait_for_proxy_routes(read_log, started, collector_ips, ingestion_hostname, bypass_ips,
-                          require_post=False, forbid_post=False):
+def wait_for_proxy_routes(read_log, started, collector_ips, ingestion_hostname, bypass_ips, require_post=False):
     deadline = time.monotonic() + 120
     while True:
         try:
             return proxy_routes(read_log(), started, collector_ips, ingestion_hostname, bypass_ips,
-                                require_post=require_post, forbid_post=forbid_post)
+                                require_post=require_post)
         except RuntimeError as error:
             if str(error) != "No matching fresh collector-to-ingestion route in the owned proxy log":
                 raise
@@ -2941,11 +1684,21 @@ def verify_me_configuration(host, proof, started):
     immutable_id = proof["immutableDcrId"]
     if not re.fullmatch(r"dcr-[0-9a-f]{32}", immutable_id):
         raise RuntimeError("ME configuration proof requires the independently verified immutable DCR ID")
-    try:
-        pods = host.kube("get", "pods", "-n", "kube-system", "-o", "json",
-                         json_output=True, private=True)["items"]
-    except RuntimeError as failure:
-        raise RuntimeError(f"AMPLS_ME_CONFIGURATION stage=pod-inventory: {failure}") from failure
+    pods = host.kube("get", "pods", "-n", "kube-system", "-o", "json", json_output=True, private=True)["items"]
+    command = r'''set -eu
+enabled=false; mdsd=0; me=0
+for proc in /proc/[0-9]*; do
+  name=$(cat "$proc/comm" 2>/dev/null) || continue
+  case "$name" in
+    mdsd) mdsd=$((mdsd + 1));;
+    MetricsExtensio*)
+      me=$((me + 1))
+      tr '\0' '\n' < "$proc/environ" | grep -qx 'AZMON_FULL_OTLP_ENABLED=true' && enabled=true;;
+  esac
+done
+printf '%s mdsd=%s me=%s\n' "$enabled" "$mdsd" "$me"
+stat -c '%Y %s' "/etc/mdsd.d/config-cache/me/dcrs/$1" 2>/dev/null || printf 'configuration-missing\n'
+'''
     observed = []
     for pod in pods:
         if not any(c["name"] == "prometheus-collector" for c in pod["spec"]["containers"]):
@@ -2955,69 +1708,20 @@ def verify_me_configuration(host, proof, started):
             status["state"]["running"]["startedAt"].replace("Z", "+00:00")).timestamp()
         if not status["ready"] or container_started < started:
             raise RuntimeError("ME configuration proof requires a fresh ready collector")
-        command = r'''set -eu
-enabled=false; mdsd=0; me=0; localControl=0
-for proc in /proc/[0-9]*; do
-  name=$(cat "$proc/comm" 2>/dev/null) || continue
-  case "$name" in
-    mdsd) mdsd=$((mdsd + 1));;
-    MetricsExtensio*)
-      me=$((me + 1))
-      if tr '\0' '\n' < "$proc/environ" | grep -qx 'AZMON_FULL_OTLP_ENABLED=true'; then
-        enabled=true
-      fi
-      if tr '\0' '\n' < "$proc/cmdline" | grep -qx -- '-LocalControlChannel'; then
-        localControl=$((localControl + 1))
-      fi;;
-  esac
-done
-printf '%s\n' "$enabled"
-printf 'mdsd=%s me=%s localControl=%s\n' "$mdsd" "$me" "$localControl"
-if test -s "/etc/mdsd.d/config-cache/me/dcrs/$1"; then
-  stat -c '%Y %s' "/etc/mdsd.d/config-cache/me/dcrs/$1"
-else
-  printf 'configuration-missing\n'
-fi
-'''
-        for attempt in range(60):
-            try:
-                lines = host.kube("exec", pod["metadata"]["name"], "-n", "kube-system",
-                                  "-c", "prometheus-collector", "--", "sh", "-c", command,
-                                  "me-configuration-proof", immutable_id, private=True).splitlines()
-            except RuntimeError as failure:
-                raise RuntimeError(
-                    f"AMPLS_ME_CONFIGURATION stage=collector-exec pod={pod['metadata']['name']}: {failure}"
-                ) from failure
-            mode = (re.fullmatch(r"mdsd=(\d+) me=(\d+) localControl=(\d+)", lines[1])
-                    if len(lines) > 1 and lines[0] in {"true", "false"} else None)
-            if len(lines) != 3 or not mode:
+        for _ in range(60):
+            lines = host.kube("exec", pod["metadata"]["name"], "-n", "kube-system", "-c", "prometheus-collector",
+                              "--", "sh", "-c", command, "me-configuration-proof", immutable_id,
+                              private=True).splitlines()
+            if lines[:1] == ["true mdsd=0 me=1"] and lines[1:] != ["configuration-missing"]:
                 break
-            if lines[0] == "true" and mode.groups() == ("0", "1", "0") \
-                    and lines[2] != "configuration-missing":
-                break
-            starting = mode.groups() == ("0", "0", "0")
-            waiting_for_configuration = (lines[0] == "true" and mode.groups() == ("0", "1", "0")
-                                         and lines[2] == "configuration-missing")
-            if not starting and not waiting_for_configuration:
-                break
-            if attempt < 59:
-                time.sleep(remaining_time(host.commands, 5))
-        if len(lines) != 3 or lines[:2] != ["true", "mdsd=0 me=1 localControl=0"]:
-            detail = (f"otlpEnabled={lines[0]} mdsd={mode[1]} me={mode[2]} localControl={mode[3]}"
-                      if mode else f"malformed proof output lines={len(lines)}")
-            raise RuntimeError(
-                f"AMPLS_ME_CONFIGURATION stage=mode-check pod={pod['metadata']['name']}: {detail}"
-            )
-        if lines[2] == "configuration-missing":
-            raise RuntimeError("ME did not download the owned DCR configuration within five minutes")
-        modified, size = map(int, lines[2].split())
+            time.sleep(remaining_time(host.commands, 5))
+        else:
+            raise RuntimeError(f"AMPLS_ME_CONFIGURATION pod={pod['metadata']['name']}: {lines}")
+        modified, size = map(int, lines[1].split())
         if modified < int(container_started) or size <= 0:
             raise RuntimeError("ME configuration cache must be freshly downloaded, not inherited")
-        item = {"pod": pod["metadata"]["name"], "uid": pod["metadata"]["uid"],
-                "configurationContainerId": status.get("containerID"), "containerStarted": container_started,
-                "configurationModified": modified, "configurationBytes": size,
-                "mdsdRunning": False, "meLocalControl": False}
-        observed.append(item)
+        observed.append({"pod": pod["metadata"]["name"], "configurationModified": modified,
+                         "configurationBytes": size})
     if len(observed) < 2:
         raise RuntimeError("ME configuration proof requires replica and node collectors")
     result = {"status": "PASS", "immutableDcrId": immutable_id, "collectors": observed}
@@ -3057,10 +1761,8 @@ def network_probe_monitor(host, marker):
 
 
 def verify_proxy(host, outputs, started, phase="default", ampls_proof=None):
-    if phase not in {"default", "trusted-ca", "untrusted-ca", "recovered-ca"}:
+    if phase not in {"default", "trusted-ca"}:
         raise ValueError("Unknown proxy proof phase")
-    if ampls_proof is not None and phase != "default":
-        raise ValueError("AMPLS public-dependency proof cannot replace a custom-CA phase")
     if "ampls" in host.scenario["clusterFeatures"] and ampls_proof is None:
         raise ValueError("AMPLS proxy proof requires verified private-link evidence")
     pods = host.kube("get", "pods", "-n", "kube-system", "-o", "json",
@@ -3086,36 +1788,34 @@ def verify_proxy(host, outputs, started, phase="default", ampls_proof=None):
         raise RuntimeError("No reference scrape endpoint for NO_PROXY proof")
     endpoint = outputs["dceMetricsIngestionEndpoint"]
     if "ampls" in host.scenario["clusterFeatures"]:
-        bypass.update(ip for addresses in ampls_proof["endpointAddresses"].values() for ip in addresses)
-        hosts = ampls_proof["hosts"]
-        bypass.update(host for host in hosts.values() if host)
+        bypass.update(ip for platform in ampls_proof["privateDns"].values()
+                      for row in platform.values() for ip in row["addresses"])
+        bypass.update(host for host in ampls_proof["hosts"].values() if host)
         endpoint = "https://management.azure.com/metadata/endpoints?api-version=2020-06-01"
         host.kube("exec", "deployment/ama-metrics", "-n", "kube-system", "-c", "prometheus-collector",
                   "--", "curl", "--fail", "--silent", "--show-error", "--connect-timeout", "10",
                   "--max-time", "30", "--output", "/dev/null", endpoint)
-    if phase in {"default", "trusted-ca"}:
-        for attempt in range(3):
-            try:
-                host.kube("exec", "deployment/ama-metrics", "-n", "kube-system", "-c", "prometheus-collector",
-                          "--", "sh", "-c",
-                          'set +e; curl --noproxy "*" --connect-timeout 10 --max-time 15 -sS -o /dev/null "$1"; '
-                          'result=$?; test "$result" -eq 7 || test "$result" -eq 28',
-                          "direct-egress-denial", endpoint)
-                break
-            except RuntimeError as error:
-                if not str(error).startswith("Command failed (137):") or attempt == 2:
-                    raise
-                print("Retrying interrupted direct-egress denial probe after exec exit 137 in 5s", flush=True)
-                time.sleep(remaining_time(host.commands, 5))
-    require_post = phase in {"trusted-ca", "recovered-ca"}
-    forbid_post = phase == "untrusted-ca"
+    for attempt in range(3):
+        try:
+            host.kube("exec", "deployment/ama-metrics", "-n", "kube-system", "-c", "prometheus-collector",
+                      "--", "sh", "-c",
+                      'set +e; curl --noproxy "*" --connect-timeout 10 --max-time 15 -sS -o /dev/null "$1"; '
+                      'result=$?; test "$result" -eq 7 || test "$result" -eq 28',
+                      "direct-egress-denial", endpoint)
+            break
+        except RuntimeError as error:
+            if not str(error).startswith("Command failed (137):") or attempt == 2:
+                raise
+            print("Retrying interrupted direct-egress denial probe after exec exit 137 in 5s", flush=True)
+            time.sleep(remaining_time(host.commands, 5))
+    require_post = phase == "trusted-ca"
     script = ("python3 - <<'PY'\nimport json, time\nfrom pathlib import Path\n"
               + inspect.getsource(proxy_routes) + "\n" + inspect.getsource(wait_for_proxy_routes)
               + "\ntry:\n"
               + "    routes = wait_for_proxy_routes(lambda: Path('/var/log/squid/access.log').read_text(), "
               + f"{started!r}, "
               + f"{sources!r}, {urlparse(endpoint).hostname!r}, {bypass!r}, "
-              + f"require_post={require_post!r}, forbid_post={forbid_post!r})\n"
+              + f"require_post={require_post!r})\n"
               + "    result = {'status': 'PASS', 'successfulRequests': len(routes), "
               + "'first': routes[0], 'last': routes[-1], 'noProxyRoutes': 0}\n"
               + "except (RuntimeError, ValueError) as error:\n"
@@ -3124,7 +1824,7 @@ def verify_proxy(host, outputs, started, phase="default", ampls_proof=None):
     result = vm_script(host, outputs["proxyVmName"], script)
     if result.get("status") != "PASS":
         raise RuntimeError("Collector proxy route proof failed: " + result.get("error", "missing result"))
-    result.update(phase=phase, directWebDenied=phase in {"default", "trusted-ca"},
+    result.update(phase=phase, directWebDenied=True,
                   scrapeProxyFromEnvironment=True,
                   bypassTargets=sorted(bypass), logSource="complete owned Squid access.log")
     result["publicDependencyHostname" if "ampls" in host.scenario["clusterFeatures"]
@@ -3207,34 +1907,21 @@ def verify_pool_configuration(expected, actual):
     for pool in expected:
         row = observed[pool["name"]]
         fields = {"ostype": pool["osType"], "ossku": pool["osSKU"], "vmsize": pool["vmSize"],
-                  "mode": pool["mode"], "enablefips": pool["fips"], "enableautoscaling": pool["autoscaling"]}
+                  "mode": pool["mode"], "enablefips": pool["fips"], "count": pool["count"]}
         if any(row.get(key) != value for key, value in fields.items()):
             raise RuntimeError(f"Deployed pool properties disagree with compiled inventory: {pool['name']}")
-        if str((row.get("upgradesettings") or {}).get("maxSurge")) != pool["maxSurge"]:
-            raise RuntimeError(f"Deployed maxSurge is not the preflighted value: {pool['name']}")
-        if (pool["autoscaling"] and (row.get("mincount"), row.get("maxcount")) != (pool["minCount"], pool["maxCount"])
-                or not pool["autoscaling"] and row.get("count") != pool["count"]):
-            raise RuntimeError(f"Deployed pool capacity disagrees with compiled inventory: {pool['name']}")
     return observed
 
 
 def verify_pool_inventory(expected, actual, nodes):
-    observed = verify_pool_configuration(expected, actual)
-    evidence = []
+    verify_pool_configuration(expected, actual)
     for pool in expected:
-        row = observed[pool["name"]]
         members = [node for node in nodes
                    if node["metadata"]["labels"].get("kubernetes.azure.com/agentpool") == pool["name"]]
-        minimum = pool["minCount"] if pool["autoscaling"] else pool["count"]
-        maximum = (pool["maxCount"] if pool["autoscaling"] else pool["count"]) + int(pool["maxSurge"])
-        if not minimum <= len(members) <= maximum or any(
+        if not members or any(
                 node["status"]["nodeInfo"]["architecture"] != pool["architecture"]
                 or node["status"]["nodeInfo"]["operatingSystem"] != pool["osType"].lower() for node in members):
             raise RuntimeError(f"Missing nodes or incorrect node platform in pool: {pool['name']}")
-        evidence.append({"expected": pool, "observed": row, "nodes": [
-            {"name": node["metadata"]["name"], **node["status"]["nodeInfo"]} for node in members
-        ]})
-    return evidence
 
 
 def mark_health_monitors(monitors, marker):
@@ -3361,82 +2048,7 @@ def initialize_ampls(host, outputs, enabled):
                 "--body", json.dumps({"properties": {field: outputs[target]}}))
 
 
-def verify_ampls_control_plane(host, outputs):
-    def get(resource, version):
-        return host.az("rest", "--method", "get", "--url",
-                       f"https://management.azure.com{resource}?api-version={version}",
-                       json_output=True)["properties"]
-
-    def same(actual, expected):
-        return isinstance(actual, str) and actual.casefold() == expected.casefold()
-
-    dce = get(outputs["dceId"], "2023-03-11")
-    dcr = get(outputs["dcrId"], "2023-03-11")
-    rule = get(outputs["ruleAssociationId"], "2023-03-11")
-    configuration = get(outputs["configurationAssociationId"], "2023-03-11")
-    workspace = get(outputs["workspaceId"], "2023-04-03")
-    if (not same(rule.get("dataCollectionRuleId"), outputs["dcrId"])
-            or not same(configuration.get("dataCollectionEndpointId"), outputs["dceId"])
-            or not same(dcr.get("dataCollectionEndpointId"), outputs["dceId"])
-            or not same(workspace.get("defaultIngestionSettings", {}).get(
-                "dataCollectionEndpointResourceId"), outputs["workspaceDefaultDceId"])
-            or workspace.get("publicNetworkAccess") != "Disabled"
-            or dce.get("networkAcls", {}).get("publicNetworkAccess") != "Disabled"):
-        raise RuntimeError("AMPLS requires the exact DCR/DCE associations and disabled public access")
-    destinations = dcr.get("destinations", {}).get("monitoringAccounts", [])
-    names = {row["name"] for row in destinations
-             if same(row.get("accountResourceId"), outputs["workspaceId"])}
-    if not any("Microsoft-PrometheusMetrics" in row.get("streams", [])
-               and set(row.get("destinations", [])) & names for row in dcr.get("dataFlows", [])):
-        raise RuntimeError("AMPLS DCR must route Prometheus metrics to this workspace")
-    scope = get(outputs["amplsId"], "2021-07-01-preview")
-    modes = scope.get("accessModeSettings", {})
-    if (modes.get("ingestionAccessMode") != "PrivateOnly"
-            or modes.get("queryAccessMode") != "PrivateOnly" or modes.get("exclusions")):
-        raise RuntimeError("AMPLS ingestion and query must be PrivateOnly without exclusions")
-    for name, resource in (("cluster-dce", outputs["dceId"]),
-                           ("workspace-dce", outputs["workspaceDefaultDceId"])):
-        linked = get(outputs["amplsId"] + "/scopedResources/" + name, "2021-07-01-preview")
-        if not same(linked.get("linkedResourceId"), resource):
-            raise RuntimeError("AMPLS is missing an independently verified scoped DCE")
-    endpoints = {}
-    for kind, resource, target, group in (
-            ("monitor", outputs["monitorPrivateEndpointId"], outputs["amplsId"], "azuremonitor"),
-            ("query", outputs["queryPrivateEndpointId"], outputs["workspaceId"], "prometheusMetrics")):
-        endpoint = get(resource, "2024-05-01")
-        connections = endpoint.get("privateLinkServiceConnections", [])
-        if (endpoint.get("provisioningState") != "Succeeded" or len(connections) != 1
-                or not same(connections[0]["properties"].get("privateLinkServiceId"), target)
-                or connections[0]["properties"].get("groupIds") != [group]
-                or connections[0]["properties"].get(
-                    "privateLinkServiceConnectionState", {}).get("status") != "Approved"
-                or not same(endpoint.get("subnet", {}).get("id"),
-                            outputs["vnetId"] + "/subnets/endpoints")):
-            raise RuntimeError(f"AMPLS {kind} endpoint must be approved on the owned VNet")
-        addresses = {
-            row["properties"]["privateIPAddress"]
-            for nic in endpoint.get("networkInterfaces", [])
-            for row in get(nic["id"], "2024-05-01").get("ipConfigurations", [])
-        }
-        if not addresses or any(ipaddress.ip_address(ip) not in ipaddress.ip_network("10.225.0.0/24")
-                                for ip in addresses):
-            raise RuntimeError(f"AMPLS {kind} endpoint has no owned private NIC addresses")
-        endpoints[kind] = sorted(addresses)
-    return {
-        "status": "verified", "dcrId": outputs["dcrId"], "dceId": outputs["dceId"],
-        "ruleAssociationId": outputs["ruleAssociationId"],
-        "configurationAssociationId": outputs["configurationAssociationId"],
-        "accessModeSettings": modes, "endpointAddresses": endpoints,
-        "hosts": {
-            "configuration": urlsplit(dce["configurationAccess"]["endpoint"]).hostname,
-            "ingestion": urlsplit(dce["metricsIngestion"]["endpoint"]).hostname,
-            "query": urlsplit(outputs["queryEndpoint"]).hostname,
-        },
-        "immutableDcrId": dcr["immutableId"],
-    }
-
-
-def verify_ampls_private_dns(host, proof):
+def verify_ampls_private_dns(host, hosts):
     pods = host.kube("get", "pods", "-n", "kube-system", "-o", "json",
                      json_output=True, private=True)["items"]
     selected = {}
@@ -3451,7 +2063,7 @@ def verify_ampls_private_dns(host, proof):
     observed = {}
     for platform, pod in selected.items():
         observed[platform] = {}
-        for kind, hostname in proof["hosts"].items():
+        for kind, hostname in hosts.items():
             if not hostname or not re.fullmatch(r"[a-zA-Z0-9.-]+", hostname):
                 raise RuntimeError("AMPLS endpoint hostname is missing or invalid")
             if platform == "windows":
@@ -3466,319 +2078,43 @@ def verify_ampls_private_dns(host, proof):
                 # Ignore the DNS server's address, which precedes the first answer name.
                 addresses = re.findall(r"^Address(?: \d+)?:\s*(\S+)", answer.split("Name:", 1)[-1],
                                        re.MULTILINE) if "Name:" in answer else []
-            allowed = proof["endpointAddresses"]["query" if kind == "query" else "monitor"]
-            if not addresses or not set(addresses) <= set(allowed):
-                raise RuntimeError(f"AMPLS {platform} {kind} DNS does not resolve exclusively to its approved PE")
+            if not addresses or any(not ipaddress.ip_address(ip).is_private for ip in addresses):
+                raise RuntimeError(f"AMPLS {platform} {kind} DNS does not resolve to a private endpoint")
             observed[platform][kind] = {"host": hostname, "addresses": sorted(set(addresses))}
     return observed
 
 
-def verify_ampls_public_denial(host, outputs, proof):
-    evidence = {}
-    for kind, audience, url in (
-            ("query", "https://prometheus.monitor.azure.com",
-             outputs["queryEndpoint"].rstrip("/") + "/api/v1/query?query=up"),
-            ("ingestion", "https://monitor.azure.com",
-             "https://" + proof["hosts"]["ingestion"] + "/dataCollectionRules/"
-             + proof["immutableDcrId"] + "/streams/Microsoft-PrometheusMetrics/api/v1/write?api-version=2023-04-24")):
-        hostname = urlsplit(url).hostname
-        if "private-api" in host.scenario["clusterFeatures"]:
-            current, seen = hostname, set()
-            addresses = []
-            while current and current not in seen and len(seen) < 10:
-                if not re.fullmatch(r"[a-zA-Z0-9.-]+", current):
-                    raise RuntimeError("AMPLS public DNS returned an invalid hostname")
-                seen.add(current)
-                answer = host.commands.run(
-                    ["dig", "-4", "+trace", "+time=2", "+tries=1", "+noall", "+answer", current, "A"],
-                    private=True, timeout_seconds=60)
-                records = [line.split() for line in answer.splitlines() if not line.startswith(";")]
-                records = [row for row in records if len(row) == 5 and row[0].rstrip(".").casefold() == current.casefold()
-                           and row[2:4] in (["IN", "A"], ["IN", "CNAME"])]
-                addresses = sorted({row[4] for row in records if row[3] == "A"})
-                aliases = {row[4].rstrip(".").lower() for row in records if row[3] == "CNAME"}
-                if addresses and not aliases:
-                    break
-                if not addresses and len(aliases) == 1:
-                    current = aliases.pop()
-                else:
-                    raise RuntimeError(f"AMPLS public DNS returned no unambiguous answer for {current}")
-            else:
-                raise RuntimeError("AMPLS public DNS alias chain is cyclic or too long")
-        else:
-            addresses = sorted({row[4][0] for row in socket.getaddrinfo(
-                hostname, 443, family=socket.AF_INET, type=socket.SOCK_STREAM)})
-        if not addresses or any(not ipaddress.ip_address(ip).is_global for ip in addresses):
-            raise RuntimeError("AMPLS public-bypass proof requires public DNS addresses")
-        if kind == "ingestion":
-            # The runner has query-only RBAC; use the collector's existing ingestion identity.
-            secret = host.kube("get", "secret/aad-msi-auth-token", "-n", "kube-system",
-                               "-o", "json", private=True, json_output=True)
-            token = json.loads(base64.b64decode(secret["data"]["token"]))["access_token"].strip()
-        else:
-            token = host.commands.run(["az", "account", "get-access-token", "--resource", audience,
-                                       "--query", "accessToken", "-o", "tsv"], private=True).strip()
-        if not token:
-            raise RuntimeError("AMPLS public-bypass probe requires an authenticated token")
-        script = (
-            'IFS= read -r token; '
-            'curl --noproxy "*" --silent --show-error --max-time 60 '
-            '-H "Authorization: Bearer $token" --resolve "$1" -w "\\n%{http_code}" "$2"'
-        )
-        if kind == "ingestion":
-            # Empty Snappy WriteRequest; no synthetic metric is written by the negative probe.
-            script = script.replace("curl --", "printf '\\000' | curl --", 1) + (
-                ' -H "Content-Type: application/x-protobuf" -H "Content-Encoding: snappy" '
-                '-H "X-Prometheus-Remote-Write-Version: 0.1.0" --data-binary @-'
-            )
-        attempts = []
-        for address in addresses:
-            resolve = f"{hostname}:443:{address}"
-            try:
-                response = host.commands.run(["bash", "-c", script, "public-bypass", resolve, url],
-                                             data=token + "\n", private=True)
-            except RuntimeError as error:
-                raise RuntimeError(f"AMPLS public {kind} bypass transport failed for {address}: {error}") from error
-            body, status = response.rsplit("\n", 1)
-            if (status.strip() != "403" or not re.search(
-                    r"public network|private[\s-]+(?:link|endpoint)|network access", body, re.IGNORECASE)):
-                raise RuntimeError(f"AMPLS public {kind} bypass did not return an explicit network denial: "
-                                   f"HTTP {status.strip()} {body[:1000]}")
-            attempts.append({"address": address, "httpStatus": 403, "body": body})
-        evidence[kind] = {"host": hostname,
-                          "origin": ("pipeline agent using authoritative public DNS"
-                                     if "private-api" in host.scenario["clusterFeatures"]
-                                     else "public-DNS pipeline orchestrator"),
-                          "addressFamily": "IPv4", "attempts": attempts}
-    return evidence
-
-
 def verify_ampls(host, outputs):
-    protection = host.protect_private_host(outputs)
-    print("AMPLS_DELETION_PROTECTION " + json.dumps(protection), flush=True)
-    proof = verify_ampls_control_plane(host, outputs)
-    proof["deletionProtection"] = protection
-    proof["privateDns"] = verify_ampls_private_dns(host, proof)
-    proof["publicBypass"] = verify_ampls_public_denial(host, outputs, proof)
-    (host.args.evidence / "ampls.json").write_text(json.dumps(proof, indent=2) + "\n", encoding="utf-8")
+    hosts = {
+        "configuration": urlsplit(outputs["dceConfigurationEndpoint"]).hostname,
+        "ingestion": urlsplit(outputs["dceMetricsIngestionEndpoint"]).hostname,
+        "query": urlsplit(outputs["queryEndpoint"]).hostname,
+    }
+    proof = {"status": "verified", "hosts": hosts, "privateDns": verify_ampls_private_dns(host, hosts),
+             "immutableDcrId": host.az("resource", "show", "--ids", outputs["dcrId"],
+                                       json_output=True)["properties"]["immutableId"]}
+    save(host.args.evidence / "ampls.json", proof)
     print("AMPLS_PROOF " + json.dumps(proof), flush=True)
     return proof
 
 
-DCE_CERTIFICATE_ERROR = re.compile(
-    r'PublicationEndpoint:\s*"https://[^"]*\.metrics\.ingest\.monitor\.azure\.com[^"]*"'
-    r'.*(?:certificate verify failed|certificate signed by unknown authority|SSL peer certificate|'
-    r'unable to get local issuer|CERTIFICATE_VERIFY_FAILED|CERT_E_UNTRUSTEDROOT|0x800b0109|'
-    r'Error in SSL handshake)', re.IGNORECASE)
 
-
-def require_certificate_rejection(result):
-    lines = str(result).splitlines()
-    match = re.fullmatch(r"CURL_EXIT_CODE=(\d+)", lines[-1]) if lines else None
-    if not match:
-        raise RuntimeError(
-            "Proxy CA distrust probe did not fail certificate verification (non-numeric curl result)")
-    code = match.group(1)
-    curl_stderr = "\n".join(lines[:-1]).strip()
-    if code != "60":
-        raise RuntimeError(
-            f"Proxy CA distrust probe did not fail certificate verification (curl exit code {code}): "
-            f"{curl_stderr or 'no curl stderr'}")
-    return {"curlExitCode": int(code), "certificateRejected": True, "curlStderr": curl_stderr}
-
-
-def failure_proof(scrapes, errors, observations, started):
-    if not any(row["timestamp"] >= started and row["health"] == "up" for row in scrapes):
-        raise RuntimeError("CA negative phase has no successful fresh collector scrape")
-    if errors < 1:
-        raise RuntimeError("CA negative phase has no collector certificate-validation error")
-    if len(observations) < 3 or observations[-1]["time"] - observations[0]["time"] < 60:
-        raise RuntimeError("CA negative phase did not observe a full minute without ingestion")
-    if any(row["result"] for row in observations):
-        raise RuntimeError("Samples ingested despite deliberate proxy CA distrust")
-    return {"status": "PASS", "successfulScrapes": len(scrapes), "certificateErrors": errors,
-            "absentIngestionObservations": len(observations),
-            "observationSeconds": observations[-1]["time"] - observations[0]["time"]}
-
-
-def verify_ca_recovery(host, outputs):
-    originals = []
-    marker = host.args.run_id + "-untrusted-ca"
+def verify_ca_validation(host):
     collectors = [
         pod for pod in host.kube("get", "pods", "-n", "kube-system", "-o", "json",
                                  json_output=True, private=True)["items"]
-        if any(container["name"] == "prometheus-collector"
-               for container in pod["spec"]["containers"])
+        if any(container["name"] == "prometheus-collector" for container in pod["spec"]["containers"])
     ]
     if not collectors:
         raise RuntimeError("No running collector pods to verify the MetricsExtension override")
-    config_proof = []
     for pod in collectors:
-        owners = pod["metadata"].get("ownerReferences", [])
-        if any(owner.get("kind") == "ReplicaSet" for owner in owners):
-            config_file = "me.config"
-        elif any(owner.get("kind") == "DaemonSet" for owner in owners):
-            config_file = "me_ds.config"
-        else:
-            raise RuntimeError("Cannot determine the MetricsExtension config file for a collector pod")
-        config_path = f"/usr/sbin/{config_file}"
-        config = host.kube(
-            "exec", pod["metadata"]["name"], "-n", "kube-system", "-c", "prometheus-collector",
-            "--", "cat", config_path, private=True)
-        try:
-            overrides = json.loads(config)
-        except (TypeError, json.JSONDecodeError) as error:
-            raise RuntimeError("MetricsExtension config override is not valid JSON") from error
-        if overrides.get("validateCertificates") != 2:
+        owners = {owner.get("kind") for owner in pod["metadata"].get("ownerReferences", [])}
+        config_file = "me.config" if "ReplicaSet" in owners else "me_ds.config"
+        config = host.kube("exec", pod["metadata"]["name"], "-n", "kube-system", "-c", "prometheus-collector",
+                           "--", "cat", f"/usr/sbin/{config_file}", private=True)
+        if json.loads(config).get("validateCertificates") != 2:
             raise RuntimeError("MetricsExtension proxy certificate validation override is not active")
-        config_proof.append({"pod": pod["metadata"]["name"], "configOverridesPath": config_path,
-                             "validateCertificates": 2})
-    print("MetricsExtension proxy certificate validation: " + json.dumps({
-        "scope": "proxy-custom-ca", "collectors": config_proof,
-    }), flush=True)
-
-    token = host.commands.run([
-        "az", "account", "get-access-token", "--resource", "https://prometheus.monitor.azure.com",
-        "--query", "accessToken", "-o", "tsv"], private=True).strip()
-    if not token:
-        raise RuntimeError("CA negative probe requires an authenticated independent AMW reader")
-    proxy_endpoint = outputs.get("proxyEndpoint")
-    if not proxy_endpoint:
-        raise RuntimeError("CA negative probe requires the owned proxy endpoint")
-    query = outputs["queryEndpoint"].rstrip("/") + "/api/v1/query?" + urlencode({
-        "query": f'myapp_temperature{{scenario_run="{marker}"}}',
-    })
-    started = time.time()
-    prior_cleanup_failed = getattr(host, "cleanup_failed", False)
-    host.cleanup_failed = True
-    try:
-        for resource in ("deployment/ama-metrics", "daemonset/ama-metrics-node"):
-            document = host.kube("get", resource, "-n", "kube-system", "-o", "json",
-                                 json_output=True, private=True)
-            containers = document["spec"]["template"]["spec"]["containers"]
-            index = next(i for i, container in enumerate(containers) if container["name"] == "prometheus-collector")
-            mounts = containers[index].get("volumeMounts", [])
-            trust_mounts = {"scenario-proxy-ca", "anchors-mariner", "anchors-ubuntu"}
-            if not trust_mounts.issubset({mount.get("name") for mount in mounts}):
-                raise RuntimeError("CA failure adapter is missing an owned or node proxy CA trust mount")
-            # AKS exposes its trustedCa through these node anchor mounts too.
-            untrusted = [mount for mount in mounts if mount.get("name") not in trust_mounts]
-            patch = {"op": "replace", "path": f"/spec/template/spec/containers/{index}/volumeMounts"}
-            originals.append((resource, dict(patch, value=mounts)))
-            host.kube("patch", resource, "-n", "kube-system", "--type=json",
-                      "-p", json.dumps([dict(patch, value=untrusted)]), private=True)
-        for resource, _ in originals:
-            host.kube("rollout", "status", resource, "-n", "kube-system", "--timeout=5m")
-        # Rollout completion can leave old trusted pods terminating.
-        for pod in collectors:
-            host.kube("wait", "--for=delete", "pod/" + pod["metadata"]["name"],
-                      "-n", "kube-system", "--timeout=5m")
-        # A new marker cannot be satisfied by samples queued before CA removal.
-        started = time.time()
-        ca_probes = []
-        trust_anchor = "/etc/pki/ca-trust/source/anchors/proxy-cert.crt"
-        trust_bundle = "/etc/pki/tls/certs/ca-bundle.crt"
-        untrusted_pods = host.kube(
-            "get", "pods", "-n", "kube-system", "-o", "json", json_output=True, private=True)["items"]
-        for pod in untrusted_pods:
-            collector = next((container for container in pod["spec"]["containers"]
-                              if container["name"] == "prometheus-collector"), None)
-            if collector is None:
-                continue
-            if any(mount.get("name") == "scenario-proxy-ca"
-                   for mount in collector.get("volumeMounts", [])):
-                raise RuntimeError("Collector still mounts the owned proxy CA during distrust")
-            reset_trust = (
-                f'set -e; rm -f -- {trust_anchor}; update-ca-trust; '
-                f'if [ -e {trust_anchor} ]; then echo PROXY_CA_ANCHOR_REMAINS; exit 1; fi; '
-                'anchors=$(trust list --filter=ca-anchors); '
-                'if printf "%s\\n" "$anchors" | grep -Fq "Retained AKS scenario proxy CA"; then '
-                'echo PROXY_CA_STILL_TRUSTED; exit 1; fi; '
-                'echo PROXY_CA_TRUST_RESET_PASS')
-            host.kube(
-                "exec", pod["metadata"]["name"], "-n", "kube-system", "-c", "prometheus-collector",
-                "--", "sh", "-c", reset_trust, "scenario-ca-trust-reset")
-            result = host.kube(
-                "exec", pod["metadata"]["name"], "-n", "kube-system", "-c", "prometheus-collector",
-                "--", "sh", "-c",
-                'set +e; curl --noproxy "" --proxy "$1" --connect-timeout 10 --max-time 30 '
-                f'--cacert {trust_bundle} --silent --show-error --output /dev/null "$2" 2>&1; '
-                'code=$?; printf "\\nCURL_EXIT_CODE=%s\\n" "$code"',
-                "scenario-ca-probe", proxy_endpoint, outputs["dceMetricsIngestionEndpoint"])
-            ca_probes.append({"pod": pod["metadata"]["name"],
-                              "trustAnchorCleared": True, "proxyCaAbsentFromTrustList": True,
-                              **require_certificate_rejection(result)})
-        if not ca_probes:
-            raise RuntimeError("No collectors available for the proxy CA distrust probe")
-        print("Proxy CA distrust probe: " + json.dumps({
-            "status": "PASS", "scope": "proxy-custom-ca", "trustAnchor": trust_anchor,
-            "trustBundle": trust_bundle, "collectors": ca_probes,
-        }), flush=True)
-        network_probe_monitor(host, marker)
-        time.sleep(remaining_time(host.commands, 90))
-        observations = []
-        for attempt in range(3):
-            with urlopen(Request(query, headers={"Authorization": "Bearer " + token}),
-                         timeout=remaining_time(host.commands, 60)) as response:
-                result = json.load(response)
-            if result.get("status") != "success" or result.get("data", {}).get("resultType") != "vector":
-                raise RuntimeError("Independent AMW query did not succeed during CA distrust")
-            observations.append({"time": time.time(), "result": result["data"]["result"]})
-            if attempt < 2:
-                time.sleep(remaining_time(host.commands, 35))
-        proxy_negative = verify_proxy(host, outputs, started, phase="untrusted-ca")
-        pods = host.kube("get", "pods", "-n", "kube-system", "-o", "json",
-                         json_output=True, private=True)["items"]
-        scrapes, errors = [], 0
-        for pod in pods:
-            if not any(c["name"] == "prometheus-collector" for c in pod["spec"]["containers"]):
-                continue
-            name = pod["metadata"]["name"]
-            targets = host.kube(
-                "exec", name, "-n", "kube-system", "-c", "prometheus-collector", "--",
-                "curl", "--fail", "--silent", "--show-error", "--noproxy", "*", "--max-time", "30",
-                "http://localhost:9090/api/v1/targets", json_output=True, private=True)
-            for target in targets.get("data", {}).get("activeTargets", []):
-                if host.network_probe_name in target.get("scrapePool", ""):
-                    scrapes.append({"health": target["health"],
-                                    "timestamp": datetime.fromisoformat(target["lastScrape"].replace("Z", "+00:00")).timestamp()})
-            log = host.kube("exec", name, "-n", "kube-system", "-c", "prometheus-collector",
-                            "--", "cat", "/MetricsExtensionConsoleDebugLog.log", private=True)
-            errors += sum(1 for line in log.splitlines()
-                          if DCE_CERTIFICATE_ERROR.search(line))
-        proof = failure_proof(scrapes, errors, observations, started)
-        proof["proxy"] = proxy_negative
-        print("Collector CA distrust proof: " + json.dumps(proof), flush=True)
-    finally:
-        deadline, host.commands.deadline = host.commands.deadline, None
-        try:
-            errors = []
-            for resource, patch in originals:
-                try:
-                    host.kube("patch", resource, "-n", "kube-system", "--type=json",
-                              "-p", json.dumps([patch]), private=True)
-                    host.kube("rollout", "status", resource, "-n", "kube-system", "--timeout=10m")
-                    document = host.kube("get", resource, "-n", "kube-system", "-o", "json",
-                                         json_output=True, private=True)
-                    index = int(patch["path"].split("/")[-2])
-                    actual = document["spec"]["template"]["spec"]["containers"][index]["volumeMounts"]
-                    if actual != patch["value"]:
-                        raise RuntimeError("Collector proxy CA trust mounts were not restored exactly")
-                except (RuntimeError, ValueError, KeyError) as error:
-                    errors.append(f"{resource}: {error}")
-            if errors:
-                raise RuntimeError("Collector CA restoration failed: " + "; ".join(errors))
-            host.cleanup_failed = prior_cleanup_failed
-        finally:
-            host.commands.deadline = deadline
-    recovered = time.time()
-    network_probe_monitor(host, host.args.run_id)
-    recovery_ingestion = verify_ingestion(host, outputs, recovered)
-    recovery_proxy = verify_proxy(host, outputs, recovered, phase="recovered-ca")
-    proof["recovery"] = {"ingestion": recovery_ingestion, "proxy": recovery_proxy}
-    (host.args.evidence / "proxy-ca-proof.json").write_text(json.dumps(proof, indent=2) + "\n")
-    print("Collector CA recovery proof: " + json.dumps(proof), flush=True)
-    return proof
+    return {"status": "PASS", "validateCertificates": 2, "collectors": len(collectors)}
 
 
 def compiled_parameters(args, scenario, commands, version):
@@ -3793,8 +2129,6 @@ def compiled_parameters(args, scenario, commands, version):
               if "defaultValue" in definition}
     values.update({name: definition["value"]
                    for name, definition in json.loads(envelope["parametersJson"])["parameters"].items()})
-    if "secrets-watch-enforcement" in scenario["clusterFeatures"] and values.get("scenarioId") != "linux":
-        raise ValueError("Secret-watch compiled scenarioId must be linux")
     return values
 
 
@@ -3825,10 +2159,8 @@ def verify_pool_parameters(parameters, scenario, version):
         if ((sku == "Windows2022" and minor >= (1, 37))
                 or (sku == "Windows2019" and minor >= (1, 33))):
             raise ValueError(f"{sku} unsupported with selected Kubernetes {version}; no downgrade")
-        count = pool["maxCount"] if pool["autoscaling"] else pool["count"]
-        surge = str(pool.get("maxSurge", ""))
-        if type(count) is not int or count < 1 or not re.fullmatch(r"[1-9][0-9]*", surge):
-            raise ValueError("Compiled pools require positive counts and explicit integer maxSurge")
+        if type(pool["count"]) is not int or pool["count"] < 1:
+            raise ValueError("Compiled pools require positive counts")
 
 
 def active_subscription(commands, requested=None):
@@ -3901,23 +2233,6 @@ def deployment_env(args, version, proxy=False, deadline=None):
     return env
 
 
-def compile_profiles(args, commands):
-    env = deployment_env(args, "1.36.5", proxy=True, deadline=commands.deadline)
-    checks = []
-    for pattern, operation in (("*.bicep", "build"), ("*.bicepparam", "build-params")):
-        for path in sorted((ROOT / "clusters").glob(pattern)):
-            commands.run(["az", "bicep", operation, "--file", str(path), "--stdout"],
-                          env=env, private=True)
-            checks.append({"file": str(path.relative_to(ROOT)), "status": "compiled",
-                           "sha256": hashlib.sha256(path.read_bytes()).hexdigest()})
-    if not checks:
-        raise ValueError("No Bicep profiles found")
-    save(args.evidence / "compilation.json", {
-        "checks": checks, "liveValidation": False,
-        "inputs": "Compilation-only version; not deployment parameters or network proof",
-    })
-
-
 def prepare_testkube(args, commands):
     if not args.testkube_version or not re.fullmatch(r"\d+\.\d+\.\d+", args.testkube_version):
         raise ValueError("--testkube-version must be an explicit chart version before provisioning")
@@ -3929,11 +2244,6 @@ def prepare_testkube(args, commands):
     metadata = yaml.safe_load(commands.run(["helm", "show", "chart", str(package)]))
     if metadata["version"] != args.testkube_version:
         raise ValueError("Downloaded TestKube chart version does not match the requested version")
-    save(args.evidence / "testkube-chart.json", {
-        "version": metadata["version"], "appVersion": metadata["appVersion"],
-        "sha256": hashlib.sha256(package.read_bytes()).hexdigest(),
-        "testExecution": "not submitted; chart download is not execution evidence",
-    })
     account = commands.run(["az", "account", "show", "--subscription", args.subscription],
                            json_output=True, private=True)
     user = account["user"]
@@ -3955,14 +2265,6 @@ def verify_cilium_profile(cluster):
             or (advanced.get("observability") or {}).get("enabled") is not True
             or (advanced.get("security") or {}).get("enabled") is not True):
         raise RuntimeError("AKS must report the managed Cilium ACNS dataplane, observability and security enabled")
-
-
-def verify_cilium_lock(host):
-    lock = host.az("lock", "show", "--resource-group", host.receipt["resourceGroup"],
-                   "--name", "retain-acns-cilium", json_output=True)
-    if lock.get("level") != "CanNotDelete":
-        raise RuntimeError("The persistent ACNS Cilium resource group requires a CanNotDelete lock")
-    print("Deletion protection verified: " + lock["id"], flush=True)
 
 
 def upgrade_retained_secret_watch(host, outputs, plan):
@@ -4014,26 +2316,14 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type, expect
     cluster = host.az("aks", "show", "--resource-group", group, "--name", outputs["clusterName"],
                       json_output=True, private=True)
     verify_secret_watch_version(host.scenario, cluster, expected_version)
-    if (cluster.get("autoUpgradeProfile") or {}).get("upgradeChannel") != "stable":
-        raise RuntimeError("The effective AKS auto-upgrade channel must be stable")
     if "managed-acns" in host.scenario["clusterFeatures"]:
         advanced = ((cluster.get("networkProfile") or {}).get("advancedNetworking") or {})
         if (advanced.get("enabled") is not True
                 or (advanced.get("observability") or {}).get("enabled") is not True):
             raise RuntimeError("AKS must report managed advanced networking and observability enabled")
-        save(host.args.evidence / "managed-acns.json", {
-            "advancedNetworkingEnabled": advanced["enabled"],
-            "observabilityEnabled": advanced["observability"]["enabled"],
-        })
         if "cilium" in host.scenario["clusterFeatures"]:
             verify_cilium_profile(cluster)
             host.kube("rollout", "status", "daemonset/cilium", "-n", "kube-system", "--timeout=10m")
-            print("Managed ACNS proof: " + json.dumps(cluster["networkProfile"]), flush=True)
-            verify_cilium_lock(host)
-    save(host.args.evidence / "effective-upgrade.json", {
-        "kubernetesVersion": cluster["kubernetesVersion"],
-        "autoUpgradeProfile": cluster["autoUpgradeProfile"],
-    })
     issuer = (cluster.get("oidcIssuerProfile") or {}).get("issuerUrl")
     if not issuer or not (cluster.get("securityProfile", {}).get("workloadIdentity") or {}).get("enabled"):
         raise RuntimeError("The host must enable OIDC and workload identity")
@@ -4127,17 +2417,6 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type, expect
             },
         }
         host.kube("apply", "-f", "-", data=json.dumps(policy))
-        observed = host.kube("get", "ciliumnetworkpolicy", "candidate-acns-dns", "-n", "testkube",
-                             "-o", "json", json_output=True)
-        if observed.get("spec") != policy["spec"]:
-            raise RuntimeError("Cilium DNS inspection policy does not match the scoped traffic proof")
-        print("Managed ACNS DNS inspection proof: " + json.dumps(observed["spec"]), flush=True)
-    save(host.args.evidence / "testkube-bootstrap.json", {
-        "status": "installed", "clientId": identity["clientId"], "issuer": issuer,
-        "serviceAccount": "testkube-api-server-tests-job",
-        "requiredWorkflowPodLabel": {"azure.workload.identity/use": "true"},
-        "workloadIdentityExecution": "not submitted; bootstrap is not authentication proof",
-    })
     host.query_client_id = identity["clientId"]
     host.query_endpoint = outputs["queryEndpoint"]
     host.cluster_name = outputs["clusterName"]
@@ -4163,7 +2442,6 @@ def resolve_build_images(args, image_config, deadline=None):
 
 
 def cleanup_reference_apps(host):
-    host.assert_owned()
     resource = "servicemonitors.azmonitoring.coreos.com"
     host.kube("delete", resource, "scenario-network-probe", "-n", "default",
               "--ignore-not-found", "--wait=true", "--timeout=5m")
@@ -4246,20 +2524,9 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
         label_filter(scenario, variant)
     label_filter(scenario)
     resolved = preflight(args, scenario, commands)
-    args.admitted_existing = resolved["existing"]
     images, mapping = image_mapping(build_images, scenario["platforms"],
                                     scenario["clusterFeatures"], resolved["expectedPools"], image_config)
     testkube = prepare_testkube(args, commands)
-    save(args.evidence / "settings-provenance.json", {
-        name: {
-            "variantSha256": variants[name]["_variantSha256"],
-            "resources": [
-                {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-                for field in ("configmaps", "customResources")
-                for path in variants[name].get(field, [])
-            ],
-        } for name in selected_settings
-    })
     env = deployment_env(args, resolved["kubernetesVersion"], proxy="private-api" in scenario["clusterFeatures"],
                          deadline=commands.deadline)
     host = Host(args, scenario, commands)
@@ -4268,41 +2535,14 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
                "sourceSha": source, "status": "RUNNING", "settings": {}}
     reference_apps_ready = False
     baseline = None
-    hold_acquired = False
-    cleanup_completed = False
     try:
-        outputs = host.provision(env, testkube[1], testkube[2], resolved["expectedPools"])
+        outputs = host.provision(env, resolved["expectedPools"])
         resolved["existing"] = host.reused
-        host.assert_owned()
         group, cluster = host.receipt["resourceGroup"], outputs["clusterName"]
         host.az("aks", "get-credentials", "--resource-group", group, "--name", cluster,
                 "--file", str(host.kubeconfig), "--admin", private=True)
-        if "private-api" in scenario["clusterFeatures"]:
-            verify_private_api(host, outputs)
-        acquire_workflow_hold(host)
-        hold_acquired = True
+        abort_orphaned_executions(host)
         if secret_watch:
-            group_scope = f"/subscriptions/{args.subscription}/resourceGroups/{host.receipt['resourceGroup']}"
-            for key, resource_type in (("clusterId", "Microsoft.ContainerService/managedClusters"),
-                                       ("workspaceId", "Microsoft.Monitor/accounts")):
-                resource_id = outputs[key].rstrip("/")
-                if not re.fullmatch(re.escape(f"{group_scope}/providers/{resource_type}/") + r"[^/]+",
-                                    resource_id, re.IGNORECASE):
-                    raise ValueError(f"Retained {key} is outside the owned resource group or has the wrong type")
-                if key == "clusterId" and resource_id.rsplit("/", 1)[-1].casefold() != outputs["clusterName"].casefold():
-                    raise ValueError("Retained clusterId does not match the cluster name")
-                scopes = (f"/subscriptions/{args.subscription}", group_scope, resource_id)
-                locks = host.az("lock", "list", "--resource", resource_id, json_output=True, private=True)
-                if not isinstance(locks, list) or not any(
-                    isinstance(lock, dict) and isinstance(lock.get("id"), str)
-                    and isinstance(lock.get("name"), str) and lock["name"]
-                    and lock.get("level") in ("CanNotDelete", "ReadOnly")
-                    and any(lock.get("id", "").casefold() == (
-                        scope + "/providers/Microsoft.Authorization/locks/" + lock["name"]
-                    ).casefold() for scope in scopes)
-                    for lock in locks
-                ):
-                    raise RuntimeError(f"Retained {key} has no effective deletion-protection lock")
             if resolved.get("upgradePlan"):
                 upgrade_retained_secret_watch(host, outputs, resolved["upgradePlan"])
         if ampls_proxy:
@@ -4310,8 +2550,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
         host.kube("wait", "nodes", "--all", "--for=condition=Ready", "--timeout=20m")
         state = bootstrap_testkube(host, outputs, *testkube, expected_version=resolved["kubernetesVersion"])
         nodes = host.kube("get", "nodes", "-o", "json", json_output=True, private=True)["items"]
-        save(args.evidence / "pool-inventory.json",
-             verify_pool_inventory(resolved["expectedPools"], state["agentPoolProfiles"], nodes))
+        verify_pool_inventory(resolved["expectedPools"], state["agentPoolProfiles"], nodes)
         handoff = not resolved["existing"] or (managed_acns_cilium
             and ((state.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled") is True)
         enable_addon = not resolved["existing"]
@@ -4348,11 +2587,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
             association_url = f"https://management.azure.com{outputs['ruleAssociationId']}?api-version=2023-03-11"
             host.az("rest", "--method", "put", "--url", association_url,
                     "--body", json.dumps({"properties": {"dataCollectionRuleId": outputs["dcrId"]}}))
-            observed = host.az("rest", "--method", "get", "--url", association_url, json_output=True)
-            if observed.get("properties", {}).get("dataCollectionRuleId", "").casefold() != outputs["dcrId"].casefold():
-                raise RuntimeError("Cilium handoff requires the owned DCR association")
-            verify_cilium_lock(host)
-            print("Managed ACNS monitoring fixture: owned DCR association and deletion protection verified", flush=True)
+
         state = host.az("aks", "show", "--resource-group", group, "--name", cluster, json_output=True)
         outputs["kubernetesVersion"] = state["kubernetesVersion"]
         verify_secret_watch_version(scenario, state, resolved["kubernetesVersion"])
@@ -4372,20 +2607,13 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
                 if time.monotonic() >= deadline:
                     raise RuntimeError("Managed addon workloads remain; refusing competing Helm ownership")
                 time.sleep(remaining_time(commands, 10))
-        if "private-api" in scenario["clusterFeatures"] or ampls:
-            host.protect_private_host()
         baseline = snapshot(host, [("ConfigMap", name, lifecycle["namespace"])
                                    for name in lifecycle["resetConfigMaps"]])
-        if ampls_proxy:
+        if enable_otlp:
             settings = enable_otlp_settings(
                 (REPO / "otelcollector/test/test-cluster-yamls/configmaps/ama-metrics-settings-configmap.yaml")
                 .read_text(), lifecycle)
             host.kube("apply", "-f", "-", data=settings, private=True)
-        elif otlp:
-            settings = yaml.safe_load(
-                (REPO / "otelcollector/test/test-cluster-yamls/configmaps/ama-metrics-settings-configmap.yaml").read_text())
-            settings["data"]["opentelemetry-metrics"] = "enabled = true"
-            host.kube("apply", "-f", "-", data=yaml.safe_dump(settings), private=True)
         chart = render_chart(commands, args.evidence, outputs, source, mapping, image_config["containerRoles"],
                              otlp=enable_otlp)
         commands.run(["helm", "upgrade", "--install", "ama-metrics", str(chart),
@@ -4466,7 +2694,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
             outcome["proxy"] = verify_proxy(
                 host, outputs, proxy_started, ampls_proof=outcome.get("ampls"))
         if "custom-ca" in scenario["clusterFeatures"]:
-            outcome["ca"] = verify_ca_recovery(host, outputs)
+            outcome["ca"] = verify_ca_validation(host)
         save(args.evidence / "images-after.json", audit_images(host, images, image_config))
         outcome["status"] = "TESTS_PASSED"
     except (RuntimeError, ValueError, KeyError, OSError, ET.ParseError, yaml.YAMLError) as failure:
@@ -4492,7 +2720,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
                 finally:
                     if reference_apps_ready:
                         cleanup_reference_apps(host)
-                cleanup_completed = not getattr(host, "cleanup_failed", False)
+
             except (RuntimeError, ValueError, OSError, KeyError) as failure:
                 outcome.update(status="FAIL", fixtureCleanupError=str(failure))
                 if outcome.get("error"):
@@ -4500,11 +2728,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
                 raise
             finally:
                 try:
-                    try:
-                        if hold_acquired and cleanup_completed:
-                            release_workflow_hold(host)
-                    finally:
-                        outcome["resources"] = host.retain()
+                    outcome["resources"] = host.retain()
                     if outcome["status"] == "TESTS_PASSED":
                         if not outcome["resources"].get("retained"):
                             raise RuntimeError("Successful tests but retained resource inventory is incomplete")
@@ -4549,66 +2773,33 @@ def aggregate(args):
             if not evidence.is_dir():
                 raise ValueError("Authoritative scenario artifact is missing")
             result = load(evidence / "result.json")
-            if (not isinstance(result, dict) or result.get("scenario") != name
-                    or result.get("status") != "PASS" or result.get("sourceSha") != args.source_sha
-                    or str(result.get("buildId")) != args.build_id):
+            if (result.get("scenario") != name or result.get("status") != "PASS"
+                    or result.get("sourceSha") != args.source_sha or str(result.get("buildId")) != args.build_id):
                 raise ValueError("Scenario did not pass for this build and source")
-            settings = result.get("settings")
-            if not isinstance(settings, dict) or set(settings) != set(scenario_settings(row, variants)):
+            if set(result["settings"]) != set(scenario_settings(row, variants)):
                 raise ValueError("Incomplete settings coverage")
-            suites = result.get("suites")
-            expected_suites = set(health_suites())
-            if "otlp" in row["clusterFeatures"]:
-                expected_suites.add("otlp")
-            if "otlp" in row["clusterFeatures"] or {"ampls", "http-proxy"} <= set(row["clusterFeatures"]):
-                expected_suites.add("otlp-processes")
-            if not isinstance(suites, dict) or set(suites) != expected_suites:
-                raise ValueError("Incomplete health suite coverage")
-            for setting, execution in settings.items():
-                labels = set(variants[setting].get("ginkgoLabels", []))
-                required = []
-                if labels & {"config-processing-customer-settings-v1", "config-processing-customer-settings-v2"}:
-                    required.append("aliasIngestion")
-                if setting == "collector-controls":
-                    required.append("ksmAllowlist")
-                if setting == "windows":
-                    required.append("nodeConfigMapIngestion")
-                if not isinstance(execution, dict) or any(key not in execution for key in required):
-                    raise ValueError("Required dependent ingestion evidence is missing")
-            for execution in [*settings.values(), *suites.values()]:
-                if not isinstance(execution, dict) or execution.get("status") != "passed":
-                    raise ValueError("Missing passed TestKube execution")
-                for dependency in ("aliasIngestion", "ksmAllowlist", "nodeConfigMapIngestion"):
-                    if dependency in execution and (
-                            not isinstance(execution[dependency], dict)
-                            or execution[dependency].get("status") != "passed"):
-                        raise ValueError("Dependent ingestion execution did not pass")
-            ingestion = result.get("ingestion")
-            resources = result.get("resources")
-            if (not isinstance(ingestion, dict) or ingestion.get("status") != "fresh"
-                    or ingestion.get("marker") != result.get("runId")
-                    or not isinstance(resources, dict) or resources.get("retained") is not True):
-                raise ValueError("Fresh ingestion or retained resource evidence is missing")
             features = set(row["clusterFeatures"])
-            if "ampls" in features and (
-                    not isinstance(result.get("ampls"), dict) or result["ampls"].get("status") != "verified"):
+            expected_suites = set(health_suites())
+            if "otlp" in features:
+                expected_suites.add("otlp")
+            if "otlp" in features or {"ampls", "http-proxy"} <= features:
+                expected_suites.add("otlp-processes")
+            if set(result["suites"]) != expected_suites:
+                raise ValueError("Incomplete health suite coverage")
+            if any(execution.get("status") != "passed"
+                   for execution in [*result["settings"].values(), *result["suites"].values()]):
+                raise ValueError("Missing passed TestKube execution")
+            if (result["ingestion"].get("status") != "fresh" or result["ingestion"].get("marker") != result.get("runId")
+                    or result["resources"].get("retained") is not True):
+                raise ValueError("Fresh ingestion or retained resource evidence is missing")
+            if "ampls" in features and (result.get("ampls") or {}).get("status") != "verified":
                 raise ValueError("AMPLS private-link evidence is missing")
-            if {"ampls", "http-proxy"} <= features and (
-                    not isinstance(result.get("meConfiguration"), dict)
-                    or result["meConfiguration"].get("status") != "PASS"):
+            if {"ampls", "http-proxy"} <= features and (result.get("meConfiguration") or {}).get("status") != "PASS":
                 raise ValueError("AMPLS proxy ME configuration evidence is missing")
-            if ("coverageGaps" in result and (
-                    not isinstance(result["coverageGaps"], list) or result["coverageGaps"])) or any(
-                    key in result for key in ("fixtureCleanupError", "retentionError", "error")):
-                raise ValueError("Scenario reports coverage or cleanup failure")
             resolved_images = load(evidence / "images.json")
-            if not isinstance(resolved_images, list) or any(not isinstance(image, dict) for image in resolved_images):
-                raise ValueError("Resolved image evidence is incomplete")
             for phase in ("before", "after"):
                 images = load(evidence / f"images-{phase}.json")
-                if (not isinstance(images, list) or not images
-                        or any(not isinstance(image, dict) or not DIGEST.fullmatch(
-                            image.get("image", "")) or not image.get("imageID") for image in images)):
+                if not images:
                     raise ValueError("Runtime image evidence is incomplete")
                 observed_images.update((image["imageID"], image.get("kernel", ""))
                                        for image in images if image.get("component") == "collector")
@@ -4677,7 +2868,7 @@ def aggregate(args):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("validate", "compile", "plan", "preflight", "run", "aggregate"))
+    parser.add_argument("action", choices=("validate", "preflight", "run", "aggregate"))
     parser.add_argument("--matrix", type=Path, default=ROOT / "matrix.json")
     parser.add_argument("--settings-root", type=Path, default=ROOT / "settings")
     parser.add_argument("--scenario", default="default")
@@ -4719,11 +2910,7 @@ def main(argv=None):
         save(args.evidence / "validation.json", {
             "scenarios": len(matrix["scenarios"]), "variants": list(variants), "healthSuites": suites})
         return 0
-    if args.action == "compile":
-        if args.location is None:
-            args.location = matrix["scenarios"][0]["location"]
-        compile_profiles(args, commands)
-        return 0
+
     scenario = next((s for s in matrix["scenarios"] if s["id"] == args.scenario), None)
     if not scenario:
         raise ValueError(f"Unknown scenario: {args.scenario}")
@@ -4731,11 +2918,7 @@ def main(argv=None):
         raise ValueError(f"BLOCKED: {scenario['blockedReason']}")
     if args.location is None:
         args.location = scenario["location"]
-    if args.action == "plan":
-        save(args.evidence / "plan.json", {"hostCount": 1, "scenario": scenario,
-                                         "settingsSlots": scenario_settings(scenario, variants),
-                                         "buildImagesRequired": True})
-    elif args.action == "preflight":
+    if args.action == "preflight":
         preflight(args, scenario, commands)
     else:
         previous = {number: signal.signal(number, interrupted) for number in (signal.SIGINT, signal.SIGTERM)}

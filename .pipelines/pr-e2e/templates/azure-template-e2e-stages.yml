@@ -4,43 +4,6 @@ parameters:
   default: default,acns,otlp,acns-cilium,operator-secret-watch,proxy-custom-ca,ampls-proxy,ampls,proxy
 
 stages:
-- stage: TestRunnerImage
-  displayName: Copy latest TestKube runner to ACR
-  dependsOn: Build
-  condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), eq(variables.IS_SRE_BRANCH, true))
-  jobs:
-  - job: ImportRunner
-    templateContext:
-      type: releaseJob
-      isProduction: false
-    pool:
-      name: Azure-Pipelines-CI-Test-EO
-      image: ci-1es-managed-ubuntu-2204
-      os: linux
-    steps:
-    - task: AzureCLI@2
-      name: resolveRunner
-      displayName: Import latest Ginkgo runner and resolve its digest
-      inputs:
-        azureSubscription: ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)
-        scriptType: bash
-        scriptLocation: inlineScript
-        inlineScript: |
-          set -euo pipefail
-          [[ "$GOLANG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid Go version: $GOLANG_VERSION" >&2; exit 1; }
-          runner_tag="${GOLANG_VERSION%.*}-azurelinux3.0"
-          acr_name="${TEST_RUNNER_ACR_REGISTRY%%.*}"
-          runner_repository="${TEST_RUNNER_ACR_REPOSITORY#/}"
-          az acr import --name "$acr_name" --source "mcr.microsoft.com/oss/go/microsoft/golang:$runner_tag" \
-            --image "$runner_repository:$runner_tag" --force
-          digest="$(az acr repository show --name "$acr_name" --image "$runner_repository:$runner_tag" --query digest -o tsv)"
-          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Invalid test runner digest: $digest" >&2; exit 1; }
-          echo "##vso[task.setvariable variable=image;isOutput=true]$TEST_RUNNER_ACR_REGISTRY/$runner_repository@$digest"
-      env:
-        TEST_RUNNER_ACR_REGISTRY: $(TEST_RUNNER_ACR_REGISTRY)
-        TEST_RUNNER_ACR_REPOSITORY: $(TEST_RUNNER_ACR_REPOSITORY)
-        GOLANG_VERSION: $(GOLANG_VERSION)
-
 # Linux/amd64 findings apply to arm64 by policy, not by an independent arm64 scan.
 - stage: VulnerabilityScan
   displayName: Compare build and baseline vulnerabilities
@@ -65,7 +28,6 @@ stages:
       TRIVY_VERSION: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['trivyVersion.TRIVY_VERSION'] ]
       scanAttempt: $(Build.BuildId)-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)
       baselineCollectorImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:195b238b026fcf7cfef5fddf66d4ea8b305ad093d99171b3079089a665030324
-      scanEvidence: $(Agent.TempDirectory)/vulnerability-scan-$(scanAttempt)
       scanPublication: $(Build.ArtifactStagingDirectory)/vulnerability-scan-$(scanAttempt)
     steps:
     - bash: |
@@ -83,12 +45,12 @@ stages:
         set -euo pipefail
         "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_trivy.py" \
           --baseline-image "$BASELINE_IMAGE" --candidate-manifest-digest "$COLLECTOR_MANIFEST_DIGEST" \
-          --platform linux/amd64 --output "$SCAN_EVIDENCE/scans"
+          --platform linux/amd64 --output "$SCAN_PUBLICATION/scans"
       displayName: Compare build and baseline with a shared Trivy DB
       env:
         COLLECTOR_MANIFEST_DIGEST: $(COLLECTOR_MANIFEST_DIGEST)
         PYTHON: python3
-        SCAN_EVIDENCE: $(scanEvidence)
+        SCAN_PUBLICATION: $(scanPublication)
         BASELINE_IMAGE: $(baselineCollectorImage)
         TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db
         TRIVY_JAVA_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-java-db,public.ecr.aws/aquasecurity/trivy-java-db
@@ -96,33 +58,15 @@ stages:
         set -euo pipefail
         "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_qualys.py" \
           --baseline-image "$BASELINE_IMAGE" \
-          --candidate-manifest-digest "$COLLECTOR_MANIFEST_DIGEST" --output "$SCAN_EVIDENCE/qualys"
+          --candidate-manifest-digest "$COLLECTOR_MANIFEST_DIGEST" --output "$SCAN_PUBLICATION/qualys"
       displayName: Compare build and baseline Qualys QIDs
       condition: succeededOrFailed()
       env:
         COLLECTOR_MANIFEST_DIGEST: $(COLLECTOR_MANIFEST_DIGEST)
         PYTHON: python3
-        SCAN_EVIDENCE: $(scanEvidence)
+        SCAN_PUBLICATION: $(scanPublication)
         SYSTEM_ACCESSTOKEN: $(System.AccessToken)
         BASELINE_IMAGE: $(baselineCollectorImage)
-    - bash: |
-        set -euo pipefail
-        [[ ! -e "$SCAN_PUBLICATION" ]] || { echo "Scan publication path must be new" >&2; exit 1; }
-        mkdir "$SCAN_PUBLICATION"
-        if [[ -d "$SCAN_EVIDENCE/scans" ]]; then
-          mv "$SCAN_EVIDENCE/scans" "$SCAN_PUBLICATION/"
-        fi
-        if [[ -d "$SCAN_EVIDENCE/qualys" ]]; then
-          mv "$SCAN_EVIDENCE/qualys" "$SCAN_PUBLICATION/"
-        fi
-        printf 'Vulnerability scan job status: %s\n' "$AGENT_JOBSTATUS" \
-          > "$SCAN_PUBLICATION/scan-status.txt"
-      displayName: Always publish scan evidence
-      condition: always()
-      env:
-        SCAN_EVIDENCE: $(scanEvidence)
-        SCAN_PUBLICATION: $(scanPublication)
-
   - job: WindowsQualys
     displayName: Compare Windows Qualys QIDs
     timeoutInMinutes: 240
@@ -178,8 +122,7 @@ stages:
     lockBehavior: sequential
     dependsOn:
     - Build
-    - TestRunnerImage
-    condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), eq(dependencies.TestRunnerImage.result, 'Succeeded'), eq(variables.IS_SRE_BRANCH, true))
+    condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), eq(variables.IS_SRE_BRANCH, true))
     jobs:
     - deployment: LockScenarioEnvironment
       displayName: Acquire scenario environment lock
@@ -195,11 +138,7 @@ stages:
         runOnce:
           deploy:
             steps:
-            - bash: |
-                set -euo pipefail
-                [[ "$ENVIRONMENT_NAME" == "Prometheus-Collector-${{ scenario }}" ]]
-                echo "##vso[task.setvariable variable=environmentName;isOutput=true]$ENVIRONMENT_NAME"
-              name: lockedEnvironment
+            - bash: echo "Locked $(Environment.Name)"
     - job: ScenarioTestkube
       displayName: Test scenario ${{ scenario }}
       dependsOn: LockScenarioEnvironment
@@ -213,12 +152,12 @@ stages:
           targetPath: $(scenarioPublication)
           artifactName: scenario-e2e-$(scenarioAttempt)
       variables:
-        scenarioEnvironment: $[ dependencies.LockScenarioEnvironment.outputs['LockScenarioEnvironment.lockedEnvironment.environmentName'] ]
+        scenarioEnvironment: Prometheus-Collector-${{ scenario }}
         IMAGE_TAG: $[ stageDependencies.Build.Linux_Prometheus_Collector.outputs['sreCollectorManifest.digest'] ]
         IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest'] ]
         IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Linux_Target_Allocator.outputs['sreTargetAllocatorManifest.digest'] ]
         IMAGE_TAG_CONFIG_READER: $[ stageDependencies.Build.Linux_Config_Reader.outputs['sreConfigReaderManifest.digest'] ]
-        testRunnerImage: $[ stageDependencies.TestRunnerImage.ImportRunner.outputs['resolveRunner.image'] ]
+        testRunnerImage: mcr.microsoft.com/oss/go/microsoft/golang:1.26-azurelinux3.0@sha256:f7943ea3d63774612cf7423c4cb1d7a0a4998235cf58777f302e298becebe60b
         skipComponentGovernanceDetection: true
         scenarioAttempt: $(Build.BuildId)-${{ scenario }}-$(System.StageAttempt)-$(System.JobAttempt)
         scenarioEvidence: $(Agent.TempDirectory)/scenario-evidence-$(scenarioAttempt)
@@ -247,7 +186,6 @@ stages:
   displayName: Verify aggregate scenario evidence
   dependsOn:
   - Build
-  - TestRunnerImage
   - VulnerabilityScan
   - ${{ each scenario in split(parameters.scenarios, ',') }}:
     - Scenario_${{ replace(scenario, '-', '_') }}
