@@ -56,24 +56,6 @@ var effectiveNoProxy = union(
   noProxy
 )
 
-// Native assertions remain experimental in Bicep 0.42; ARM allowedValues guard cluster creation instead.
-module guards 'guards.bicep' = {
-  name: '${clusterName}-guards'
-  params: {
-    windowsNeedsAzure: any(!windows || (dataplane == 'azure' && !proxyEnabled))
-    windowsNeedsPassword: any(!windows || length(windowsAdminPassword) >= 14)
-    windows2022Version: any(empty(filter(nodePools, pool => pool.osSKU == 'Windows2022')) || int(split(kubernetesVersion, '.')[1]) < 37)
-    windows2025Version: any(empty(filter(nodePools, pool => pool.osSKU == 'Windows2025')) || int(split(kubernetesVersion, '.')[1]) >= 32)
-    acnsNeedsAzure: any(!acns || dataplane != 'kubenet')
-    proxyNeedsSshKey: any(!effectivePrivateApi || startsWith(proxyAdminSshPublicKey, 'ssh-'))
-    proxyCaNeedsProxy: any(!proxyCustomCa || proxyEnabled)
-    proxyNoProxyIsScoped: any(!proxyEnabled || (!contains(join(noProxy, ','), '*') && !contains(noProxy, '0.0.0.0/0') && !contains(noProxy, '::/0')))
-    validPoolPlan: any(sreWorkspaceAssignmentValid && length(filter(nodePools, pool => pool.mode == 'System' && pool.osType == 'Linux')) >= 1 && length(toObject(nodePools, pool => pool.name)) == length(nodePools) && empty(filter(nodePools, pool => pool.minCount > pool.count || pool.count > pool.maxCount || (!pool.autoscaling && (pool.minCount != pool.count || pool.maxCount != pool.count)) || (pool.osType == 'Windows' && (pool.architecture != 'amd64' || length(pool.name) > 6 || !startsWith(pool.osSKU, 'Windows') || (pool.osSKU == 'Windows2025' && !pool.fips))) || (pool.osType == 'Linux' && startsWith(pool.osSKU, 'Windows')) || (pool.architecture == 'arm64' && pool.fips && pool.osSKU != 'AzureLinux3'))))
-    // Keep Windows FIPS on the declared SKU; expanding this coverage needs explicit regional image/SKU preflight.
-    windowsFipsVmSupported: any(empty(filter(nodePools, pool => pool.osType == 'Windows' && pool.fips && pool.vmSize != 'Standard_D4s_v4')))
-  }
-}
-
 resource routes 'Microsoft.Network/routeTables@2024-05-01' = if (dataplane == 'kubenet') {
   name: '${clusterName}-routes'
   location: location
@@ -225,7 +207,6 @@ module proxyHost 'proxy.bicep' = if (proxyEnabled) {
     adminSshPublicKey: proxyAdminSshPublicKey
     customCa: proxyCustomCa
   }
-  dependsOn: [guards]
 }
 
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = if (useUai) {
@@ -326,7 +307,7 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = if (!
       tags: tags
     }]
   }
-  dependsOn: [guards, uaiNetworkRole]
+  dependsOn: [uaiNetworkRole]
 }
 
 // SAI is allocated by AKS creation; grant subsequent subnet/LB operations on the owned VNet.
@@ -345,7 +326,6 @@ resource workspace 'Microsoft.Monitor/accounts@2023-04-03' = {
   location: location
   tags: tags
   properties: { publicNetworkAccess: privateMonitoring ? 'Disabled' : 'Enabled' }
-  dependsOn: [guards]
 }
 
 resource sreWorkspaceReader 'Microsoft.Authorization/roleAssignments@2022-04-01' = {

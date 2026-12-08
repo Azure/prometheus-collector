@@ -10,7 +10,7 @@ calls it once per scenario after its Build stage succeeds on `sre/*` branches.
 |---|---|
 | `matrix.json` | Scenario rows plus build image inputs, container roles and runtime requirements. |
 | `clusters/` | Bicep for the AKS host (`aks.bicep`, `pools.bicep`, `proxy.bicep`) and one `.bicepparam` per profile. |
-| `settings/` | Customer settings fixtures; see [settings/README.md](settings/README.md). |
+| `settings/` | Customer settings fixtures; `catalog.json` lists each variant's ConfigMaps, custom resources and Ginkgo labels. |
 
 ## Scenarios
 

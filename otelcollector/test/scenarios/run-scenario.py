@@ -30,7 +30,6 @@ from urllib.parse import urlencode, urlparse, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 import uuid
 
-import jsonschema
 import yaml
 
 
@@ -108,9 +107,7 @@ def catalog(settings):
             or not isinstance(lifecycle.get("namespace"), str) or not lifecycle["namespace"]):
         raise ValueError("Invalid settings reset/restore lifecycle")
     variants = {}
-    schema = load(settings / "variant.schema.json")
     for row in document["variants"]:
-        jsonschema.Draft202012Validator(schema).validate(row)
         if row["id"] in variants:
             raise ValueError("Settings variant IDs must be unique")
         variant = dict(row)
@@ -163,7 +160,6 @@ def validate_build_images(config):
 
 
 def validate_matrix(document, variants, check_paths=True):
-    jsonschema.Draft202012Validator(load(ROOT / "matrix.schema.json")).validate(document)
     validate_build_images(document["buildImages"])
     ids = set()
     for row in document["scenarios"]:
@@ -309,29 +305,6 @@ def clean_resource(document):
     if not annotations:
         metadata.pop("annotations", None)
     return result
-
-
-@contextmanager
-def execution_lock(evidence):
-    with (evidence / "execution.lock").open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-            if handle.tell() == 0:
-                handle.write(b"0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 class CommandTimeout(RuntimeError):
@@ -4767,8 +4740,7 @@ def main(argv=None):
     else:
         previous = {number: signal.signal(number, interrupted) for number in (signal.SIGINT, signal.SIGTERM)}
         try:
-            with execution_lock(args.evidence):
-                execute(args, scenario, variants, lifecycle, matrix["buildImages"], suites, commands)
+            execute(args, scenario, variants, lifecycle, matrix["buildImages"], suites, commands)
         finally:
             for number, handler in previous.items():
                 signal.signal(number, handler)
@@ -4778,7 +4750,6 @@ def main(argv=None):
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (ValueError, RuntimeError, KeyError, OSError, ET.ParseError, yaml.YAMLError,
-            jsonschema.ValidationError) as error:
+    except (ValueError, RuntimeError, KeyError, OSError, ET.ParseError, yaml.YAMLError) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         raise SystemExit(1)

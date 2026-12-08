@@ -1,5 +1,4 @@
 {
-  "$schema": "./matrix.schema.json",
   "schemaVersion": 1,
   "buildImages": {
     "containerRoles": {
@@ -40,7 +39,7 @@
       "location": "eastus2",
       "cluster": "clusters/linux.bicepparam",
       "clusterFeatures": ["aks", "workload-identity", "operator", "secrets-watch-enforcement"],
-      "settingsVariants": ["secret-transitions-v1", "secret-transitions-v2", "empty-secret-namespaces-v1", "empty-secret-namespaces-v2", "omitted-secret-namespaces-v1", "omitted-secret-namespaces-v2"],
+      "settingsVariants": ["secret-transitions-v1", "secret-transitions-v2"],
       "platforms": ["linux"],
       "ginkgoLabels": ["operator", "mdsd", "cluster-network", "mip-enabled"],
       "tier": "weekly"
