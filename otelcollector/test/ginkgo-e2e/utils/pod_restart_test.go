@@ -49,15 +49,23 @@ func TestWatchForPodRestart(t *testing.T) {
 		name, message string
 		events        []event
 		wantErr       bool
+		windows       bool
 	}{
-		{"historical termination", "expected message", []event{historical}, true},
-		{"completed termination", "expected message", []event{completed}, false},
+		{"historical termination", "expected message", []event{historical}, true, false},
+		{"completed termination", "expected message", []event{completed}, false, false},
+		{"Windows restart without termination state", "expected message", []event{{"MODIFIED", pod("first", "collector", "", "", false, 2)}}, false, true},
+		{"Windows unchanged count without termination state", "expected message", []event{{"MODIFIED", pod("first", "collector", "", "", false, 1)}}, true, true},
+		{"Windows termination message mismatch", "different message", []event{completed}, true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			labelName, labelValue := "rsName", "ama-metrics"
+			if test.windows {
+				labelName, labelValue = "dsName", "ama-metrics-win-node"
+			}
 			var listed, acted atomic.Bool
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.URL.Path != "/api/v1/namespaces/kube-system/pods" ||
-					r.URL.Query().Get("labelSelector") != "rsName=ama-metrics" {
+					r.URL.Query().Get("labelSelector") != labelName+"="+labelValue {
 					t.Errorf("unexpected request: %s", r.URL.String())
 				}
 				w.Header().Set("Content-Type", "application/json")
@@ -87,7 +95,7 @@ func TestWatchForPodRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = utils.WatchForPodRestart(client, "kube-system", "rsName", "ama-metrics", 10, "collector", test.message, func(context.Context) error {
+			err = utils.WatchForPodRestart(client, "kube-system", labelName, labelValue, 10, "collector", test.message, func(context.Context) error {
 				if !listed.Load() {
 					t.Error("action ran before baseline")
 				}

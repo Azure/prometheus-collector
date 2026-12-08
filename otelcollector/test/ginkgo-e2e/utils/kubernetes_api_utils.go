@@ -472,6 +472,11 @@ func watchForPodRestart(K8sClient *kubernetes.Clientset, namespace, labelName, l
 				continue
 			}
 			for _, containerStatus := range p.Status.ContainerStatuses {
+				// Windows kubelet can omit lastState even after a confirmed container restart (134848).
+				if containerStatus.Name == containerName && containerStatus.RestartCount > baseline &&
+					containerStatus.LastTerminationState.Terminated == nil && labelName == "dsName" && labelValue == "ama-metrics-win-node" {
+					return ctx.Err()
+				}
 				if containerStatus.Name == containerName && containerStatus.LastTerminationState.Terminated != nil {
 					lastStatus = fmt.Sprintf("pod %s restarts %d->%d, reason %q, message %q", p.Name, baseline, containerStatus.RestartCount,
 						containerStatus.LastTerminationState.Terminated.Reason, containerStatus.LastTerminationState.Terminated.Message)
