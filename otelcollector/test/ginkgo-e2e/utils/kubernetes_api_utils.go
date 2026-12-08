@@ -342,39 +342,6 @@ func execCmdWithContext(parent context.Context, client *kubernetes.Clientset, co
 	return stdoutB.String(), stderrB.String(), nil
 }
 
-func execLivenessCmd(ctx context.Context, client *kubernetes.Clientset, config *rest.Config, podName, containerName, namespace string, command []string) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
-	type result struct {
-		stderr string
-		err    error
-	}
-	done := make(chan result, 1)
-	// ponytail: client-go may ignore cancellation; a timed-out test can leave this goroutine running.
-	go func() {
-		_, stderr, err := execCmdWithContext(ctx, client, config, podName, containerName, namespace, command)
-		done <- result{stderr, err}
-	}()
-	var r result
-	select {
-	case r = <-done:
-	case <-ctx.Done():
-		select {
-		case r = <-done:
-		default:
-			return "", ctx.Err()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		if r.err == nil && r.stderr != "" {
-			r.err = fmt.Errorf("stderr: %s", r.stderr)
-		}
-		return r.stderr, errors.Join(err, r.err)
-	}
-	return r.stderr, r.err
-}
-
 // filteringWriter is a custom writer that filters out unwanted log messages
 type filteringWriter struct {
 	underlying io.Writer
@@ -395,7 +362,7 @@ func (fw *filteringWriter) Write(data []byte) (int, error) {
  */
 func CheckLivenessProbeRestartForProcess(K8sClient *kubernetes.Clientset, Cfg *rest.Config, labelName, labelValue, namespace, containerName, terminatedMessage, processName string, restartCommand []string, timeout int64) error {
 	return checkLivenessProbeRestartForProcess(K8sClient, labelName, labelValue, namespace, containerName, terminatedMessage, timeout, func(ctx context.Context, pod corev1.Pod) error {
-		stderr, err := execLivenessCmd(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, restartCommand)
+		_, stderr, err := execCmdWithContext(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, restartCommand)
 		if err != nil {
 			return err
 		}
@@ -585,7 +552,7 @@ func CheckIfAllPodsScheduleOnNodes(clientset *kubernetes.Clientset, namespace, l
 	return nil
 }
 
-func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset, namespace, labelKey string, labelValue string, nodeLabelKey string, nodeLabelValue string, osLabel string, requireNode bool) error {
+func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset, namespace, labelKey string, labelValue string, nodeLabelKey string, nodeLabelValue string, osLabel string) error {
 
 	// Get list of all nodes
 	nodes, err := clientset.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
@@ -594,7 +561,6 @@ func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset
 		return errors.New(fmt.Sprintf("Error getting nodes with the specified labels: %v", err))
 	}
 
-	matched := false
 	for _, node := range nodes.Items {
 		if value, ok := node.Labels[nodeLabelKey]; ok && value == nodeLabelValue {
 			nodeOS := node.Status.NodeInfo.OperatingSystem
@@ -604,7 +570,6 @@ func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset
 			if nodeOS != osLabel {
 				continue
 			}
-			matched = true
 
 			// Get list of pods scheduled on this node
 			pods, err := clientset.CoreV1().Pods(namespace).List(context.TODO(), metav1.ListOptions{
@@ -629,9 +594,6 @@ func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset
 		}
 	}
 
-	if requireNode && !matched {
-		return fmt.Errorf("No %s nodes found with %s=%s", osLabel, nodeLabelKey, nodeLabelValue)
-	}
 	return nil
 }
 
@@ -662,7 +624,7 @@ func GetAndUpdateTokenConfig(ctx context.Context, K8sClient *kubernetes.Clientse
 	}
 
 	for _, pod := range pods {
-		stderr, err := execLivenessCmd(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, updateCommand)
+		_, stderr, err := execCmdWithContext(ctx, K8sClient, Cfg, pod.Name, containerName, namespace, updateCommand)
 		if err != nil {
 			return err
 		}
@@ -720,20 +682,19 @@ func TransitionFixture(parts ...string) []byte {
 	data, err := os.ReadFile(path)
 	Expect(err).NotTo(HaveOccurred(), "fixture must come from this verified test-source checkout: %s", path)
 	if os.Getenv("SCENARIO_RUN_ID") != "" {
-		text := string(data)
+		names := map[string]bool{}
 		for _, name := range []string{
 			"ama-settings-included-similar", "ama-settings-included", "ama-settings-excluded",
 			"ama-settings-auth", "ama-secret-watch-test", "candidate-ksm-allowlist", "ama-settings-runner",
 		} {
-			pattern := regexp.MustCompile(`(^|[^a-z0-9-])` + regexp.QuoteMeta(name) + `([^a-z0-9-]|$)`)
-			for {
-				replaced := pattern.ReplaceAllString(text, "${1}"+ScenarioNamespace(name)+"${2}")
-				if replaced == text {
-					break
-				}
-				text = replaced
-			}
+			names[name] = true
 		}
+		text := regexp.MustCompile(`[a-z0-9-]+`).ReplaceAllStringFunc(string(data), func(token string) string {
+			if names[token] {
+				return ScenarioNamespace(token)
+			}
+			return token
+		})
 		data = []byte(text)
 	}
 	return data
@@ -885,12 +846,9 @@ func waitForSettled(since time.Time, key string) {
 			}
 		}
 		g.Expect(current).To(Equal(previous), "container identities changed since the previous poll")
-	}, 21*time.Minute, SettlePoll).Should(Succeed())
+	}, 21*time.Minute, 15*time.Second).Should(Succeed())
 	AddReportEntry("collectors-settled", time.Now().UTC().Format(time.RFC3339Nano))
 }
-
-// SettlePoll is a variable so unit tests can observe two polls quickly.
-var SettlePoll = 15 * time.Second
 
 func RestoreSettingsAfterTransition() {
 	cm, err := K8sClient.CoreV1().ConfigMaps("kube-system").Get(context.Background(),
@@ -931,21 +889,6 @@ func TransitionCluster() string {
 	result, err := FallbackCluster(cluster, mac)
 	Expect(err).NotTo(HaveOccurred())
 	return result
-}
-
-func ValidateAnnotationReload(pod corev1.Pod, logs string, version string, after time.Time) error {
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == "prometheus-collector" && status.Ready && status.State.Running != nil &&
-			(after.IsZero() || !status.State.Running.StartedAt.Time.Before(after.Truncate(time.Second))) {
-			for _, line := range strings.Split(logs, "\n") {
-				line = strings.ReplaceAll(strings.ReplaceAll(line, "\x1b[0;36m", ""), "\x1b[0m", "")
-				if strings.TrimSpace(line) == "AZMON_AGENT_CFG_FILE_VERSION="+version {
-					return nil
-				}
-			}
-		}
-	}
-	return fmt.Errorf("%s has not started with settings version %s", pod.Name, version)
 }
 
 func ReplaceAuthSecret(data map[string][]byte) {

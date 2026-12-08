@@ -2,12 +2,6 @@ parameters:
 - name: scenarios
   type: string
   default: default,acns,otlp,acns-cilium,operator-secret-watch,proxy-custom-ca,ampls-proxy,ampls,proxy
-- name: proxyOnly
-  type: boolean
-  default: false
-- name: defaultOnly
-  type: boolean
-  default: false
 
 stages:
 - stage: TestRunnerImage
@@ -56,10 +50,6 @@ stages:
   - job: Scan
     timeoutInMinutes: 240
     templateContext:
-      inputs:
-      - input: pipelineArtifact
-        artifactName: $(producerTrivyArtifact)
-        targetPath: $(producerTrivyScan)
       outputs:
       - output: pipelineArtifact
         displayName: Retain vulnerability comparison
@@ -71,12 +61,11 @@ stages:
       image: ci-1es-managed-ubuntu-2204
       os: linux
     variables:
-      producerTrivyArtifact: $[ stageDependencies.Build.Linux_Prometheus_Collector.outputs['sreTrivy.artifactName'] ]
+      COLLECTOR_MANIFEST_DIGEST: $[ stageDependencies.Build.Linux_Prometheus_Collector.outputs['sreCollectorManifest.digest'] ]
+      TRIVY_VERSION: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['trivyVersion.TRIVY_VERSION'] ]
       scanAttempt: $(Build.BuildId)-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)
-      producerTrivyScan: $(Agent.TempDirectory)/producer-trivy-$(scanAttempt)
       baselineCollectorImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:195b238b026fcf7cfef5fddf66d4ea8b305ad093d99171b3079089a665030324
       scanEvidence: $(Agent.TempDirectory)/vulnerability-scan-$(scanAttempt)
-      scanTools: $(Agent.TempDirectory)/vulnerability-scan-tools-$(scanAttempt)
       scanPublication: $(Build.ArtifactStagingDirectory)/vulnerability-scan-$(scanAttempt)
     steps:
     - bash: |
@@ -87,47 +76,31 @@ stages:
     - task: UsePythonVersion@0
       inputs:
         versionSpec: '3.11'
+    - template: /.pipelines/azure-template-install-trivy.yml@self
+      parameters:
+        version: $(TRIVY_VERSION)
     - bash: |
         set -euo pipefail
-        [[ ! -e "$SCAN_EVIDENCE" && ! -e "$SCAN_TOOLS" ]] || { echo "Scan paths must be new" >&2; exit 1; }
-        mkdir -p "$SCAN_EVIDENCE" "$SCAN_TOOLS"
-        version="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$PRODUCER_TRIVY_SCAN/trivy/metadata.json")"
-        [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Invalid producer Trivy version" >&2; exit 1; }
-        cd "$SCAN_TOOLS"
-        archive="trivy_${version}_Linux-64bit.tar.gz"
-        checksums="trivy_${version}_checksums.txt"
-        curl --fail --silent --show-error --location --retry 3 \
-          "https://github.com/aquasecurity/trivy/releases/download/v${version}/${archive}" -o "$archive"
-        curl --fail --silent --show-error --location --retry 3 \
-          "https://github.com/aquasecurity/trivy/releases/download/v${version}/${checksums}" -o "$checksums"
-        checksum="$(grep -E "[[:space:]]${archive}$" "$checksums" || true)"
-        [[ -n "$checksum" ]] || { echo "Trivy release checksum is missing" >&2; exit 1; }
-        printf '%s\n' "$checksum" | sha256sum --check
-        tar -xzf "$archive" trivy
-        rm "$archive" "$checksums"
-        chmod +x trivy
-        installed="$("$SCAN_TOOLS/trivy" --version --format json | "$PYTHON" -c 'import json,sys; print(json.load(sys.stdin)["Version"])')"
-        [[ "$installed" == "$version" ]] || { echo "Installed Trivy version does not match producer scan" >&2; exit 1; }
-        PATH="$SCAN_TOOLS:$PATH" "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_trivy.py" \
-          --baseline-image "$BASELINE_IMAGE" \
-          --platform linux/amd64 \
-          --producer-scan "$PRODUCER_TRIVY_SCAN" --output "$SCAN_EVIDENCE/scans"
+        "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_trivy.py" \
+          --baseline-image "$BASELINE_IMAGE" --candidate-manifest-digest "$COLLECTOR_MANIFEST_DIGEST" \
+          --platform linux/amd64 --output "$SCAN_EVIDENCE/scans"
       displayName: Compare build and baseline with a shared Trivy DB
       env:
-        PRODUCER_TRIVY_SCAN: $(producerTrivyScan)
+        COLLECTOR_MANIFEST_DIGEST: $(COLLECTOR_MANIFEST_DIGEST)
         PYTHON: python3
         SCAN_EVIDENCE: $(scanEvidence)
-        SCAN_TOOLS: $(scanTools)
         BASELINE_IMAGE: $(baselineCollectorImage)
+        TRIVY_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db
+        TRIVY_JAVA_DB_REPOSITORY: ghcr.io/aquasecurity/trivy-java-db,public.ecr.aws/aquasecurity/trivy-java-db
     - bash: |
         set -euo pipefail
         "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_qualys.py" \
           --baseline-image "$BASELINE_IMAGE" \
-          --producer-scan "$PRODUCER_TRIVY_SCAN" --output "$SCAN_EVIDENCE/qualys"
+          --candidate-manifest-digest "$COLLECTOR_MANIFEST_DIGEST" --output "$SCAN_EVIDENCE/qualys"
       displayName: Compare build and baseline Qualys QIDs
       condition: succeededOrFailed()
       env:
-        PRODUCER_TRIVY_SCAN: $(producerTrivyScan)
+        COLLECTOR_MANIFEST_DIGEST: $(COLLECTOR_MANIFEST_DIGEST)
         PYTHON: python3
         SCAN_EVIDENCE: $(scanEvidence)
         SYSTEM_ACCESSTOKEN: $(System.AccessToken)
@@ -199,7 +172,7 @@ stages:
         SCAN_PUBLICATION: $(windowsPublication)
         SYSTEM_ACCESSTOKEN: $(System.AccessToken)
 
-- ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',') }}:
+- ${{ each scenario in split(parameters.scenarios, ',') }}:
   - stage: Scenario_${{ replace(scenario, '-', '_') }}
     displayName: Scenario ${{ scenario }}
     lockBehavior: sequential
@@ -268,7 +241,6 @@ stages:
       - template: /.pipelines/pr-e2e/templates/azure-template-scenario.yml@self
         parameters:
           scenario: ${{ scenario }}
-          scenarios: ${{ parameters.scenarios }}
           azureSubscription: ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)
 
 - stage: ScenarioApproval
@@ -277,7 +249,7 @@ stages:
   - Build
   - TestRunnerImage
   - VulnerabilityScan
-  - ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',') }}:
+  - ${{ each scenario in split(parameters.scenarios, ',') }}:
     - Scenario_${{ replace(scenario, '-', '_') }}
   condition: and(succeeded(), eq(variables.IS_SRE_BRANCH, true))
   jobs:
@@ -287,7 +259,7 @@ stages:
       SCAN_ARTIFACT_LINUX: $[ stageDependencies.VulnerabilityScan.Scan.outputs['scanIdentity.artifact'] ]
       SCAN_ARTIFACT_WS2019: $[ stageDependencies.VulnerabilityScan.WindowsQualys.outputs['WS2019.scanIdentity.artifact'] ]
       SCAN_ARTIFACT_WS2022: $[ stageDependencies.VulnerabilityScan.WindowsQualys.outputs['WS2022.scanIdentity.artifact'] ]
-      ${{ each scenario in split(iif(parameters.proxyOnly, 'proxy', iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',') }}:
+      ${{ each scenario in split(parameters.scenarios, ',') }}:
         EXPECTED_ATTEMPT_${{ replace(scenario, '-', '_') }}: $[ stageDependencies.Scenario_${{ replace(scenario, '-', '_') }}.ScenarioTestkube.outputs['scenarioIdentity.attempt'] ]
     pool:
       name: Azure-Pipelines-CI-Test-EO

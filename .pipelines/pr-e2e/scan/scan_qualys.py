@@ -11,7 +11,7 @@ import uuid
 import xml.etree.ElementTree as ET
 from urllib.request import Request, urlopen
 
-from scan_trivy import LINUX_ARCHITECTURE_POLICY, resolve_tag
+from scan_trivy import LINUX_ARCHITECTURE_POLICY, linux_child, resolve_tag
 
 
 SCANNER = "mcr.microsoft.com/tvm-containers/shavsa/comet:v1-linux-amd64"
@@ -101,29 +101,7 @@ def compare(baseline, candidate, baseline_image, candidate_image, windows_releas
     }
 
 
-SAFE_WORDS = frozenset("""
-a abort aborted and at attempt auth authentication authorization bad by cannot certificate code comet complete
-completed connection container could debug denied directory disk dns docker done download downloading empty
-entrypoint error errors exception exit expired fail failed failure fatal file for forbidden found from gateway
-handshake http https image in info internal invalid is key killed limit limited manifest memory missing network
-no not of oidc ok on oom or out panic permission pull pulling qualys rate read refused request requests reset
-resolve response result results retry retrying returned scan scanner scanning sensor server service signal space
-start started starting status such timed timeout tls to token too unable unauthorized unavailable unreachable
-upload volume warn warning was with write x509
-""".split())
 DOCKER_RUN_FAILURES = {125: "docker-run", 126: "entrypoint-not-executable", 127: "entrypoint-not-found"}
-
-
-def safe_word(word):
-    core = word.strip(":.,;()")
-    return core.lower() in SAFE_WORDS or (core.isdigit() and len(core) <= 3)
-
-
-def redacted_tail(text, secret, lines=20):
-    # Fixed vocabulary, not secret detection: every word outside SAFE_WORDS or a status code becomes *.
-    text = text.replace(secret, "*") if secret else text
-    kept = [line for line in text.splitlines() if line.strip()][-lines:]
-    return [" ".join(word if safe_word(word) else "*" for word in line.split()[:40]) for line in kept]
 
 
 def oidc_token():
@@ -213,54 +191,33 @@ def scan(image, directory, volume, windows=False):
                                           else DOCKER_RUN_FAILURES.get(result.returncode, "scanner")),
                         "outputLines": len(diagnostics.splitlines()),
                         "resultFiles": sorted(path.name for path in directory.iterdir()),
-                        "redactedTail": redacted_tail(diagnostics, token),
                     })
                 (directory / "metadata.json").write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
                 if inner_errors or result.returncode not in (0, 1):
-                    print("CoMET redacted output tail:\n  " + "\n  ".join(metadata["redactedTail"]), flush=True)
                     if inner_errors:
                         raise ValueError(f"Qualys scan failed with exit code(s): {', '.join(map(str, inner_errors))}")
                     raise ValueError(f"CoMET failed with exit code {result.returncode} "
                                      f"(source: {metadata['failureSource']}, {metadata['outputLines']} output lines); "
-                                     f"signals: {', '.join(signals) or 'unclassified; see redacted tail'}")
+                                     f"signals: {', '.join(signals) or 'unclassified'}")
                 report(directory)
             finally:
                 subprocess.run(["docker", "image", "rm", local_tag],
                                stdout=log, stderr=subprocess.STDOUT, check=True)
 
 
-def cleanup_scan(volume, owned_binary_volume=False, primary_failed=False):
+def cleanup_scan(*volumes, primary_failed=False):
     errors = []
-    try:
-        attached = subprocess.run(
-            ["docker", "ps", "--all", "--quiet", "--filter", f"volume={volume}"],
-            capture_output=True, text=True, check=True,
-        ).stdout.splitlines()
-    except (OSError, subprocess.CalledProcessError) as error:
-        errors.append(error)
-        attached = []
-    for container in (container.strip() for container in attached):
-        if container:
-            try:
-                subprocess.run(["docker", "rm", "--force", container],
-                               stdout=subprocess.DEVNULL, check=True)
-            except (OSError, subprocess.CalledProcessError) as error:
-                errors.append(error)
-    if owned_binary_volume:
+    for volume in volumes:
         try:
-            label = '{{index .Labels "pr-e2e-owner"}}'
-            actual = subprocess.run(["docker", "volume", "inspect", "--format", label, "qualys_binaries_volume"],
-                                    capture_output=True, text=True, check=True).stdout.strip()
-            if actual != volume:
-                raise ValueError("CoMET volume qualys_binaries_volume changed ownership")
-            subprocess.run(["docker", "volume", "rm", "qualys_binaries_volume"],
-                           stdout=subprocess.DEVNULL, check=True)
-        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+            attached = subprocess.run(
+                ["docker", "ps", "--all", "--quiet", "--filter", f"volume={volume}"],
+                capture_output=True, text=True, check=True,
+            ).stdout.split()
+            for container in attached:
+                subprocess.run(["docker", "rm", "--force", container], stdout=subprocess.DEVNULL, check=True)
+            subprocess.run(["docker", "volume", "rm", volume], stdout=subprocess.DEVNULL, check=True)
+        except (OSError, subprocess.CalledProcessError) as error:
             errors.append(error)
-    try:
-        subprocess.run(["docker", "volume", "rm", volume], stdout=subprocess.DEVNULL, check=True)
-    except (OSError, subprocess.CalledProcessError) as error:
-        errors.append(error)
     if errors:
         if not primary_failed:
             raise ExceptionGroup("CoMET cleanup failed", errors)
@@ -284,23 +241,7 @@ def run_windows(baseline, manifest_digest, release, directory):
     subprocess.run(["docker", "pull", WINDOWS_SCANNER], check=True)
     volume = "qualys-" + uuid.uuid4().hex
     subprocess.run(["docker", "volume", "create", volume], stdout=subprocess.DEVNULL, check=True)
-    binary_volume = "qualys_binaries_volume"
-    owner = volume
-    owned = False
     try:
-        existing = subprocess.run([
-            "docker", "volume", "ls", "--filter", f"name={binary_volume}", "--format", "{{.Name}}",
-        ], capture_output=True, text=True, check=True).stdout.splitlines()
-        if binary_volume in existing:
-            raise ValueError(f"CoMET volume {binary_volume} already exists on this agent")
-        subprocess.run(["docker", "volume", "create", "--label", f"pr-e2e-owner={owner}", binary_volume],
-                       stdout=subprocess.DEVNULL, check=True)
-        label = '{{index .Labels "pr-e2e-owner"}}'
-        actual = subprocess.run(["docker", "volume", "inspect", "--format", label, binary_volume],
-                                capture_output=True, text=True, check=True).stdout.strip()
-        if actual != owner:
-            raise ValueError(f"CoMET volume {binary_volume} is owned by another scan")
-        owned = True
         scan(baseline, directory / "baseline", volume, windows=True)
         scan(candidate, directory / "candidate", volume, windows=True)
         result = compare(directory / "baseline", directory / "candidate", baseline, candidate, release)
@@ -309,19 +250,17 @@ def run_windows(baseline, manifest_digest, release, directory):
             raise ValueError(f"Expected Windows Server {release} Qualys reports")
         (directory / "comparison.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     except BaseException:
-        cleanup_scan(volume, owned, primary_failed=True)
+        cleanup_scan(volume, "qualys_binaries_volume", primary_failed=True)
         raise
-    cleanup_scan(volume, owned)
+    cleanup_scan(volume, "qualys_binaries_volume")
     return result
 
 
-def run(baseline, producer_scan, directory):
-    metadata = json.loads((producer_scan / "trivy" / "metadata.json").read_text(encoding="utf-8-sig"))
-    candidate = metadata["requestedRef"]
+def run(baseline, candidate_manifest_digest, directory):
+    candidate = linux_child(candidate_manifest_digest)
     image_pattern = (r"mcr\.microsoft\.com/azuremonitor/containerinsights/(?:ciprod|cidev)/"
                      r"prometheus-collector/images@sha256:[0-9a-f]{64}")
-    if (metadata["platform"] != "linux/amd64" or not re.fullmatch(image_pattern, candidate)
-            or not re.fullmatch(image_pattern, baseline)):
+    if not re.fullmatch(image_pattern, candidate) or not re.fullmatch(image_pattern, baseline):
         raise ValueError("Expected immutable Linux/amd64 collector images")
     subprocess.run(["docker", "pull", SCANNER], check=True)
     volume = "qualys-" + uuid.uuid4().hex
@@ -343,20 +282,20 @@ def run(baseline, producer_scan, directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-image", required=True)
-    parser.add_argument("--producer-scan", type=Path)
+    parser.add_argument("--candidate-manifest-digest")
     parser.add_argument("--windows-manifest-digest")
     parser.add_argument("--windows-release", choices=WINDOWS_BUILDS)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
     if args.windows_release:
-        if not args.windows_manifest_digest or args.producer_scan:
-            parser.error("Windows scans require --windows-manifest-digest and no --producer-scan")
-    elif not args.producer_scan or args.windows_manifest_digest:
-        parser.error("Linux scans require --producer-scan and no --windows-manifest-digest")
+        if not args.windows_manifest_digest or args.candidate_manifest_digest:
+            parser.error("Windows scans require --windows-manifest-digest and no --candidate-manifest-digest")
+    elif not args.candidate_manifest_digest or args.windows_manifest_digest:
+        parser.error("Linux scans require --candidate-manifest-digest and no --windows-manifest-digest")
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     result = (run_windows(args.baseline_image, args.windows_manifest_digest, args.windows_release, output)
-              if args.windows_release else run(args.baseline_image, args.producer_scan.resolve(), output))
+              if args.windows_release else run(args.baseline_image, args.candidate_manifest_digest, output))
     summary = {"verdict": result["verdict"], "scope": result["scope"],
                "notCovered": result["notCovered"], "comparison": str(output / "comparison.json")}
     if "architecturePolicy" in result:

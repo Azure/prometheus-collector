@@ -222,15 +222,6 @@ func FreshSamples(g Gomega, api v1.API, selector string, started time.Time) mode
 	return samples
 }
 
-func CheckMinimalProfile(g Gomega, api v1.API, query, metric string) {
-	warnings, result, err := InstantQuery(api, query)
-	g.Expect(err).NotTo(HaveOccurred())
-	g.Expect(warnings).To(BeEmpty())
-	samples, ok := result.(model.Vector)
-	g.Expect(ok).To(BeTrue())
-	g.Expect(samples).To(BeEmpty(), "non-minimal metric %s was ingested with MIP enabled", metric)
-}
-
 func protoMessage(b []byte, field protowire.Number, msg []byte) []byte {
 	return protowire.AppendBytes(protowire.AppendTag(b, field, protowire.BytesType), msg)
 }
@@ -319,30 +310,13 @@ func TransitionAPI() v1.API {
 	return api
 }
 
-func FreshTransitionSamples(api v1.API, selector string, after time.Time) (model.Vector, error) {
-	warnings, result, err := InstantQuery(api, FreshMetricQuery(selector, after))
-	if err != nil {
-		return nil, err
-	}
-	if len(warnings) != 0 {
-		return nil, fmt.Errorf("AMW returned query warnings: %v", warnings)
-	}
-	vector, ok := result.(model.Vector)
-	if !ok {
-		return nil, fmt.Errorf("AMW query did not return an instant vector")
-	}
-	return vector, nil
-}
-
 func ExpectTransitionMetric(api v1.API, metric, job, cluster, node string, after time.Time) {
 	selector := fmt.Sprintf("%s{job=%q,cluster=%q}", metric, job, cluster)
 	if node != "" {
 		selector = fmt.Sprintf("%s{job=%q,cluster=%q,instance=%q}", metric, job, cluster, node)
 	}
 	Eventually(func(g Gomega) {
-		samples, err := FreshTransitionSamples(api, selector, after)
-		g.Expect(err).NotTo(HaveOccurred())
-		g.Expect(ValidateMetricSamples(samples, metric, job, cluster, time.Now(), metric == "up")).To(Succeed())
+		g.Expect(ValidateMetricSamples(FreshSamples(g, api, selector, after), metric, job, cluster, time.Now(), metric == "up")).To(Succeed())
 	}, 8*time.Minute, 15*time.Second).Should(Succeed())
 }
 

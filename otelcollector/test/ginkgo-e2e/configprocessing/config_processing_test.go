@@ -182,48 +182,46 @@ var _ = DescribeTable("MINIMAL_INGESTION_PROFILE should be false in logs",
 
 // Test case for No configmaps
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			var jobNames []string
-			for _, sc := range prometheusConfig.ScrapeConfigs {
-				jobNames = append(jobNames, sc.JobName)
+		// Debug: always log discovered job names to help diagnose mismatches
+		var jobNames []string
+		for _, sc := range prometheusConfig.ScrapeConfigs {
+			jobNames = append(jobNames, sc.JobName)
+		}
+		GinkgoWriter.Printf("[NoConfigMaps] jobs=%v\n", jobNames)
+
+		if controllerLabelValue == "ama-metrics" {
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
+			Expect(jobNames).To(ConsistOf(rsJobs), "SCENARIO_REPLICA_JOBS expected=%v actual=%v", rsJobs, jobNames)
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-			GinkgoWriter.Printf("[NoConfigMaps] jobs=%v\n", jobNames)
-
-			if controllerLabelValue == "ama-metrics" {
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
-				g.Expect(jobNames).To(ConsistOf(rsJobs), "SCENARIO_REPLICA_JOBS expected=%v actual=%v", rsJobs, jobNames)
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingNoConfigMaps)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingNoConfigMaps)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingNoConfigMaps)),
@@ -231,28 +229,25 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // All targets disabled
 var _ = DescribeTable("The Prometheus UI API should return 1 job in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
-			g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 1))
-			g.Expect(prometheusConfig.ScrapeConfigs[0].JobName).To(Equal("empty_job"))
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 1))
+		Expect(prometheusConfig.ScrapeConfigs[0].JobName).To(Equal("empty_job"))
 
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingAllTargetsDisabled)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingAllTargetsDisabled)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingAllTargetsDisabled)),
@@ -260,48 +255,45 @@ var _ = DescribeTable("The Prometheus UI API should return 1 job in config",
 
 // Default settings turned on in settings configmap
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			var jobNames []string
-			for _, sc := range prometheusConfig.ScrapeConfigs {
-				jobNames = append(jobNames, sc.JobName)
+		var jobNames []string
+		for _, sc := range prometheusConfig.ScrapeConfigs {
+			jobNames = append(jobNames, sc.JobName)
+		}
+		GinkgoWriter.Printf("[DefaultTargetsEnabled] jobs=%v\n", jobNames)
+
+		if controllerLabelValue == "ama-metrics" {
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
+			Expect(jobNames).To(ConsistOf(rsJobs), "SCENARIO_REPLICA_JOBS expected=%v actual=%v", rsJobs, jobNames)
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-			GinkgoWriter.Printf("[DefaultTargetsEnabled] jobs=%v\n", jobNames)
-
-			if controllerLabelValue == "ama-metrics" {
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
-				g.Expect(jobNames).To(ConsistOf(rsJobs), "SCENARIO_REPLICA_JOBS expected=%v actual=%v", rsJobs, jobNames)
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingNoConfigMaps)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingNoConfigMaps)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingNoConfigMaps)),
@@ -309,45 +301,42 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // All Rs targets turned on in settings configmap
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 10))
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "kube-dns", "kube-proxy", "kube-apiserver", "local-csi-driver", "istio-cni", "ztunnel", "dcgm-exporter"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		if controllerLabelValue == "ama-metrics" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 10))
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "kube-dns", "kube-proxy", "kube-apiserver", "local-csi-driver", "istio-cni", "ztunnel", "dcgm-exporter"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingRsTargetsEnabled)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingRsTargetsEnabled)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingRsTargetsEnabled)),
@@ -355,45 +344,42 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // All ds targets turned on in settings configmap
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina", "windows-exporter", "kube-proxy-windows"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		if controllerLabelValue == "ama-metrics" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina", "windows-exporter", "kube-proxy-windows"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingDsTargetsEnabled)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingDsTargetsEnabled)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingDsTargetsEnabled)),
@@ -401,45 +387,42 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // All Rs and ds targets turned on in settings configmap
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 10))
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "kube-dns", "kube-proxy", "kube-apiserver", "local-csi-driver", "istio-cni", "ztunnel", "dcgm-exporter"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina", "windows-exporter", "kube-proxy-windows"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		if controllerLabelValue == "ama-metrics" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 10))
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "kube-dns", "kube-proxy", "kube-apiserver", "local-csi-driver", "istio-cni", "ztunnel", "dcgm-exporter"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina", "windows-exporter", "kube-proxy-windows"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingAllTargetsEnabled)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingAllTargetsEnabled)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingAllTargetsEnabled)),
@@ -447,47 +430,44 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // Only Custom configmap with all actions
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 16))
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics",
-					"job-replace", "job-lowercase", "job-uppercase", "job-keep", "job-drop", "job-keepequal", "job-dropequal",
-					"job-hashmod", "job-labelmap", "job-labeldrop", "job-labelkeep", "local-csi-driver", "dcgm-exporter"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		if controllerLabelValue == "ama-metrics" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 16))
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics",
+				"job-replace", "job-lowercase", "job-uppercase", "job-keep", "job-drop", "job-keepequal", "job-dropequal",
+				"job-hashmod", "job-labelmap", "job-labeldrop", "job-labelkeep", "local-csi-driver", "dcgm-exporter"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingOnlyCustomConfigMapWithAllActions)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingOnlyCustomConfigMapWithAllActions)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingOnlyCustomConfigMapWithAllActions)),
@@ -495,50 +475,47 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // Global settings added, settings configmap def targets and configmap all actions
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 8))
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics",
-					"prometheus_ref_app", "win_prometheus_ref_app", "application_pods", "local-csi-driver", "dcgm-exporter"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		if controllerLabelValue == "ama-metrics" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 8))
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics",
+				"prometheus_ref_app", "win_prometheus_ref_app", "application_pods", "local-csi-driver", "dcgm-exporter"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-			if controllerLabelValue == "ama-metrics" {
-				ext := prometheusConfig.GlobalConfig.ExternalLabels
-				g.Expect(ext.String()).To(Equal("{external_label_1=\"external_label_value\", external_label_123=\"external_label_value\"}"))
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		}
+		if controllerLabelValue == "ama-metrics" {
+			ext := prometheusConfig.GlobalConfig.ExternalLabels
+			Expect(ext.String()).To(Equal("{external_label_1=\"external_label_value\", external_label_123=\"external_label_value\"}"))
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingGlobalSettings)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingGlobalSettings)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingGlobalSettings)),
@@ -546,55 +523,52 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // Global and custom job added in node configmap, settings configmap def targets and configmap all actions
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 16))
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics",
-					"job-replace", "job-lowercase", "job-uppercase", "job-keep", "job-drop", "job-keepequal", "job-dropequal",
-					"job-hashmod", "job-labelmap", "job-labeldrop", "job-labelkeep", "local-csi-driver", "dcgm-exporter"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 8))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium", "node-configmap"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 4))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina", "windows-node-configmap"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		if controllerLabelValue == "ama-metrics" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 16))
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics",
+				"job-replace", "job-lowercase", "job-uppercase", "job-keep", "job-drop", "job-keepequal", "job-dropequal",
+				"job-hashmod", "job-labelmap", "job-labeldrop", "job-labelkeep", "local-csi-driver", "dcgm-exporter"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-			if controllerLabelValue == "ama-metrics-node" {
-				ext := prometheusConfig.GlobalConfig.ExternalLabels
-				g.Expect(ext.String()).To(Equal("{external_label_1=\"external_label_value\", external_label_123=\"external_label_value\"}"))
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 8))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium", "node-configmap"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-			if controllerLabelValue == "ama-metrics-win-node" {
-				ext := prometheusConfig.GlobalConfig.ExternalLabels
-				g.Expect(ext.String()).To(Equal("{external_label_1=\"external_label_value\", external_label_123=\"external_label_value\"}"))
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 4))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina", "windows-node-configmap"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		}
+		if controllerLabelValue == "ama-metrics-node" {
+			ext := prometheusConfig.GlobalConfig.ExternalLabels
+			Expect(ext.String()).To(Equal("{external_label_1=\"external_label_value\", external_label_123=\"external_label_value\"}"))
+		}
+		if controllerLabelValue == "ama-metrics-win-node" {
+			ext := prometheusConfig.GlobalConfig.ExternalLabels
+			Expect(ext.String()).To(Equal("{external_label_1=\"external_label_value\", external_label_123=\"external_label_value\"}"))
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingSettingsNodeConfigMap)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingSettingsNodeConfigMap)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingSettingsNodeConfigMap)),
@@ -602,45 +576,42 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // Errorprone settings configmap, no custom config
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		if controllerLabelValue == "ama-metrics" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingSettingsError)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingSettingsError)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingSettingsError)),
@@ -648,45 +619,42 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // Errorprone custom configmap, def settings targets turned on
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		if controllerLabelValue == "ama-metrics" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingCustomConfigMapError)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingCustomConfigMapError)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingCustomConfigMapError)),
@@ -694,49 +662,46 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // Errorprone global settings, def settings targets turned on, custom configmap all actions
 var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
-				rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
-				linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
-			} else if controllerLabelValue == "ama-metrics-win-node" {
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
-				windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					g.Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
-				}
+		if controllerLabelValue == "ama-metrics" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 5))
+			rsJobs := []string{"acstor-capacity-provisioner", "acstor-metrics-exporter", "kube-state-metrics", "local-csi-driver", "dcgm-exporter"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(rsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-			if controllerLabelValue == "ama-metrics" {
-				ext := prometheusConfig.GlobalConfig.ExternalLabels
-				g.Expect(ext.String()).To(Equal("{}"))
+		} else if controllerLabelValue == "ama-metrics-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 7))
+			linuxDsJobs := []string{"kubelet", "cadvisor", "node", "kappie-basic", "networkobservability-retina", "networkobservability-hubble", "networkobservability-cilium"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(linuxDsJobs).To(ContainElement(scrapeJob.JobName))
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+		} else if controllerLabelValue == "ama-metrics-win-node" {
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 3))
+			windowsDsJobs := []string{"kubelet", "kappie-basic", "networkobservability-retina"}
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				Expect(windowsDsJobs).To(ContainElement(scrapeJob.JobName))
+			}
+		}
+		if controllerLabelValue == "ama-metrics" {
+			ext := prometheusConfig.GlobalConfig.ExternalLabels
+			Expect(ext.String()).To(Equal("{}"))
+		}
+	}),
 	Entry("when called inside ama-metrics replica pod", "kube-system", "rsName", "ama-metrics", "prometheus-collector", true, Label(utils.ConfigProcessingGlobalSettingsError)),
 	Entry("when called inside the ama-metrics-node pod", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", true, Label(utils.ConfigProcessingGlobalSettingsError)),
 	Entry("when checking the ama-metrics-win-node", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", false, Label(utils.ConfigProcessingGlobalSettingsError)),
@@ -744,66 +709,63 @@ var _ = DescribeTable("The Prometheus UI API should return some jobs in config",
 
 // DCGM exporter with custom scrape interval and regex override
 var _ = DescribeTable("The Prometheus UI API should respect dcgm-exporter custom scrape interval and regex overrides",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool, expectedScrapeInterval string, expectedRegexPatterns []string) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool, expectedScrapeInterval string, expectedRegexPatterns []string) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				var dcgmJobConfig *config.ScrapeConfig
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					if scrapeJob.JobName == "dcgm-exporter" {
-						dcgmJobConfig = scrapeJob
-						break
-					}
+		if controllerLabelValue == "ama-metrics" {
+			var dcgmJobConfig *config.ScrapeConfig
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				if scrapeJob.JobName == "dcgm-exporter" {
+					dcgmJobConfig = scrapeJob
+					break
 				}
-				g.Expect(dcgmJobConfig).NotTo(BeNil(), "dcgm-exporter job should be present")
-
-				// Verify custom scrape interval
-				actualScrapeInterval := dcgmJobConfig.ScrapeInterval.String()
-				GinkgoWriter.Printf("[DCGMCustomConfig] Custom scrape interval - expected=%s, actual=%s\n", expectedScrapeInterval, actualScrapeInterval)
-				g.Expect(actualScrapeInterval).To(Equal(expectedScrapeInterval), "dcgm-exporter should use custom scrape interval from configmap")
-
-				// Verify custom metric regex override
-				g.Expect(dcgmJobConfig.MetricRelabelConfigs).NotTo(BeEmpty(), "dcgm-exporter should have metric relabeling")
-
-				// Find the keep action with custom regex
-				foundCustomRegex := false
-				for _, relabelConfig := range dcgmJobConfig.MetricRelabelConfigs {
-					if relabelConfig.Action == "keep" && len(relabelConfig.SourceLabels) > 0 && string(relabelConfig.SourceLabels[0]) == "__name__" {
-						foundCustomRegex = true
-						regex := relabelConfig.Regex.String()
-						GinkgoWriter.Printf("[DCGMCustomConfig] Custom metric regex=%s\n", regex)
-
-						// Verify all expected patterns are in the regex
-						for _, pattern := range expectedRegexPatterns {
-							g.Expect(regex).To(ContainSubstring(pattern), "dcgm-exporter regex should contain custom pattern: %s", pattern)
-						}
-
-						// Verify it still includes the minimal ingestion profile pattern (DCGM_.*)
-						g.Expect(regex).To(ContainSubstring("DCGM_"), "dcgm-exporter regex should still include minimal ingestion profile DCGM_ pattern")
-						break
-					}
-				}
-				g.Expect(foundCustomRegex).To(BeTrue(), "dcgm-exporter should have custom regex pattern in metric relabeling")
-
-				GinkgoWriter.Printf("[DCGMCustomConfig] Custom interval and regex override validated successfully\n")
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+			Expect(dcgmJobConfig).NotTo(BeNil(), "dcgm-exporter job should be present")
+
+			// Verify custom scrape interval
+			actualScrapeInterval := dcgmJobConfig.ScrapeInterval.String()
+			GinkgoWriter.Printf("[DCGMCustomConfig] Custom scrape interval - expected=%s, actual=%s\n", expectedScrapeInterval, actualScrapeInterval)
+			Expect(actualScrapeInterval).To(Equal(expectedScrapeInterval), "dcgm-exporter should use custom scrape interval from configmap")
+
+			// Verify custom metric regex override
+			Expect(dcgmJobConfig.MetricRelabelConfigs).NotTo(BeEmpty(), "dcgm-exporter should have metric relabeling")
+
+			// Find the keep action with custom regex
+			foundCustomRegex := false
+			for _, relabelConfig := range dcgmJobConfig.MetricRelabelConfigs {
+				if relabelConfig.Action == "keep" && len(relabelConfig.SourceLabels) > 0 && string(relabelConfig.SourceLabels[0]) == "__name__" {
+					foundCustomRegex = true
+					regex := relabelConfig.Regex.String()
+					GinkgoWriter.Printf("[DCGMCustomConfig] Custom metric regex=%s\n", regex)
+
+					// Verify all expected patterns are in the regex
+					for _, pattern := range expectedRegexPatterns {
+						Expect(regex).To(ContainSubstring(pattern), "dcgm-exporter regex should contain custom pattern: %s", pattern)
+					}
+
+					// Verify it still includes the minimal ingestion profile pattern (DCGM_.*)
+					Expect(regex).To(ContainSubstring("DCGM_"), "dcgm-exporter regex should still include minimal ingestion profile DCGM_ pattern")
+					break
+				}
+			}
+			Expect(foundCustomRegex).To(BeTrue(), "dcgm-exporter should have custom regex pattern in metric relabeling")
+
+			GinkgoWriter.Printf("[DCGMCustomConfig] Custom interval and regex override validated successfully\n")
+		}
+	}),
 	Entry("when dcgm-exporter has custom 60s interval and specific metric regex",
 		"kube-system", "rsName", "ama-metrics", "prometheus-collector", true, "1m0s",
 		[]string{"DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_MEM_COPY_UTIL", "DCGM_FI_DEV_POWER_USAGE"},
@@ -813,75 +775,72 @@ var _ = DescribeTable("The Prometheus UI API should respect dcgm-exporter custom
 // Controlplane Istio with custom scrape interval and regex override
 // This test requires MESH_MEMBER_METRICS_FQDN to be set in the deployment environment
 var _ = DescribeTable("The Prometheus UI API should respect controlplane-istio custom scrape interval and regex overrides",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool, expectedScrapeInterval string, expectedRegexPatterns []string, notExpectedRegexPatterns []string) {
-		// Poll instead of a fixed sleep; the harness already restarted collectors after applying the fixture.
-		Eventually(func(g Gomega) {
-			var apiResponse utils.APIResponse
-			err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(apiResponse.Data).NotTo(BeNil())
+	pollUntilPasses(func(namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool, expectedScrapeInterval string, expectedRegexPatterns []string, notExpectedRegexPatterns []string) {
+		var apiResponse utils.APIResponse
+		err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(apiResponse.Data).NotTo(BeNil())
 
-			var prometheusConfigResult v1.ConfigResult
-			json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-			g.Expect(prometheusConfigResult).NotTo(BeNil())
-			g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		Expect(prometheusConfigResult).NotTo(BeNil())
+		Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-			prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-			g.Expect(err).NotTo(HaveOccurred())
-			g.Expect(prometheusConfig).NotTo(BeNil())
-			g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(prometheusConfig).NotTo(BeNil())
+		Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-			if controllerLabelValue == "ama-metrics" {
-				// Verify total scrape config count includes controlplane-istio (10 default RS + controlplane-istio)
-				g.Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 11),
-					"should have 11 scrape configs (10 default RS + controlplane-istio)")
+		if controllerLabelValue == "ama-metrics" {
+			// Verify total scrape config count includes controlplane-istio (10 default RS + controlplane-istio)
+			Expect(len(prometheusConfig.ScrapeConfigs)).To(BeNumerically("==", 11),
+				"should have 11 scrape configs (10 default RS + controlplane-istio)")
 
-				var controlplaneIstioJobConfig *config.ScrapeConfig
-				for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-					if scrapeJob.JobName == "controlplane-istio" {
-						controlplaneIstioJobConfig = scrapeJob
-						break
-					}
+			var controlplaneIstioJobConfig *config.ScrapeConfig
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				if scrapeJob.JobName == "controlplane-istio" {
+					controlplaneIstioJobConfig = scrapeJob
+					break
 				}
-				g.Expect(controlplaneIstioJobConfig).NotTo(BeNil(), "controlplane-istio job should be present")
-
-				// Verify custom scrape interval
-				actualScrapeInterval := controlplaneIstioJobConfig.ScrapeInterval.String()
-				GinkgoWriter.Printf("[ControlplaneIstioCustomConfig] Custom scrape interval - expected=%s, actual=%s\n", expectedScrapeInterval, actualScrapeInterval)
-				g.Expect(actualScrapeInterval).To(Equal(expectedScrapeInterval), "controlplane-istio should use custom scrape interval from configmap")
-
-				// Verify custom metric regex override
-				g.Expect(controlplaneIstioJobConfig.MetricRelabelConfigs).NotTo(BeEmpty(), "controlplane-istio should have metric relabeling")
-
-				// Find the keep action with custom regex
-				foundCustomRegex := false
-				for _, relabelConfig := range controlplaneIstioJobConfig.MetricRelabelConfigs {
-					if relabelConfig.Action == "keep" && len(relabelConfig.SourceLabels) > 0 && string(relabelConfig.SourceLabels[0]) == "__name__" {
-						foundCustomRegex = true
-						regex := relabelConfig.Regex.String()
-						GinkgoWriter.Printf("[ControlplaneIstioCustomConfig] Custom metric regex=%s\n", regex)
-
-						// Verify all expected patterns are in the regex
-						for _, pattern := range expectedRegexPatterns {
-							g.Expect(regex).To(ContainSubstring(pattern), "controlplane-istio regex should contain custom pattern: %s", pattern)
-						}
-
-						// Verify it still includes the minimal ingestion profile patterns
-						g.Expect(regex).To(ContainSubstring("pilot_xds_pushes"), "controlplane-istio regex should still include minimal ingestion profile pilot_xds_pushes pattern")
-
-						// Verify unconfigured patterns are NOT in the regex (negative test)
-						for _, pattern := range notExpectedRegexPatterns {
-							g.Expect(regex).NotTo(ContainSubstring(pattern), "controlplane-istio regex should NOT contain unconfigured pattern: %s", pattern)
-						}
-						break
-					}
-				}
-				g.Expect(foundCustomRegex).To(BeTrue(), "controlplane-istio should have custom regex pattern in metric relabeling")
-
-				GinkgoWriter.Printf("[ControlplaneIstioCustomConfig] Custom interval and regex override validated successfully\n")
 			}
-		}, 5*time.Minute, 10*time.Second).Should(Succeed())
-	},
+			Expect(controlplaneIstioJobConfig).NotTo(BeNil(), "controlplane-istio job should be present")
+
+			// Verify custom scrape interval
+			actualScrapeInterval := controlplaneIstioJobConfig.ScrapeInterval.String()
+			GinkgoWriter.Printf("[ControlplaneIstioCustomConfig] Custom scrape interval - expected=%s, actual=%s\n", expectedScrapeInterval, actualScrapeInterval)
+			Expect(actualScrapeInterval).To(Equal(expectedScrapeInterval), "controlplane-istio should use custom scrape interval from configmap")
+
+			// Verify custom metric regex override
+			Expect(controlplaneIstioJobConfig.MetricRelabelConfigs).NotTo(BeEmpty(), "controlplane-istio should have metric relabeling")
+
+			// Find the keep action with custom regex
+			foundCustomRegex := false
+			for _, relabelConfig := range controlplaneIstioJobConfig.MetricRelabelConfigs {
+				if relabelConfig.Action == "keep" && len(relabelConfig.SourceLabels) > 0 && string(relabelConfig.SourceLabels[0]) == "__name__" {
+					foundCustomRegex = true
+					regex := relabelConfig.Regex.String()
+					GinkgoWriter.Printf("[ControlplaneIstioCustomConfig] Custom metric regex=%s\n", regex)
+
+					// Verify all expected patterns are in the regex
+					for _, pattern := range expectedRegexPatterns {
+						Expect(regex).To(ContainSubstring(pattern), "controlplane-istio regex should contain custom pattern: %s", pattern)
+					}
+
+					// Verify it still includes the minimal ingestion profile patterns
+					Expect(regex).To(ContainSubstring("pilot_xds_pushes"), "controlplane-istio regex should still include minimal ingestion profile pilot_xds_pushes pattern")
+
+					// Verify unconfigured patterns are NOT in the regex (negative test)
+					for _, pattern := range notExpectedRegexPatterns {
+						Expect(regex).NotTo(ContainSubstring(pattern), "controlplane-istio regex should NOT contain unconfigured pattern: %s", pattern)
+					}
+					break
+				}
+			}
+			Expect(foundCustomRegex).To(BeTrue(), "controlplane-istio should have custom regex pattern in metric relabeling")
+
+			GinkgoWriter.Printf("[ControlplaneIstioCustomConfig] Custom interval and regex override validated successfully\n")
+		}
+	}),
 	Entry("when controlplane-istio has custom 60s interval and specific metric regex",
 		"kube-system", "rsName", "ama-metrics", "prometheus-collector", true, "1m",
 		[]string{"pilot_xds_pushes", "pilot_xds_push_context_errors", "pilot_conflict_inbound_listener"},
@@ -1404,30 +1363,19 @@ var _ = Describe("Customer ConfigMap annotation selection",
 					g.Expect(string(pod.Status.Phase)).To(Equal("Running"), ns)
 					g.Expect(pod.Status.PodIP).NotTo(BeEmpty(), ns)
 				}
-				responses, err := utils.QueryCollectorPromUI("/api/v1/targets")
+				targets, err := utils.TransitionTargets()
 				g.Expect(err).NotTo(HaveOccurred())
 				included, excluded := false, false
-				for _, response := range responses {
-					var result struct {
-						ActiveTargets []struct {
-							ScrapePool string            `json:"scrapePool"`
-							Labels     map[string]string `json:"labels"`
-							Health     string            `json:"health"`
-							LastScrape time.Time         `json:"lastScrape"`
-						} `json:"activeTargets"`
+				for _, target := range targets {
+					if target.ScrapePool != "kubernetes-pods" || target.Labels["kubernetes_pod_name"] != "annotation-target" {
+						continue
 					}
-					g.Expect(json.Unmarshal(response.Data, &result)).To(Succeed())
-					for _, target := range result.ActiveTargets {
-						if target.ScrapePool != "kubernetes-pods" || target.Labels["kubernetes_pod_name"] != "annotation-target" {
-							continue
-						}
-						switch target.Labels["kubernetes_namespace"] {
-						case includedNamespace:
-							included = included || target.Health == "up"
-							g.Expect(target.LastScrape).To(BeTemporally(">", time.Now().Add(-5*time.Minute)))
-						case excludedNamespace:
-							excluded = true
-						}
+					switch target.Labels["kubernetes_namespace"] {
+					case includedNamespace:
+						included = included || target.Health == "up"
+						g.Expect(target.LastScrape).To(BeTemporally(">", time.Now().Add(-5*time.Minute)))
+					case excludedNamespace:
+						excluded = true
 					}
 				}
 				g.Expect(included).To(BeTrue(), "included annotation target must be discovered and healthy")
@@ -1572,7 +1520,7 @@ var _ = Describe("Monitor secret namespace enforcement", func() {
 				allowed = append(allowed, createMonitor(resource, namespace, map[string]interface{}{"port": "ba-metrics"}))
 			}
 			expectMonitorJobs(allowed, nil)
-			Eventually(func() error { return monitorTransitionState(secretJobs, "synthetic-user", false) },
+			Eventually(func() error { return monitorTransitionState(secretJobs, "synthetic-user") },
 				5*time.Minute, 15*time.Second).Should(Succeed())
 			instance, err := utils.AllocatorInstance()
 			Expect(err).NotTo(HaveOccurred())
@@ -1588,7 +1536,7 @@ var _ = Describe("Monitor secret namespace enforcement", func() {
 				if current != instance {
 					return fmt.Errorf("target allocator restarted during watch observation")
 				}
-				return monitorTransitionState(secretJobs, "synthetic-user", false)
+				return monitorTransitionState(secretJobs, "synthetic-user")
 			}, 5*time.Minute, 15*time.Second).Should(Succeed())
 
 			utils.RestoreSettingsAfterTransition()
@@ -1604,7 +1552,7 @@ var _ = Describe("Monitor secret namespace enforcement", func() {
 				if current == instance {
 					return fmt.Errorf("target allocator has not reloaded the allowlist")
 				}
-				return monitorTransitionState(secretJobs, "synthetic-rotated", false)
+				return monitorTransitionState(secretJobs, "synthetic-rotated")
 			}, 8*time.Minute, 15*time.Second).Should(Succeed())
 			instance, err = utils.AllocatorInstance()
 			Expect(err).NotTo(HaveOccurred())
@@ -1622,7 +1570,7 @@ var _ = Describe("Monitor secret namespace enforcement", func() {
 				if current != instance {
 					return fmt.Errorf("target allocator restarted during positive watch control")
 				}
-				return monitorTransitionState(secretJobs, "synthetic-allowed", false)
+				return monitorTransitionState(secretJobs, "synthetic-allowed")
 			}, 5*time.Minute, 15*time.Second).Should(Succeed())
 		})
 })
@@ -1749,7 +1697,7 @@ var _ = Describe("Credential reload and allowlist transitions, not valid-passwor
 				utils.WaitForCollectorsSettled(time.Time{})
 				started, restarts := time.Now(), utils.CollectorRestarts()
 				Eventually(func() error {
-					return monitorTransitionState(jobs, "deliberately-invalid-test-user", false)
+					return monitorTransitionState(jobs, "deliberately-invalid-test-user")
 				},
 					8*time.Minute, 15*time.Second).Should(Succeed())
 				Eventually(func() error {
@@ -1782,11 +1730,11 @@ var _ = Describe("Credential reload and allowlist transitions, not valid-passwor
 						if current == instance {
 							return fmt.Errorf("target allocator has not reloaded the settings")
 						}
-						return monitorTransitionState(jobs, "admin", false)
+						return monitorTransitionState(jobs, "admin")
 					}, 8*time.Minute, 15*time.Second).Should(Succeed())
 					utils.WaitForCollectorsSettled(settingsStarted)
 					// No readinessProbe: the Prometheus UI starts ~40s after the container is "ready".
-					Eventually(func() error { return monitorTransitionState(jobs, "admin", false) }, 3*time.Minute, 10*time.Second).Should(Succeed())
+					Eventually(func() error { return monitorTransitionState(jobs, "admin") }, 3*time.Minute, 10*time.Second).Should(Succeed())
 					instance, err = utils.AllocatorInstance()
 					Expect(err).NotTo(HaveOccurred())
 					utils.ReplaceAuthSecret(map[string][]byte{"username": []byte("deliberately-invalid-test-user"), "password": []byte("pwd")})
@@ -1799,7 +1747,7 @@ var _ = Describe("Credential reload and allowlist transitions, not valid-passwor
 						if current != instance {
 							return fmt.Errorf("target allocator restarted during watch observation")
 						}
-						return monitorTransitionState(jobs, "admin", false)
+						return monitorTransitionState(jobs, "admin")
 					}, 5*time.Minute, 15*time.Second).Should(Succeed())
 					for _, job := range metrics {
 						utils.ExpectTransitionMetric(api, "my_metric", job, cluster, "", started)
@@ -1813,7 +1761,7 @@ var _ = Describe("Credential reload and allowlist transitions, not valid-passwor
 						if current == instance {
 							return fmt.Errorf("target allocator has not restored the allowlist")
 						}
-						return monitorTransitionState(jobs, "deliberately-invalid-test-user", false)
+						return monitorTransitionState(jobs, "deliberately-invalid-test-user")
 					}, 8*time.Minute, 15*time.Second).Should(Succeed())
 					Eventually(utils.AllocatorSecretWatchReady, 5*time.Minute, 15*time.Second).Should(Succeed())
 					expectAuthRecovered(api, cluster, jobs, metrics, utils.RecoverAuthSecret())

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -17,7 +18,18 @@ import (
 	"prometheus-collector/otelcollector/test/utils"
 )
 
-func monitorTransitionState(jobs []string, username string, absent bool) error {
+// pollUntilPasses retries a DescribeTable body until its assertions pass; the harness has already restarted collectors.
+func pollUntilPasses(body any) any {
+	fn := reflect.ValueOf(body)
+	return reflect.MakeFunc(fn.Type(), func(args []reflect.Value) []reflect.Value {
+		Eventually(func() error {
+			return InterceptGomegaFailure(func() { fn.Call(args) })
+		}, 5*time.Minute, 10*time.Second).Should(Succeed())
+		return nil
+	}).Interface()
+}
+
+func collectorScrapeConfigs(check func([]*config.ScrapeConfig) error) error {
 	responses, err := utils.QueryCollectorPromUI("/api/v1/status/config")
 	if err != nil {
 		return err
@@ -31,31 +43,32 @@ func monitorTransitionState(jobs []string, username string, absent bool) error {
 		if err != nil {
 			return err
 		}
-		if err := validateMonitorTransitionState(configs, jobs, username, absent); err != nil {
+		if err := check(configs); err != nil {
 			return fmt.Errorf("pod %s: %w", response.PodName, err)
 		}
 	}
 	return nil
 }
 
-func validateMonitorTransitionState(configs []*config.ScrapeConfig, jobs []string, username string, absent bool) error {
-	for _, expected := range jobs {
-		found := false
-		for _, job := range configs {
-			if job.JobName != expected {
-				continue
+func monitorTransitionState(jobs []string, username string) error {
+	return collectorScrapeConfigs(func(configs []*config.ScrapeConfig) error {
+		for _, expected := range jobs {
+			found := false
+			for _, job := range configs {
+				if job.JobName != expected {
+					continue
+				}
+				found = true
+				if job.HTTPClientConfig.BasicAuth == nil || job.HTTPClientConfig.BasicAuth.Username != username {
+					return fmt.Errorf("unexpected dummy username for %s", expected)
+				}
 			}
-			found = true
-			if !absent && (job.HTTPClientConfig.BasicAuth == nil ||
-				job.HTTPClientConfig.BasicAuth.Username != username) {
-				return fmt.Errorf("unexpected dummy username for %s", expected)
+			if !found {
+				return fmt.Errorf("missing expected monitor job %s", expected)
 			}
 		}
-		if found == absent {
-			return fmt.Errorf("%s presence=%t, expected absence=%t", expected, found, absent)
-		}
-	}
-	return nil
+		return nil
+	})
 }
 
 type annotationExpectation struct {
@@ -63,81 +76,33 @@ type annotationExpectation struct {
 	Namespaces []string
 }
 
-func validateAnnotationConfig(jobs []*config.ScrapeConfig, expression string) error {
-	for _, job := range jobs {
-		if job.JobName != "kubernetes-pods" {
-			continue
-		}
-		if expression == "" {
-			return fmt.Errorf("removed annotation job remains configured")
-		}
-		for _, rule := range job.RelabelConfigs {
-			if rule.Action == "keep" && len(rule.SourceLabels) == 1 &&
-				rule.SourceLabels[0] == "__meta_kubernetes_namespace" && rule.Regex.String() == expression {
-				return nil
-			}
-		}
-		return fmt.Errorf("annotation namespace selector has not converged")
-	}
-	if expression != "" {
-		return fmt.Errorf("admitted annotation job missing from config")
-	}
-	return nil
-}
-
-func validateMonitorJobs(jobs, allowed, denied []string) error {
-	found := func(prefix string) bool {
-		for _, job := range jobs {
-			if strings.HasPrefix(job, prefix+"/") {
-				return true
-			}
-		}
-		return false
-	}
-	for _, prefix := range allowed {
-		if !found(prefix) {
-			return fmt.Errorf("allowed control %s was not reconciled", prefix)
-		}
-	}
-	for _, prefix := range denied {
-		if found(prefix) {
-			return fmt.Errorf("disallowed monitor %s was generated", prefix)
-		}
-	}
-	return nil
-}
-
 func expectMonitorJobs(allowed, denied []string) {
 	check := func() error {
-		responses, err := utils.QueryCollectorPromUI("/api/v1/status/config")
-		if err != nil {
-			return err
-		}
-		for _, response := range responses {
-			var data promv1.ConfigResult
-			if err := json.Unmarshal(response.Data, &data); err != nil {
-				return err
+		return collectorScrapeConfigs(func(configs []*config.ScrapeConfig) error {
+			found := func(prefix string) bool {
+				return slices.ContainsFunc(configs, func(job *config.ScrapeConfig) bool {
+					return strings.HasPrefix(job.JobName, prefix+"/")
+				})
 			}
-			configs, err := utils.ParseScrapeJobs[*config.ScrapeConfig](data.YAML)
-			if err != nil {
-				return err
+			for _, prefix := range allowed {
+				if !found(prefix) {
+					return fmt.Errorf("allowed control %s was not reconciled", prefix)
+				}
 			}
-			jobs := make([]string, 0, len(configs))
-			for _, job := range configs {
-				jobs = append(jobs, job.JobName)
+			for _, prefix := range denied {
+				if found(prefix) {
+					return fmt.Errorf("disallowed monitor %s was generated", prefix)
+				}
 			}
-			if err := validateMonitorJobs(jobs, allowed, denied); err != nil {
-				return fmt.Errorf("pod %s: %w", response.PodName, err)
-			}
-		}
-		return nil
+			return nil
+		})
 	}
 	Eventually(check, 5*time.Minute, 15*time.Second).Should(Succeed())
 	Consistently(check, time.Minute, 15*time.Second).Should(Succeed())
 }
 
 func expectAuthRecovered(api promv1.API, cluster string, jobs, metrics []string, after time.Time) {
-	Eventually(func() error { return monitorTransitionState(jobs, "admin", false) },
+	Eventually(func() error { return monitorTransitionState(jobs, "admin") },
 		8*time.Minute, 15*time.Second).Should(Succeed())
 	Eventually(func() error {
 		targets, err := utils.TransitionTargets()
@@ -149,22 +114,6 @@ func expectAuthRecovered(api promv1.API, cluster string, jobs, metrics []string,
 	for _, job := range metrics {
 		utils.ExpectTransitionMetric(api, "my_metric", job, cluster, "", after)
 	}
-}
-
-func validateAnnotationControl(pod *corev1.Pod, annotated bool) error {
-	ready := false
-	for _, condition := range pod.Status.Conditions {
-		ready = ready || (condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue)
-	}
-	if pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" || !ready {
-		return fmt.Errorf("annotation control %s/%s is not ready", pod.Namespace, pod.Name)
-	}
-	scrape, exists := pod.Annotations["prometheus.io/scrape"]
-	if (!annotated && exists) || (annotated && (scrape != "true" ||
-		pod.Annotations["prometheus.io/port"] != "2112" || pod.Annotations["prometheus.io/path"] != "/metrics")) {
-		return fmt.Errorf("annotation control %s/%s has unexpected scrape annotations", pod.Namespace, pod.Name)
-	}
-	return nil
 }
 
 func expectAnnotationNamespaces(api promv1.API, cluster string, expected annotationExpectation, after time.Time) {
@@ -183,26 +132,41 @@ func expectAnnotationNamespaces(api promv1.API, cluster string, expected annotat
 			if err != nil {
 				return fmt.Errorf("annotation control %s/%s: %w", namespace, control.name, err)
 			}
-			if err := validateAnnotationControl(pod, control.annotated); err != nil {
-				return err
+			ready := false
+			for _, condition := range pod.Status.Conditions {
+				ready = ready || (condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue)
+			}
+			if pod.Status.Phase != corev1.PodRunning || pod.Status.PodIP == "" || !ready {
+				return fmt.Errorf("annotation control %s/%s is not ready", pod.Namespace, pod.Name)
+			}
+			scrape, exists := pod.Annotations["prometheus.io/scrape"]
+			if (!control.annotated && exists) || (control.annotated && (scrape != "true" ||
+				pod.Annotations["prometheus.io/port"] != "2112" || pod.Annotations["prometheus.io/path"] != "/metrics")) {
+				return fmt.Errorf("annotation control %s/%s has unexpected scrape annotations", pod.Namespace, pod.Name)
 			}
 		}
-		responses, err := utils.QueryCollectorPromUI("/api/v1/status/config")
-		if err != nil {
+		if err := collectorScrapeConfigs(func(jobs []*config.ScrapeConfig) error {
+			for _, job := range jobs {
+				if job.JobName != "kubernetes-pods" {
+					continue
+				}
+				if expected.Regex == "" {
+					return fmt.Errorf("removed annotation job remains configured")
+				}
+				for _, rule := range job.RelabelConfigs {
+					if rule.Action == "keep" && len(rule.SourceLabels) == 1 &&
+						rule.SourceLabels[0] == "__meta_kubernetes_namespace" && rule.Regex.String() == expected.Regex {
+						return nil
+					}
+				}
+				return fmt.Errorf("annotation namespace selector has not converged")
+			}
+			if expected.Regex != "" {
+				return fmt.Errorf("admitted annotation job missing from config")
+			}
+			return nil
+		}); err != nil {
 			return err
-		}
-		for _, response := range responses {
-			var data promv1.ConfigResult
-			if err := json.Unmarshal(response.Data, &data); err != nil {
-				return err
-			}
-			jobs, err := utils.ParseScrapeJobs[*config.ScrapeConfig](data.YAML)
-			if err != nil {
-				return err
-			}
-			if err := validateAnnotationConfig(jobs, expected.Regex); err != nil {
-				return err
-			}
 		}
 		targets, err := utils.TransitionTargets()
 		if err != nil {
@@ -213,36 +177,21 @@ func expectAnnotationNamespaces(api promv1.API, cluster string, expected annotat
 	Eventually(checkTargets, 8*time.Minute, 15*time.Second).Should(Succeed())
 	after = time.Now()
 	AddReportEntry("annotation-observation-start", after.UTC().Format(time.RFC3339Nano))
-	check := func() error {
-		if err := checkTargets(); err != nil {
-			return err
-		}
+	check := func(g Gomega) {
+		g.Expect(checkTargets()).To(Succeed())
 		for _, namespace := range []string{utils.ScenarioNamespace("ama-settings-included"),
 			utils.ScenarioNamespace("ama-settings-excluded"), utils.ScenarioNamespace("ama-settings-included-similar")} {
 			selector := fmt.Sprintf("weather_temperature{job=%q,cluster=%q,kubernetes_namespace=%q,kubernetes_pod_name=%q}",
 				"kubernetes-pods", cluster, namespace, "annotation-target")
-			samples, err := utils.FreshTransitionSamples(api, selector, after)
-			if err != nil {
-				return err
-			}
+			samples := utils.FreshSamples(g, api, selector, after)
 			if slices.Contains(expected.Namespaces, namespace) {
-				if err := utils.ValidateMetricSamples(samples, "weather_temperature", "kubernetes-pods", cluster, time.Now(), false); err != nil {
-					return err
-				}
-			} else if len(samples) != 0 {
-				return fmt.Errorf("excluded annotation namespace %s still ingests new samples", namespace)
+				g.Expect(utils.ValidateMetricSamples(samples, "weather_temperature", "kubernetes-pods", cluster, time.Now(), false)).To(Succeed())
+			} else {
+				g.Expect(samples).To(BeEmpty(), "excluded annotation namespace %s still ingests new samples", namespace)
 			}
 		}
-		samples, err := utils.FreshTransitionSamples(api,
-			fmt.Sprintf("weather_temperature{job=%q,cluster=%q,kubernetes_pod_name=%q}",
-				"kubernetes-pods", cluster, "unannotated-target"), after)
-		if err != nil {
-			return err
-		}
-		if len(samples) != 0 {
-			return fmt.Errorf("unannotated negative control ingests new samples")
-		}
-		return nil
+		g.Expect(utils.FreshSamples(g, api, fmt.Sprintf("weather_temperature{job=%q,cluster=%q,kubernetes_pod_name=%q}",
+			"kubernetes-pods", cluster, "unannotated-target"), after)).To(BeEmpty(), "unannotated negative control ingests new samples")
 	}
 	Eventually(check, 8*time.Minute, 15*time.Second).Should(Succeed())
 	Consistently(check, time.Minute, 15*time.Second).Should(Succeed())

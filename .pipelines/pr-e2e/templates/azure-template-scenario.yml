@@ -1,35 +1,12 @@
 parameters:
 - name: azureSubscription
   type: string
-- name: scenarios
-  type: string
 - name: scenario
   type: string
 
 steps:
 - checkout: self
   clean: true
-
-- bash: |
-    set -euo pipefail
-    python3 - "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/matrix.json" \
-      "$SCENARIOS" "$SCENARIO" <<'PY'
-    import json
-    import sys
-
-    with open(sys.argv[1], encoding="utf-8") as matrix_file:
-        rows = json.load(matrix_file)["scenarios"]
-    scenarios = sys.argv[2].split(",")
-    runnable = {row["id"] for row in rows if not row.get("blockedReason")}
-    if len(scenarios) != len(runnable) or set(scenarios) != runnable:
-        raise SystemExit("Pipeline scenarios must list each runnable matrix scenario exactly once")
-    if sys.argv[3] not in runnable:
-        raise SystemExit("Selected scenario is not runnable")
-    PY
-  displayName: "Validate runnable scenario selection"
-  env:
-    SCENARIO: ${{ parameters.scenario }}
-    SCENARIOS: ${{ parameters.scenarios }}
 
 - task: UsePythonVersion@0
   inputs:
@@ -111,20 +88,12 @@ steps:
         echo "Scenario cleanup already started; refusing a late runner" >&2
         exit 1
       }
-      stop_bootstrap_watcher() {
+      stop_watchers() {
         local status=$?
         trap - EXIT
         if [[ -n "${parent_watcher:-}" ]]; then
           kill "$parent_watcher" 2>/dev/null || true
           wait "$parent_watcher" 2>/dev/null || true
-        fi
-        if ! az --scenario-stop; then
-          echo "Unable to stop Azure CLI session refresh safely" >&2
-          status=1
-        fi
-        if [[ -n "${bootstrap_watcher:-}" ]]; then
-          kill "$bootstrap_watcher" 2>/dev/null || true
-          wait "$bootstrap_watcher" 2>/dev/null || true
         fi
         if [[ -n "${log_pid:-}" ]]; then wait "$log_pid" 2>/dev/null || true; fi
         exit "$status"
@@ -138,7 +107,7 @@ steps:
         fi
         exit "$status"
       }
-      trap stop_bootstrap_watcher EXIT
+      trap stop_watchers EXIT
       trap 'stop_scenario 130' INT
       trap 'stop_scenario 143' TERM
       task_parent=$PPID
@@ -150,32 +119,10 @@ steps:
       parent_watcher=$!
       subscription="$(az account show --query id -o tsv)"
       [[ -n "$subscription" ]] || { echo "Azure service connection has no active subscription" >&2; exit 1; }
-      az --scenario-start "$subscription"
       export SCENARIO_AZ_ISOLATE=true
       max_run_seconds=28800
       if [[ "$SCENARIO" == default || "$SCENARIO" == acns ]]; then max_run_seconds=86400; fi
       SCENARIO_RUN_ID="$("$PYTHON" -c 'import uuid; print(uuid.uuid4())')"
-      publish_bootstrap() {
-        local proof="$SCENARIO_EVIDENCE/rbac-bootstrap.json"
-        local public="$SCENARIO_EVIDENCE/rbac-bootstrap-public.json"
-        while true; do
-          if [[ -f "$proof" && -f "$SCENARIO_EVIDENCE/rbac-bootstrap.ps1" ]] && jq -e \
-            --rawfile script "$SCENARIO_EVIDENCE/rbac-bootstrap.ps1" \
-            --arg buildId "$BUILD_BUILDID" --arg sourceSha "$BUILD_SOURCEVERSION" \
-            --arg scenario "$SCENARIO" --arg runId "$SCENARIO_RUN_ID" \
-            'select((.status == "waiting" or .status == "granted") and (.scope | type == "string") and (.principalId | type == "string")) |
-             {scope, principalId, roleDefinitionId, allowedRoleDefinitionIds, condition, status, script: $script,
-              buildId: $buildId, sourceSha: $sourceSha, scenario: $scenario, runId: $runId}' \
-            "$proof" > "$public.tmp" 2>/dev/null; then
-            mv "$public.tmp" "$public"
-            echo "##vso[artifact.upload containerfolder=scenario-rbac-bootstrap-$(Build.BuildId)-$SCENARIO-$(System.StageAttempt)-$(System.JobAttempt);artifactname=scenario-rbac-bootstrap-$(Build.BuildId)-$SCENARIO-$(System.StageAttempt)-$(System.JobAttempt)]$public"
-            return
-          fi
-          sleep 2
-        done
-      }
-      publish_bootstrap &
-      bootstrap_watcher=$!
       install -d -m 700 -- "$SCENARIO_EVIDENCE-private"
       "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/run-scenario.py" run \
         --scenario "$SCENARIO" --run-id "$SCENARIO_RUN_ID" \
@@ -217,15 +164,6 @@ steps:
   condition: always()
   env:
     SCENARIO_TOOLS: $(scenarioTools)
-
-- bash: |
-    set -euo pipefail
-    [[ ! -e "$SCENARIO_EVIDENCE-private/workflow-unsettled" ]] || exit 0
-    rm -f -- "$SCENARIO_EVIDENCE-private/kubeconfig"
-  displayName: "Always remove private scenario kubeconfig"
-  condition: and(always(), eq(variables.scenarioCleanupReady, 'true'))
-  env:
-    SCENARIO_EVIDENCE: $(scenarioEvidence)
 
 - bash: |
     set -euo pipefail

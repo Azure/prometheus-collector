@@ -5,7 +5,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -114,7 +113,7 @@ def run_private_trivy_scan(command, environment):
         return result.returncode, raw_result
 
 
-def scan(image, platform, output, database_from=None):
+def scan(image, platform, output, cache, skip_db_update=False):
     if not re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image):
         raise ValueError("An immutable child image digest is required")
     if platform not in ("linux/amd64", "linux/arm64"):
@@ -132,19 +131,14 @@ def scan(image, platform, output, database_from=None):
         if not key.upper().startswith("TRIVY_") or key.upper() in database_repositories
     }
     command = [
-        "trivy", "--config", str(config), "--cache-dir", str(output / "cache"),
+        "trivy", "--config", str(config), "--cache-dir", str(cache),
         "image", "--image-src", "remote", "--platform", platform,
         "--scanners", "vuln,secret", "--list-all-pkgs", "--ignorefile", str(ignore),
         "--ignore-unfixed", "--severity", ",".join(SEVERITIES),
         "--format", "json", "--exit-code", "0", "--no-progress",
         "--timeout", "20m", "--output", str(trivy / "result.json"), image,
     ]
-    if database_from is not None:
-        prior = json.loads((database_from / "trivy" / "metadata.json").read_text(encoding="utf-8-sig"))
-        database = database_from / "cache" / "db"
-        if hashlib.sha256((database / "trivy.db").read_bytes()).hexdigest() != prior["dbSha256"]:
-            raise ValueError("Baseline database snapshot hash mismatch")
-        shutil.copytree(database, output / "cache" / "db")
+    if skip_db_update:
         command.insert(-1, "--skip-db-update")
     started = datetime.now(timezone.utc).isoformat()
     exit_code, raw_result = run_private_trivy_scan(command, environment)
@@ -206,12 +200,12 @@ def scan(image, platform, output, database_from=None):
         if not sanitized:
             result_path.unlink(missing_ok=True)
     version = subprocess.run(
-        ["trivy", "--cache-dir", str(output / "cache"), "--version", "--format", "json"],
+        ["trivy", "--cache-dir", str(cache), "--version", "--format", "json"],
         env=environment, capture_output=True, text=True, check=True,
     )
     details = json.loads(version.stdout)
     metadata.update(version=details["Version"], dbUpdatedAt=details["VulnerabilityDB"]["UpdatedAt"])
-    metadata["dbSha256"] = hashlib.sha256((output / "cache" / "db" / "trivy.db").read_bytes()).hexdigest()
+    metadata["dbSha256"] = hashlib.sha256((cache / "db" / "trivy.db").read_bytes()).hexdigest()
     metadata["configuration"] = {
         "scanners": ["vuln", "secret"], "listAllPkgs": True,
         "ignoreUnfixed": True, "severity": list(SEVERITIES),
@@ -226,25 +220,14 @@ def scan(image, platform, output, database_from=None):
     return data
 
 
-def scan_published_image(image, platform, output):
-    prefix = "containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector/images@"
-    if not image.startswith(prefix) or not re.fullmatch(r"sha256:[0-9a-f]{64}", image.removeprefix(prefix)):
-        raise ValueError("Expected this pipeline's immutable CI/dev image digest")
-    candidates = [entry for entry in resolve_tag("collector", image.removeprefix(prefix))
+def linux_child(manifest_digest, platform="linux/amd64"):
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", manifest_digest):
+        raise ValueError("Expected this pipeline's immutable collector manifest digest")
+    candidates = [entry for entry in resolve_tag("collector", manifest_digest)
                   if entry["os"] + "/" + entry["arch"] == platform]
     if len(candidates) != 1:
         raise ValueError(f"Expected exactly one {platform} collector child")
-    output.mkdir(parents=True, exist_ok=False)
-    work = output / "scan-work"
-    scan(candidates[0]["ref"], platform, work)
-    subprocess.run(
-        ["trivy", "convert", "--format", "table", str(work / "trivy" / "result.json")],
-        check=True,
-    )
-    shutil.move(work / "trivy", output / "trivy")
-    (output / "cache").mkdir()
-    shutil.move(work / "cache" / "db", output / "cache" / "db")
-    shutil.rmtree(work)
+    return candidates[0]["ref"]
 
 
 DEFERRED_TARGETS = frozenset({
@@ -252,10 +235,6 @@ DEFERRED_TARGETS = frozenset({
     "opt/microsoft/otelcollector/prometheusui",
     "opt/promconfigvalidator",
 })
-
-
-class StaleScanError(ValueError):
-    pass
 
 
 def load(directory, now, *, binary_targets=False):
@@ -334,7 +313,7 @@ def load(directory, now, *, binary_targets=False):
     if any(timestamp > now + timedelta(minutes=5) for timestamp in timestamps):
         raise ValueError("Future database or scan timestamp")
     if min(timestamps) < now - timedelta(hours=24):
-        raise StaleScanError("Stale database or scan")
+        raise ValueError("Stale database or scan")
     return metadata, data, findings
 
 
@@ -394,31 +373,20 @@ def compare(baseline, candidate, now=None):
     }
 
 
-def run_comparison(baseline, platform, output, producer_scan):
+def run_comparison(baseline, candidate_manifest_digest, platform, output):
     if not re.fullmatch(
             r"mcr\.microsoft\.com/azuremonitor/containerinsights/(?:ciprod|cidev)/prometheus-collector/images@sha256:[0-9a-f]{64}",
             baseline):
         raise ValueError("Expected an immutable released ama-metrics baseline child")
     if platform != "linux/amd64":
-        raise ValueError("The build artifact covers the Linux amd64 collector only")
+        raise ValueError("The comparison covers the Linux amd64 collector only")
+    candidate = linux_child(candidate_manifest_digest, platform)
     output.mkdir(parents=True, exist_ok=False)
-    producer_metadata = json.loads((producer_scan / "trivy" / "metadata.json").read_text(encoding="utf-8-sig"))
-    image = producer_metadata["requestedRef"]
-    if producer_metadata["platform"] != platform:
-        raise ValueError("Producer scan does not cover the selected candidate platform")
-    candidate_scan = output / "candidate"
-    try:
-        load(producer_scan, datetime.now(timezone.utc))
-    except StaleScanError:
-        print("Build Trivy evidence expired; rescanning the same image with a fresh DB.", flush=True)
-        scan(image, platform, candidate_scan)
-        metadata, _, _ = load(candidate_scan, datetime.now(timezone.utc))
-        if metadata["version"] != producer_metadata["version"]:
-            raise ValueError("Refreshed Trivy version does not match producer scan")
-    else:
-        shutil.copytree(producer_scan, candidate_scan)
-    scan(baseline, platform, output / "baseline", candidate_scan)
-    result = compare(output / "baseline", candidate_scan)
+    with TemporaryDirectory(prefix="trivy-cache-") as cache:
+        # Both scans share one cache so the baseline reuses the candidate's DB.
+        scan(candidate, platform, output / "candidate", Path(cache))
+        scan(baseline, platform, output / "baseline", Path(cache), skip_db_update=True)
+    result = compare(output / "baseline", output / "candidate")
     with (output / "comparison.json").open("x", encoding="utf-8") as file:
         json.dump(result, file, indent=2)
         file.write("\n")
@@ -466,29 +434,14 @@ def print_comparison(result, output):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    images = parser.add_mutually_exclusive_group(required=True)
-    images.add_argument("--image", help="Immutable child image digest")
-    images.add_argument("--published-image", help="Published pipeline image digest")
-    images.add_argument("--baseline-image", help="Compare the released image with the producer scan")
+    parser.add_argument("--baseline-image", required=True, help="Released collector child digest")
+    parser.add_argument("--candidate-manifest-digest", required=True, help="This run's collector manifest digest")
     parser.add_argument("--platform", required=True, choices=["linux/amd64", "linux/arm64"])
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--database-from", type=Path, help="Reuse a fresh baseline run's hashed DB snapshot")
-    parser.add_argument("--producer-scan", type=Path, help="Collector Trivy artifact from this run's Build stage")
     args = parser.parse_args(argv)
-    if args.baseline_image:
-        if args.producer_scan is None or args.database_from is not None:
-            parser.error("--baseline-image requires --producer-scan and cannot use --database-from")
-        output = args.output.resolve()
-        result = run_comparison(args.baseline_image, args.platform, output, args.producer_scan.resolve())
-        return print_comparison(result, output)
-    if args.producer_scan is not None:
-        parser.error("--producer-scan requires --baseline-image")
-    if args.published_image:
-        if args.database_from:
-            parser.error("--database-from cannot be used with --published-image")
-        scan_published_image(args.published_image, args.platform, args.output.resolve())
-    else:
-        scan(args.image, args.platform, args.output.resolve(), args.database_from)
+    output = args.output.resolve()
+    result = run_comparison(args.baseline_image, args.candidate_manifest_digest, args.platform, output)
+    return print_comparison(result, output)
 
 
 if __name__ == "__main__":

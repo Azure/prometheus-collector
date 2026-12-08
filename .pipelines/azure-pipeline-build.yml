@@ -12,14 +12,6 @@ pr:
     include:
     - main
 
-parameters:
-- name: proxyOnly
-  type: boolean
-  default: false
-- name: defaultOnly
-  type: boolean
-  default: false
-
 variables:
   HELM_CHART_NAME: 'prometheus-collector'
   AKS_ARC_HELM_CHART_NAME: 'ama-metrics'
@@ -37,7 +29,7 @@ variables:
   IS_PR: $[eq(variables['Build.Reason'], 'PullRequest')]
   IS_MAIN_BRANCH: $[eq(variables['Build.SourceBranch'], 'refs/heads/main')]
   IS_SRE_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/sre/')]
-  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]
+  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranchName'], 'otelcollector-upgrade-')]
   BUILD_WINDOWS: true
   Codeql.Enabled: true
   GOLANG_VERSION: '1.26.10'
@@ -947,11 +939,6 @@ extends:
             condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
             targetPath: '$(Build.ArtifactStagingDirectory)'
             artifactName: linux-drop
-          - output: pipelineArtifact
-            displayName: 'SRE: publish complete collector Trivy evidence'
-            condition: and(succeeded(), eq(variables.IS_SRE_BRANCH, true))
-            targetPath: '$(Build.ArtifactStagingDirectory)/sre-trivy-collector-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)'
-            artifactName: 'sre-trivy-collector-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)'
         steps:
         - checkout: self
           submodules: true
@@ -1104,16 +1091,6 @@ extends:
             export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
             export TRIVY_JAVA_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-java-db,public.ecr.aws/aquasecurity/trivy-java-db"
             for image in $(LINUX_FULL_IMAGE_NAME) $(KUBE_STATE_METRICS_IMAGE) $(NODE_EXPORTER_IMAGE); do
-              if [ "$(IS_SRE_BRANCH)" = "True" ] && [ "$image" = "$(LINUX_FULL_IMAGE_NAME)" ]; then
-                artifact_name="sre-trivy-collector-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)"
-                candidate_image="${image%:*}@$(sreCollectorManifest.digest)"
-                python3 .pipelines/pr-e2e/scan/scan_trivy.py \
-                  --published-image "$candidate_image" \
-                  --platform linux/amd64 \
-                  --output "$(Build.ArtifactStagingDirectory)/$artifact_name" || exit 1
-                echo "##vso[task.setvariable variable=artifactName;isOutput=true]$artifact_name"
-                continue
-              fi
               for i in {1..5}; do
                 trivy image --exit-code 0 --ignore-unfixed --no-progress --severity HIGH,CRITICAL,MEDIUM $image > trivy_output.log 2>&1
                 TRIVY_EXIT_CODE=$?
@@ -1135,8 +1112,7 @@ extends:
               fi
             done
           workingDirectory: $(Build.SourcesDirectory)
-          name: sreTrivy
-          displayName: "Build: run Trivy scans and retain collector JSON evidence"
+          displayName: "Build: run trivy scan"
         - task: CodeQL3000Finalize@0
           displayName: 'SDL: run codeql'
         - task: ComponentGovernanceComponentDetection@0
@@ -2419,7 +2395,7 @@ extends:
       - deployment: Deploy_AKS_Chart_Test_Cluster
         displayName: "Deploy/Validate: AKS tests cluster"
         environment: Prometheus-Collector-ci-dev-aks-tests
-        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart_Test_Cluster')), eq(variables['System.StageAttempt'], 1))))
+        condition: or(not(succeeded('Deploy_AKS_Chart_Test_Cluster')), eq(variables['System.StageAttempt'], 1))
         variables:
           HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
           HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
@@ -2473,15 +2449,6 @@ extends:
                   cd $(Pipeline.Workspace)/azure-monitor-metrics-addon
                   helm dependency update
                 displayName: "Build: substitute chart version for 3p in Chart.yaml and values.yaml"
-              - bash: |
-                  if [ "$(IS_PR)" = "True" ]; then
-                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]--dry-run"
-                    echo "PR mode: Will validate charts with --dry-run (no actual deployment)"
-                  else
-                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]"
-                    echo "Main branch: Will perform actual deployment"
-                  fi
-                displayName: "Set dry-run flag based on PR status"
               - task: HelmDeploy@0
                 displayName: "Deploy/Validate: ci-dev-aks-tests cluster"
                 inputs:
@@ -2495,7 +2462,7 @@ extends:
                   chartPath: '$(Pipeline.Workspace)/azure-monitor-metrics-addon/'
                   releaseName: 'ama-metrics'
                   waitForExecution: false
-                  arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml $(HELM_DRY_RUN_FLAG)
+                  arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml
     - stage: Deploy
       lockBehavior: sequential
       dependsOn: Build
@@ -3344,6 +3311,3 @@ extends:
           env:
             TEAMS_WEBHOOK_URL: $(TEAMS_WEBHOOK_URL)
     - template: /.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml@self
-      parameters:
-        proxyOnly: ${{ parameters.proxyOnly }}
-        defaultOnly: ${{ parameters.defaultOnly }}

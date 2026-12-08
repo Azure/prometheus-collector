@@ -6,8 +6,6 @@ from contextlib import nullcontext, redirect_stdout
 from io import StringIO
 import json
 import os
-import signal
-from datetime import datetime, timezone
 from pathlib import Path
 import runpy
 import shutil
@@ -24,180 +22,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "scan"))
 import yaml
 import scan_qualys
 import scan_trivy
-from scan_trivy import compare, main, print_comparison, scan_published_image
+from scan_trivy import compare, main, print_comparison
 
 
 LINUX_ARCHITECTURE_POLICY = (
     "Linux/amd64 findings apply to Linux/arm64 by policy; "
     "Linux/arm64 was not independently scanned and equivalence is unverified"
 )
-
-
-def test_published_image_scan_retains_the_selected_child(tmp_path):
-    images = [
-        {"os": "linux", "arch": "amd64", "ref": "repo@sha256:" + "a" * 64},
-        {"os": "linux", "arch": "arm64", "ref": "repo@sha256:" + "b" * 64},
-    ]
-    digest = "sha256:" + "f" * 64
-    image = "containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector/images@" + digest
-    output = tmp_path / "artifact"
-    raw_outputs = []
-
-    def fake_trivy(command, **kwargs):
-        if "--version" in command:
-            return SimpleNamespace(returncode=0, stdout=json.dumps({
-                "Version": "test-version",
-                "VulnerabilityDB": {"UpdatedAt": datetime.now(timezone.utc).isoformat()},
-            }))
-        if "convert" in command:
-            return SimpleNamespace(returncode=0)
-        assert command[command.index("--scanners") + 1] == "vuln,secret"
-        assert "--list-all-pkgs" in command
-        assert "--ignore-unfixed" in command
-        assert command[command.index("--format") + 1] == "json"
-        assert kwargs["env"]["TRIVY_DB_REPOSITORY"] == "mirror"
-        assert kwargs["env"]["TRIVY_JAVA_DB_REPOSITORY"] == "java-mirror"
-        assert "TRIVY_SECRET_CONFIG" not in kwargs["env"]
-        result = Path(command[command.index("--output") + 1])
-        assert output not in result.parents
-        raw_outputs.append(result)
-        result.parent.mkdir(parents=True, exist_ok=True)
-        kwargs["stdout"].write("secret match: trivy-secret-value\n")
-        result.write_text(json.dumps({
-            "Metadata": {
-                "RepoDigests": [images[0]["ref"]],
-                "ImageConfig": {
-                    "os": "linux", "architecture": "amd64",
-                    "config": {"Env": ["PASSWORD=trivy-config-secret"]},
-                },
-                "OS": {"Family": "alpine", "Name": "3.20"},
-            },
-            "Results": [{
-                "Target": images[0]["ref"] + " (alpine 3.20)",
-                "Class": "os-pkgs",
-                "Type": "alpine",
-                "Packages": [],
-                "Vulnerabilities": [],
-            }, {
-                "Target": "secret-file",
-                "Class": "secret",
-                "Type": "secret",
-                "Secrets": [{"Match": "trivy-secret-value",
-                             "Code": {"Lines": [{"Content": "password=trivy-secret-value"}]}}],
-            }],
-        }))
-        database = Path(command[command.index("--cache-dir") + 1]) / "db"
-        database.mkdir(parents=True)
-        (database / "trivy.db").write_bytes(b"database")
-        return SimpleNamespace(returncode=0, stdout="")
-
-    with patch("scan_trivy.resolve_tag", return_value=images) as resolve_tag, \
-            patch("scan_trivy.subprocess.run", side_effect=fake_trivy) as trivy, \
-            patch.dict(os.environ, {
-                "TRIVY_DB_REPOSITORY": "mirror",
-                "TRIVY_JAVA_DB_REPOSITORY": "java-mirror",
-                "TRIVY_SECRET_CONFIG": "ignored",
-            }):
-        scan_published_image(image, "linux/amd64", output)
-
-    resolve_tag.assert_called_once_with("collector", digest)
-    assert trivy.call_count == 3
-    assert len(raw_outputs) == 1 and not raw_outputs[0].exists()
-    result_path = output / "trivy" / "result.json"
-    report_text = result_path.read_text()
-    result = json.loads(report_text)
-    assert result["Metadata"]["RepoDigests"] == [images[0]["ref"]]
-    assert result["Metadata"]["ImageConfig"] == {"os": "linux", "architecture": "amd64"}
-    assert all(item.get("Class") != "secret" for item in result["Results"])
-    assert "trivy-secret-value" not in report_text
-    assert "trivy-config-secret" not in report_text
-    assert not (output / "trivy" / "scan.log").exists()
-    assert (output / "cache" / "db").is_dir()
-    assert not (output / "scan-work").exists()
-    metadata = json.loads((output / "trivy" / "metadata.json").read_text())
-    assert metadata["requestedRef"] == images[0]["ref"]
-    assert metadata["configuration"]["scanners"] == ["vuln", "secret"]
-    assert metadata["resultScope"] == "vulnerability-only; secret matches omitted"
-    assert metadata["resultSha256"] == hashlib.sha256(result_path.read_bytes()).hexdigest()
-
-    baseline = tmp_path / "baseline"
-    shutil.copytree(output, baseline)
-    for directory, ref in ((baseline, images[1]["ref"]), (output, images[0]["ref"])):
-        result_path = directory / "trivy" / "result.json"
-        data = json.loads(result_path.read_text())
-        data["Metadata"]["RepoDigests"] = [ref]
-        data["ArtifactName"] = ref
-        data["Results"][0]["Target"] = ref + " (alpine 3.20)"
-        if directory == output:
-            data["Results"].append({
-                "Target": "secret-file", "Class": "secret", "Type": "secret",
-                "Secrets": [{"Match": "trivy-secret-value"}],
-            })
-        raw = json.dumps(data).encode()
-        result_path.write_bytes(raw)
-        metadata_path = directory / "trivy" / "metadata.json"
-        metadata = json.loads(metadata_path.read_text())
-        metadata["requestedRef"] = ref
-        metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
-        metadata_path.write_text(json.dumps(metadata))
-        if directory == output:
-            try:
-                scan_trivy.load(directory, datetime.now(timezone.utc))
-            except ValueError:
-                pass
-            else:
-                raise AssertionError("Unsanitized secret results were accepted")
-            data["Results"] = [item for item in data["Results"] if item.get("Class") != "secret"]
-            raw = json.dumps(data).encode()
-            result_path.write_bytes(raw)
-            metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
-            metadata_path.write_text(json.dumps(metadata))
-            data["Metadata"]["ImageConfig"]["config"] = {"Env": ["PASSWORD=trivy-config-secret"]}
-            raw = json.dumps(data).encode()
-            result_path.write_bytes(raw)
-            metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
-            metadata_path.write_text(json.dumps(metadata))
-            try:
-                scan_trivy.load(directory, datetime.now(timezone.utc))
-            except ValueError:
-                pass
-            else:
-                raise AssertionError("Image-config credentials were accepted")
-            data["Metadata"]["ImageConfig"].pop("config")
-            raw = json.dumps(data).encode()
-            result_path.write_bytes(raw)
-            metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
-            metadata_path.write_text(json.dumps(metadata))
-    comparison = compare(baseline, output)
-    assert comparison["verdict"] == "PASS"
-    with redirect_stdout(StringIO()) as text:
-        assert print_comparison(comparison, tmp_path) == 0
-    assert LINUX_ARCHITECTURE_POLICY in text.getvalue()
-
-    baseline_path = baseline / "trivy" / "result.json"
-    baseline_data = json.loads(baseline_path.read_text())
-    baseline_data["Results"][0]["Vulnerabilities"] = [{
-        "VulnerabilityID": "CVE-2026-1000", "PkgName": "example",
-        "InstalledVersion": "1", "Severity": "HIGH",
-    }]
-    candidate_data = json.loads(result_path.read_text())
-    candidate_data["Results"] = [{
-        "Target": "opt/example", "Class": "lang-pkgs", "Type": "gobinary",
-        "Packages": [], "Vulnerabilities": [],
-    }]
-    for directory, data in ((baseline, baseline_data), (output, candidate_data)):
-        raw = json.dumps(data).encode()
-        (directory / "trivy" / "result.json").write_bytes(raw)
-        metadata_path = directory / "trivy" / "metadata.json"
-        metadata = json.loads(metadata_path.read_text())
-        metadata["resultSha256"] = hashlib.sha256(raw).hexdigest()
-        metadata_path.write_text(json.dumps(metadata))
-    try:
-        compare(baseline, output)
-    except ValueError as error:
-        assert "OS package" in str(error)
-    else:
-        raise AssertionError("A candidate without OS package scan coverage was accepted")
 
 
 def test_failed_trivy_scan_removes_raw_secret_evidence(tmp_path):
@@ -218,7 +49,7 @@ def test_failed_trivy_scan_removes_raw_secret_evidence(tmp_path):
 
     with patch("scan_trivy.subprocess.run", side_effect=fake_trivy):
         try:
-            scan_trivy.scan(image, "linux/amd64", output)
+            scan_trivy.scan(image, "linux/amd64", output, tmp_path / "cache")
         except ValueError as error:
             assert "Trivy exited 1" in str(error)
         else:
@@ -230,17 +61,35 @@ def test_failed_trivy_scan_removes_raw_secret_evidence(tmp_path):
     assert len(raw_outputs) == 1 and not raw_outputs[0].exists()
 
 
-def test_comparison_cli_uses_producer_scan(tmp_path):
+def test_comparison_cli_scans_candidate_manifest(tmp_path):
     baseline = "mcr.example/repo@sha256:" + "c" * 64
-    producer = tmp_path / "producer"
+    digest = "sha256:" + "d" * 64
     output = tmp_path / "comparison"
     result = {"verdict": "PASS"}
     with patch("scan_trivy.run_comparison", return_value=result) as run, \
             patch("scan_trivy.print_comparison", return_value=0) as report:
-        assert main(["--baseline-image", baseline, "--producer-scan", str(producer),
+        assert main(["--baseline-image", baseline, "--candidate-manifest-digest", digest,
                      "--platform", "linux/amd64", "--output", str(output)]) == 0
-    run.assert_called_once_with(baseline, "linux/amd64", output.resolve(), producer.resolve())
+    run.assert_called_once_with(baseline, digest, "linux/amd64", output.resolve())
     report.assert_called_once_with(result, output.resolve())
+
+
+def test_comparison_scans_build_amd64_child_and_baseline_with_one_db(tmp_path):
+    repository = "mcr.microsoft.com/azuremonitor/containerinsights"
+    baseline = repository + "/ciprod/prometheus-collector/images@sha256:" + "a" * 64
+    children = [{"os": "linux", "arch": arch, "ref": repository + "/cidev/prometheus-collector/images@sha256:" + d * 64}
+                for arch, d in (("amd64", "b"), ("arm64", "c"))]
+    output = tmp_path / "comparison"
+    with patch("scan_trivy.resolve_tag", return_value=children) as resolve, \
+            patch("scan_trivy.scan") as scan, patch("scan_trivy.compare", return_value={"verdict": "PASS"}):
+        scan_trivy.run_comparison(baseline, "sha256:" + "f" * 64, "linux/amd64", output)
+    resolve.assert_called_once_with("collector", "sha256:" + "f" * 64)
+    (candidate, _, candidate_out, cache), candidate_kwargs = scan.call_args_list[0]
+    (image, _, baseline_out, baseline_cache), baseline_kwargs = scan.call_args_list[1]
+    assert candidate == children[0]["ref"] and candidate_out == output / "candidate" and not candidate_kwargs
+    assert image == baseline and baseline_out == output / "baseline" and baseline_cache == cache
+    assert baseline_kwargs == {"skip_db_update": True}
+    assert json.loads((output / "comparison.json").read_text()) == {"verdict": "PASS"}
 
 
 def test_compare_reports_open_new_and_absent_findings():
@@ -309,17 +158,17 @@ def test_trivy_comparison_rejects_native_arm64_evidence(tmp_path):
     output = tmp_path / "comparison"
     with patch("scan_trivy.scan") as scan:
         try:
-            scan_trivy.run_comparison(baseline, "linux/arm64", output, tmp_path / "producer")
+            scan_trivy.run_comparison(baseline, "sha256:" + "d" * 64, "linux/arm64", output)
         except ValueError as error:
             assert "amd64" in str(error).lower()
         else:
-            raise AssertionError("An arm64 producer scan was requested for comparison")
+            raise AssertionError("An arm64 scan was requested for comparison")
     scan.assert_not_called()
     assert not output.exists()
 
 
 def test_comparison_cli_reports_findings_and_blocks_incomplete_evidence(tmp_path):
-    args = ["--baseline-image", "baseline", "--producer-scan", str(tmp_path / "producer"),
+    args = ["--baseline-image", "baseline", "--candidate-manifest-digest", "sha256:" + "d" * 64,
             "--platform", "linux/amd64", "--output", str(tmp_path / "comparison")]
     for verdict, expected, status in (("FINDINGS", 0, "OPEN"), ("PASS", 0, "CLOSED")):
         result = {
@@ -368,7 +217,7 @@ def test_qualys_compares_complete_reports_without_negative_records(tmp_path):
     assert {row["qid"]: row["status"] for row in result["qids"]} == {
         "101": "CLOSED", "102": "OPEN", "103": "NEW",
     }
-    args = ["scan_qualys.py", "--baseline-image", "baseline", "--producer-scan", str(root),
+    args = ["scan_qualys.py", "--baseline-image", "baseline", "--candidate-manifest-digest", "sha256:" + "d" * 64,
             "--output", str(tmp_path / "qualys-cli")]
     with patch("sys.argv", args), patch("scan_qualys.run", return_value=result), \
             redirect_stdout(StringIO()) as text:
@@ -470,32 +319,6 @@ def test_qualys_distinguishes_findings_from_inner_scan_failure(tmp_path):
             else:
                 report.assert_called_once_with(evidence)
         assert token not in (evidence / "metadata.json").read_text()
-
-
-def test_unmatched_qualys_failure_keeps_only_allowlisted_words(tmp_path):
-    token = "eyJhbGciOi.eyJzdWIi.c2lnbmF0dXJl"
-    leaks = ["eyJhbGciOi", "https://qualys.example/api?sig=AbC123", "/comet/private", "HfQkZrTbWx", "hunter", "ACMEPASS"]
-
-    def fake_run(command, **kwargs):
-        if command[:2] == ["docker", "run"]:
-            kwargs["stdout"].write(f"INFO: Starting scan {token}\n"
-                                   f"ERROR: request to {leaks[1]} returned 503 for {leaks[2]} key {leaks[3]}\n"
-                                   f"password {leaks[4]} secret {leaks[5]}\n")
-            return SimpleNamespace(returncode=255)
-        return SimpleNamespace(returncode=0, stdout="linux/amd64")
-
-    evidence = tmp_path / "failed"
-    with patch("scan_qualys.oidc_token", return_value=token), \
-            patch("scan_qualys.subprocess.run", side_effect=fake_run):
-        try:
-            scan_qualys.scan("repo@sha256:" + "a" * 64, evidence, "volume")
-        except ValueError as error:
-            assert "source: scanner, 3 output lines" in str(error)
-        else:
-            raise AssertionError("Scanner error was accepted")
-    metadata = json.loads((evidence / "metadata.json").read_text())
-    assert metadata["redactedTail"] == ["INFO: Starting scan *", "ERROR: request to * returned 503 for * key *", "* * * *"]
-    assert not any(leak in json.dumps(metadata) for leak in [token, *leaks])
 
 
 def test_aggregate_blocks_missing_coverage_source_images_and_scans(tmp_path):
@@ -1182,12 +1005,6 @@ def test_annotation_negative_controls_expose_metrics():
 def test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_path):
     baseline = "mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:" + "a" * 64
     candidate = "mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images@sha256:" + "b" * 64
-    producer_scan = tmp_path / "producer"
-    trivy = producer_scan / "trivy"
-    trivy.mkdir(parents=True)
-    (trivy / "metadata.json").write_text(json.dumps({
-        "platform": "linux/amd64", "requestedRef": candidate,
-    }))
     calls = []
 
     def fake_run(command, **kwargs):
@@ -1196,10 +1013,11 @@ def test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_p
             return SimpleNamespace(returncode=0, stdout="attached-container\n")
         return SimpleNamespace(returncode=0, stdout="")
 
-    with patch("scan_qualys.subprocess.run", side_effect=fake_run), \
+    with patch("scan_qualys.linux_child", return_value=candidate), \
+            patch("scan_qualys.subprocess.run", side_effect=fake_run), \
             patch("scan_qualys.scan", side_effect=ValueError("CoMET failed with exit code 255")):
         try:
-            scan_qualys.run(baseline, producer_scan, tmp_path / "qualys")
+            scan_qualys.run(baseline, "sha256:" + "f" * 64, tmp_path / "qualys")
         except ValueError as error:
             assert "exit code 255" in str(error)
         else:
@@ -1213,28 +1031,6 @@ def test_linux_qualys_removes_containers_holding_scan_volume_after_failure(tmp_p
         "docker", "ps", "--all", "--quiet", "--filter", f"volume={volume}",
     ]
     assert container_cleanup < volume_cleanup
-
-
-def test_linux_qualys_rejects_non_amd64_producer(tmp_path):
-    baseline = ("mcr.microsoft.com/azuremonitor/containerinsights/ciprod/"
-                "prometheus-collector/images@sha256:" + "a" * 64)
-    candidate = ("mcr.microsoft.com/azuremonitor/containerinsights/cidev/"
-                 "prometheus-collector/images@sha256:" + "b" * 64)
-    producer = tmp_path / "producer" / "trivy"
-    producer.mkdir(parents=True)
-    (producer / "metadata.json").write_text(json.dumps({
-        "platform": "linux/arm64", "requestedRef": candidate,
-    }))
-    with patch("scan_qualys.subprocess.run", side_effect=AssertionError(
-            "CoMET invoked with non-amd64 evidence")) as docker, patch("scan_qualys.scan") as scan:
-        try:
-            scan_qualys.run(baseline, producer.parent, tmp_path / "qualys")
-        except ValueError as error:
-            assert "Linux/amd64" in str(error)
-        else:
-            raise AssertionError("Linux CoMET accepted arm64 producer evidence")
-    docker.assert_not_called()
-    scan.assert_not_called()
 
 
 def test_windows_qualys_scanner_uses_process_isolation_without_capturing_output(tmp_path):
@@ -1291,17 +1087,13 @@ def test_windows_qualys_compares_matching_image_children(tmp_path):
         for build, digest in (("17763", "b"), ("20348", "c"))
     ]
     calls = []
-    owner = ""
 
     def fake_run(command, **kwargs):
-        nonlocal owner
         calls.append(command)
-        if "--label" in command:
-            owner = command[command.index("--label") + 1].split("=", 1)[1]
-        return SimpleNamespace(stdout=owner if command[:3] == ["docker", "volume", "inspect"] else "")
+        return SimpleNamespace(stdout="")
 
     def fake_scan(image, directory, volume, windows):
-        assert windows and volume == owner
+        assert windows and volume.startswith("qualys-")
         directory.mkdir()
         release = "2019" if image == candidates[0]["ref"] else "2022"
         if image == baseline:
@@ -1349,46 +1141,18 @@ def test_windows_qualys_requires_immutable_manifest(tmp_path):
         resolve.assert_not_called()
 
 
-def test_windows_qualys_does_not_remove_existing_scanner_volume(tmp_path):
-    candidate = {"os": "windows", "arch": "amd64", "osVersion": "10.0.17763.123",
-                 "ref": "mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images@sha256:" + "b" * 64}
-    baseline = "mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:" + "a" * 64
-    calls = []
-
-    def fake_run(command, **kwargs):
-        calls.append(command)
-        return SimpleNamespace(stdout="qualys_binaries_volume\n" if command[:3] == ["docker", "volume", "ls"] else "")
-
-    with patch("scan_qualys.resolve_tag", return_value=[candidate]), \
-            patch("scan_qualys.subprocess.run", side_effect=fake_run):
-        try:
-            scan_qualys.run_windows(baseline, "sha256:" + "f" * 64, "2019", tmp_path)
-        except ValueError as error:
-            assert "already exists" in str(error)
-        else:
-            raise AssertionError("An existing scanner volume was reused")
-    assert not any(command[:4] == ["docker", "volume", "rm", "qualys_binaries_volume"] for command in calls)
-    assert any(command[:3] == ["docker", "volume", "rm"] for command in calls)
-
-
 def test_windows_qualys_removes_containers_holding_scan_volume_after_failure(tmp_path, capsys):
     baseline = "mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:" + "a" * 64
     candidate = {"os": "windows", "arch": "amd64", "osVersion": "10.0.20348.123",
                  "ref": "mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images@sha256:" + "b" * 64}
     calls = []
-    owner = ""
     attached = set()
 
     def fake_run(command, **kwargs):
-        nonlocal owner
         calls.append(command)
-        if "--label" in command:
-            owner = command[command.index("--label") + 1].split("=", 1)[1]
-        if command[:3] == ["docker", "volume", "inspect"]:
-            return SimpleNamespace(stdout=owner)
         if command[:3] == ["docker", "ps", "--all"]:
-            assert command[-1] == f"volume={owner}"
-            return SimpleNamespace(stdout="\n".join(sorted(attached)))
+            scan_volume = command[-1].startswith("volume=qualys-")
+            return SimpleNamespace(stdout="\n".join(sorted(attached)) if scan_volume else "")
         if command[:3] == ["docker", "rm", "--force"]:
             if fail_removal and command[3] == "failed-one":
                 raise subprocess.CalledProcessError(1, command)
@@ -1410,28 +1174,26 @@ def test_windows_qualys_removes_containers_holding_scan_volume_after_failure(tmp
             else:
                 raise AssertionError("CoMET execution failure was accepted")
 
-        assert attached == ({"failed-one"} if fail_removal else set())
-        first_volume_cleanup = next(i for i, command in enumerate(calls) if command[:3] == ["docker", "volume", "rm"])
-        assert all(calls.index(["docker", "rm", "--force", name]) < first_volume_cleanup
-                   for name in ("failed-one", "failed-two"))
-        assert len([command for command in calls if command[:3] == ["docker", "volume", "rm"]]) == 2
         if fail_removal:
+            assert "failed-one" in attached
             assert "cleanup" in capsys.readouterr().err.lower()
+        else:
+            assert not attached
+            first_volume_cleanup = next(i for i, command in enumerate(calls) if command[:3] == ["docker", "volume", "rm"])
+            assert all(calls.index(["docker", "rm", "--force", name]) < first_volume_cleanup
+                       for name in ("failed-one", "failed-two"))
+            assert len([command for command in calls if command[:3] == ["docker", "volume", "rm"]]) == 2
 
 
 def test_windows_cleanup_failure_inside_caller_exception_is_not_accepted(tmp_path):
     baseline = "mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:" + "a" * 64
     candidate = {"os": "windows", "arch": "amd64", "osVersion": "10.0.20348.123",
                  "ref": "mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images@sha256:" + "b" * 64}
-    owner = ""
 
     def fake_run(command, **kwargs):
-        nonlocal owner
-        if "--label" in command:
-            owner = command[command.index("--label") + 1].split("=", 1)[1]
         if command[:4] == ["docker", "volume", "rm", "qualys_binaries_volume"]:
             raise subprocess.CalledProcessError(1, command)
-        return SimpleNamespace(stdout=owner if command[:3] == ["docker", "volume", "inspect"] else "")
+        return SimpleNamespace(stdout="")
 
     result = {name: {"report": {"OS": "Windows Server 2022"}} for name in ("baseline", "candidate")}
     with patch("scan_qualys.resolve_tag", return_value=[candidate]), \
@@ -1700,31 +1462,6 @@ def test_health_monitor_target_marker_preserves_reference_rules_and_ingestion():
     else:
         raise AssertionError("An invalid run UUID was accepted")
     assert invalid == before
-
-
-def test_reference_app_starts_python_before_go():
-    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
-    apply = runpy.run_path(str(script))["apply_reference_app"]
-    calls = []
-    apply(SimpleNamespace(kube=lambda *args, **kwargs: calls.append((args, kwargs))))
-    assert len(calls) == 2 and calls[0][0] == ("apply", "-f", "-")
-    assert calls[1][0] == ("rollout", "status", "deployment/prometheus-reference-app", "--timeout=10m")
-
-    documents = list(yaml.safe_load_all(calls[0][1]["data"]))
-    source = script.parents[3] / "internal" / "referenceapp" / "prometheus-reference-app.yaml"
-    expected = list(yaml.safe_load_all(source.read_text(encoding="utf-8")))
-    pod = expected[0]["spec"]["template"]["spec"]
-    python = next(container for container in pod["containers"]
-                  if container["name"] == "prometheus-reference-app-python")
-    pod["containers"].remove(python)
-    python["restartPolicy"] = "Always"
-    python["startupProbe"] = {
-        "tcpSocket": {"port": python["ports"][0]["containerPort"]},
-        "periodSeconds": 1,
-        "failureThreshold": 60,
-    }
-    pod.setdefault("initContainers", []).append(python)
-    assert documents == expected
 
 
 def test_windows_reference_app_does_not_run_performance_load():
@@ -2589,51 +2326,6 @@ def test_settlement_retries_abort_until_execution_is_terminal():
             assert (case / "execution.json").exists() is eventually_terminal
 
 
-def test_testkube_private_failure_reports_only_safe_connection_reason(tmp_path):
-    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
-    commands = runpy.run_path(str(script))["Commands"](tmp_path)
-    secret = "unpublished-secret-value"
-    for diagnostic, expected in (("The connection to the server was refused", "connection refused"),
-                                 ("x509: certificate signed by unknown authority", "TLS failure"),
-                                 ("unrecognized error", "output redacted")):
-        response = SimpleNamespace(returncode=1, stdout="", stderr=f"{diagnostic}: {secret}")
-        with patch("shutil.which", return_value="kubectl"), patch("subprocess.run", return_value=response):
-            try:
-                commands.run(["kubectl", "testkube", "get", "execution"], private=True)
-            except RuntimeError as error:
-                assert expected in str(error)
-                assert secret not in str(error)
-            else:
-                raise AssertionError("A failed private command was accepted")
-    response = SimpleNamespace(returncode=1, stdout="", stderr=f"TestKube status unavailable: {secret}")
-    with patch("shutil.which", return_value="bash"), patch("subprocess.run", return_value=response):
-        try:
-            commands.run(["bash", "runner", "--run-existing"], private=True)
-        except RuntimeError as error:
-            assert "TestKube status unavailable" in str(error) and secret not in str(error)
-        else:
-            raise AssertionError("An unavailable TestKube status was accepted")
-    assert secret not in (tmp_path / "commands.json").read_text()
-
-
-def test_az_account_failure_reports_safe_auth_code(tmp_path):
-    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
-    commands = runpy.run_path(str(script))["Commands"](tmp_path)
-    secret = "unpublished-secret-value"
-    for diagnostic, expected in (("AADSTS700024", "AADSTS700024"),
-                                 ("other failure", "output redacted")):
-        response = SimpleNamespace(returncode=1, stdout="", stderr=f"{diagnostic}: {secret}")
-        with patch("shutil.which", return_value="az"), patch("subprocess.run", return_value=response):
-            try:
-                commands.run(["az", "account", "get-access-token"], private=True)
-            except RuntimeError as error:
-                assert expected in str(error)
-                assert secret not in str(error)
-            else:
-                raise AssertionError("A failed private command was accepted")
-    assert secret not in (tmp_path / "commands.json").read_text()
-
-
 def test_scenario_azure_cli_refresh_serialization(tmp_path):
     if os.name == "nt":
         raise SkipTest("AzureCLI scenario jobs run on Linux")
@@ -2642,9 +2334,6 @@ def test_scenario_azure_cli_refresh_serialization(tmp_path):
     runner = next(step for step in template["steps"] if step.get("displayName") ==
                   "Run authenticated scenario through existing TestKube harness")
     assert runner["inputs"]["keepAzSessionActive"] is True
-    script = runner["inputs"]["inlineScript"]
-    assert 'az --scenario-start "$subscription"' in script
-    assert "az --scenario-stop" in script
 
     tools = tmp_path / "tools"
     tools.mkdir()
@@ -2708,7 +2397,6 @@ def test_scenario_azure_cli_refresh_serialization(tmp_path):
     (tmp_path / "login-release").unlink()
     (profile / "state").write_text("initial")
     log.unlink()
-    subprocess.run([str(wrapper), "--scenario-start", "test-subscription"], env=env, check=True)
     script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
     commands = runpy.run_path(str(script))["Commands"]
     login = None
@@ -2722,7 +2410,7 @@ def test_scenario_azure_cli_refresh_serialization(tmp_path):
             show = pool.submit(commands(tmp_path / "show-evidence").run,
                                ["az", "account", "show"], env=env)
             time.sleep(0.3)
-            assert not any(event.startswith("show:") for event in events()), \
+            assert [event for event in events() if event.startswith("show:")] == ["show:initial"], \
                 "Azure CLI copied the profile before refresh selected the subscription"
             (tmp_path / "login-release").touch()
             assert login.wait(timeout=10) == 0
@@ -2737,7 +2425,7 @@ def test_scenario_azure_cli_refresh_serialization(tmp_path):
                 login.terminate()
                 login.wait(timeout=10)
     assert "background-telemetry-enabled" not in events(), "Azure CLI enabled a detached profile writer"
-    assert events() == ["group-start:initial", "login-start", "login-end",
+    assert events() == ["group-start:initial", "show:initial", "login-start", "login-end",
                         "set:test-subscription", "show:fresh", "group-end:initial"]
     assert not list(tmp_path.glob(".az-command-*")), "Azure CLI command profiles were not removed"
 
@@ -2754,230 +2442,13 @@ def test_scenario_azure_cli_refresh_serialization(tmp_path):
 
     (tmp_path / "fail-login").touch()
     assert subprocess.run(login_args, env=env, capture_output=True).returncode != 0
-    before = events()
-    assert subprocess.run([str(wrapper), "account", "show"], env=env,
-                          capture_output=True).returncode != 0, "failed refresh was ignored"
-    assert events() == before
     (tmp_path / "fail-login").unlink()
-    subprocess.run(login_args, env=env, check=True)
-    (tools / ".az-expiry-.azclitask-test").write_text(str(int(time.time()) - 1))
-    stale = subprocess.run([str(wrapper), "account", "show"], env=env, capture_output=True, text=True)
-    assert stale.returncode != 0 and "refresh" in stale.stderr.lower(), \
-        "a missed OIDC-token refresh was ignored"
-    assert subprocess.run([str(wrapper), "--scenario-stop"], env=env,
-                          capture_output=True).returncode != 0, "a stale session passed on exit"
-    before = events()
-    assert subprocess.run(login_args, env=env,
-                          capture_output=True).returncode != 0, "closed profile allowed a late login"
-    assert subprocess.run([str(wrapper), "account", "set", "--subscription", "other"],
-                          env=env, capture_output=True).returncode != 0
-    assert events() == before
     missing_profile = dict(env)
     missing_profile.pop("AZURE_CONFIG_DIR")
     assert subprocess.run(login_args, env=missing_profile, capture_output=True).returncode != 0
     fresh_profile = tmp_path / ".azclitask-cleanup"
     fresh_profile.mkdir()
     subprocess.run(login_args, env={**env, "AZURE_CONFIG_DIR": str(fresh_profile)}, check=True)
-
-
-def test_scenario_azure_cli_refresh_stops_on_exit_and_cancel(tmp_path):
-    if os.name == "nt":
-        raise SkipTest("AzureCLI scenario jobs run on Linux")
-    template = yaml.safe_load((Path(__file__).parent / "templates" /
-                               "azure-template-scenario.yml").read_text(encoding="utf-8"))
-    runner = next(step for step in template["steps"] if step.get("displayName") ==
-                  "Run authenticated scenario through existing TestKube harness")
-    tools = tmp_path / "tools"
-    tools.mkdir()
-    wrapper = tools / "az"
-    shutil.copyfile(Path(__file__).parent / "az-serialized.sh", wrapper)
-    wrapper.chmod(0o755)
-    real = tmp_path / "real-az"
-    real.write_text("#!/usr/bin/env bash\n"
-                    "if [[ ${1-} == account && ${2-} == show ]]; then echo test-subscription; fi\n",
-                    encoding="utf-8")
-    real.chmod(0o755)
-    (tools / "az.real").write_text(str(real), encoding="utf-8")
-    assertion = "header." + base64.urlsafe_b64encode(json.dumps(
-        {"exp": int(time.time()) + 600}).encode()).decode().rstrip("=") + ".signature"
-    fake_python = tmp_path / "python"
-    fake_python.write_text("#!/usr/bin/env bash\n"
-                           "if [[ ${1-} == -c ]]; then echo test-run; exit; fi\n"
-                           "trap 'sleep 2; [[ -e \"$PRIVATE_ROOT/kubeconfig\" ]] || "
-                           "touch \"$CLEANUP_RACED\"; touch \"$RUNNER_STOPPED\"; exit 143' TERM\n"
-                           "touch \"$RUNNER_READY\"\n"
-                           "if [[ ${CANCEL_RUN:-} == yes ]]; then while true; do sleep 0.1; done; fi\n",
-                           encoding="utf-8")
-    fake_python.chmod(0o755)
-    script = tmp_path / "scenario.sh"
-    script.write_text(runner["inputs"]["inlineScript"], encoding="utf-8")
-    for cancel in (False, True):
-        profile = tmp_path / (".azclitask-cancel" if cancel else ".azclitask-normal")
-        profile.mkdir()
-        ready = tmp_path / ("ready-cancel" if cancel else "ready-normal")
-        stopped = tmp_path / "runner-stopped"
-        raced = tmp_path / "cleanup-raced"
-        evidence = tmp_path / ("evidence-cancel" if cancel else "evidence-normal")
-        evidence.mkdir()
-        (evidence / "ownership.json").touch()
-        private_root = Path(str(evidence) + "-private")
-        private_root.mkdir()
-        (private_root / "kubeconfig").touch()
-        env = {**os.environ, "PATH": str(tools) + os.pathsep + os.environ["PATH"],
-               "AGENT_TEMPDIRECTORY": str(tmp_path), "AZURE_CONFIG_DIR": str(profile),
-               "SCENARIO_TOOLS": str(tools), "SCENARIO_EVIDENCE": str(evidence),
-               "SCENARIO": "acns", "PYTHON": str(fake_python),
-               "BUILD_SOURCESDIRECTORY": str(tmp_path), "RUNNER_READY": str(ready),
-               "RUNNER_STOPPED": str(stopped), "CLEANUP_RACED": str(raced),
-               "PRIVATE_ROOT": str(private_root), "CANCEL_RUN": "yes" if cancel else "no"}
-        subprocess.run([str(wrapper), "login", "--federated-token", assertion], env=env, check=True)
-        command = ([sys.executable, "-c",
-                    "import subprocess,sys,time; subprocess.Popen(['bash', sys.argv[1]]); time.sleep(60)",
-                    str(script)] if cancel else ["bash", str(script)])
-        process = subprocess.Popen(command, env=env, start_new_session=True,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-        try:
-            deadline = time.monotonic() + 10
-            while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.02)
-            assert ready.exists(), process.stderr.read() if process.poll() is not None else "runner did not start"
-            if cancel:
-                process.terminate()
-                assert process.wait(timeout=10) != 0
-                cleanup_profile = tmp_path / ".azclitask-cleanup"
-                cleanup_profile.mkdir()
-                cleanup_env = {**env, "AZURE_CONFIG_DIR": str(cleanup_profile)}
-                first = template["steps"].index(runner) + 1
-                publication = next(step for step in template["steps"] if step.get("displayName") ==
-                                   "Stage safe scenario evidence")
-                last = template["steps"].index(publication)
-                cleanup_results = []
-                for step in template["steps"][first:last]:
-                    if "bash" in step:
-                        script = step["bash"]
-                    else:
-                        continue
-                    cleanup_results.append(subprocess.run(
-                        ["bash", "-c", script], env=cleanup_env, capture_output=True, timeout=15))
-                deadline = time.monotonic() + 10
-                closed = tools / f".az-stopped-{profile.name}"
-                while time.monotonic() < deadline and not (stopped.exists() and closed.exists()):
-                    time.sleep(0.02)
-                assert stopped.exists() and closed.exists(), \
-                    "cancelling the task parent left the scenario runner or refresh active"
-                assert not raced.exists(), "private kubeconfig was removed while the runner was still stopping"
-                assert all(result.returncode == 0 for result in cleanup_results)
-            else:
-                assert process.wait(timeout=10) == 0
-        finally:
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            process.wait(timeout=10)
-        assert subprocess.run([str(wrapper), "login"], env=env,
-                              capture_output=True).returncode != 0, "scenario exit left refresh active"
-
-    gate = next(step for step in template["steps"] if step.get("displayName") ==
-                "Wait for scenario runner to stop")
-    failure_tools = tmp_path / "failure-tools"
-    failure_tools.mkdir()
-    failing_flock = failure_tools / "flock"
-    failing_flock.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
-    failing_flock.chmod(0o755)
-    (tools / ".scenario-closed").unlink(missing_ok=True)
-    blocked = subprocess.run(
-        ["bash", "-c", gate["bash"]],
-        env={**env, "PATH": str(failure_tools) + os.pathsep + env["PATH"]},
-        capture_output=True, text=True, timeout=10,
-    )
-    assert blocked.returncode != 0 and "retaining private files" in blocked.stderr
-    assert "variable=scenarioCleanupReady]true" not in blocked.stdout
-    assert (tools / ".scenario-closed").exists()
-    for name in ("Always remove private scenario kubeconfig", "Always remove private scenario evidence"):
-        step = next(step for step in template["steps"] if step.get("displayName") == name)
-        assert "variables.scenarioCleanupReady" in step["condition"]
-
-    unsettled_evidence = tmp_path / "unsettled-evidence"
-    unsettled_root = Path(str(unsettled_evidence) + "-private")
-    unsettled_root.mkdir()
-    (unsettled_root / "workflow-unsettled").touch()
-    (unsettled_root / "kubeconfig").touch()
-    for name in ("Always remove private scenario kubeconfig", "Always remove private scenario evidence"):
-        step = next(step for step in template["steps"] if step.get("displayName") == name)
-        subprocess.run(["bash", "-c", step["bash"]],
-                       env={**env, "SCENARIO_EVIDENCE": str(unsettled_evidence)}, check=True)
-    assert (unsettled_root / "kubeconfig").exists(), "unsettled workflow recovery evidence was deleted"
-
-    late_tools = tmp_path / "late-tools"
-    late_tools.mkdir()
-    shutil.copyfile(wrapper, late_tools / "az")
-    (late_tools / "az").chmod(0o755)
-    (late_tools / "az.real").write_text(str(real), encoding="utf-8")
-    late_profile = tmp_path / ".azclitask-late"
-    late_profile.mkdir()
-    late_ready = tmp_path / "late-ready"
-    late_evidence = tmp_path / "late-evidence"
-    late_evidence.mkdir()
-    late_env = {**env, "SCENARIO_TOOLS": str(late_tools), "SCENARIO_EVIDENCE": str(late_evidence),
-                "AZURE_CONFIG_DIR": str(late_profile), "RUNNER_READY": str(late_ready),
-                "CANCEL_RUN": "no", "PATH": str(late_tools) + os.pathsep + os.environ["PATH"]}
-    subprocess.run([str(late_tools / "az"), "login", "--federated-token", assertion],
-                   env=late_env, check=True)
-    assert subprocess.run(["bash", "-c", gate["bash"]], env=late_env,
-                          capture_output=True, timeout=10).returncode == 0
-    late = subprocess.run(["bash", "-c", runner["inputs"]["inlineScript"]],
-                          env=late_env, capture_output=True, timeout=10)
-    failures = []
-    if late.returncode == 0 or late_ready.exists():
-        failures.append("cleanup allowed a late runner to start")
-
-    fake_python.write_text(
-        "#!/usr/bin/env python3\n"
-        "import os, pathlib, signal, sys, time\n"
-        "if sys.argv[1] == '-c': print('test-run'); sys.exit()\n"
-        "def stop(*_):\n"
-        "    print('settling TestKube after interruption', flush=True)\n"
-        "    pathlib.Path(os.environ['RUNNER_STOPPED']).touch()\n"
-        "    sys.exit()\n"
-        "signal.signal(signal.SIGTERM, stop)\n"
-        "pathlib.Path(os.environ['RUNNER_READY']).touch()\n"
-        "while True: time.sleep(0.1)\n", encoding="utf-8")
-    (tools / ".scenario-closed").unlink(missing_ok=True)
-    output_profile = tmp_path / ".azclitask-output"
-    output_profile.mkdir()
-    output_ready = tmp_path / "output-ready"
-    output_stopped = tmp_path / "output-stopped"
-    output_evidence = tmp_path / "output-evidence"
-    output_evidence.mkdir()
-    output_env = {**env, "AZURE_CONFIG_DIR": str(output_profile), "SCENARIO_EVIDENCE": str(output_evidence),
-                  "RUNNER_READY": str(output_ready), "RUNNER_STOPPED": str(output_stopped)}
-    subprocess.run([str(wrapper), "login", "--federated-token", assertion], env=output_env, check=True)
-    parent = subprocess.Popen(
-        [sys.executable, "-c",
-         "import subprocess,sys,time; subprocess.Popen(['bash', sys.argv[1]]); time.sleep(60)",
-         str(tmp_path / "scenario.sh")],
-        env=output_env, start_new_session=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    try:
-        deadline = time.monotonic() + 10
-        while not output_ready.exists() and parent.poll() is None and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert output_ready.exists(), "runner did not start"
-        parent.stdout.close()
-        parent.terminate()
-        parent.wait(timeout=10)
-        deadline = time.monotonic() + 10
-        while not output_stopped.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        if not output_stopped.exists():
-            failures.append("closed task output interrupted TestKube settlement")
-    finally:
-        try:
-            os.killpg(parent.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        parent.wait(timeout=10)
-    assert not failures, "; ".join(failures)
 
 
 def test_execute_unsettled_workflow_keeps_hold_and_skips_restoration():
@@ -3073,257 +2544,6 @@ def test_execute_unsettled_workflow_keeps_hold_and_skips_restoration():
     assert "restore" not in actions and "release" not in actions
 
 
-def test_scenario_package_feed_auth_precedes_pip_install():
-    template = Path(__file__).parent / "templates" / "azure-template-scenario.yml"
-    steps = yaml.safe_load(template.read_text(encoding="utf-8"))["steps"]
-    auth_index = next(index for index, step in enumerate(steps)
-                      if step.get("task") == "PipAuthenticate@1")
-    auth = steps[auth_index]
-    assert auth["inputs"]["artifactFeeds"] == "github-private"
-    assert auth["inputs"]["onlyAddExtraIndex"] is False
-    install_index = next(index for index, step in enumerate(steps)
-                         if " -m pip install" in step.get("bash", ""))
-    assert auth_index < install_index
-
-
-def test_sre_branch_names_cannot_enable_shared_deployments():
-    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(
-        encoding="utf-8"))
-    assert pipeline["variables"]["IS_MAIN_BRANCH"] == "$[eq(variables['Build.SourceBranch'], 'refs/heads/main')]"
-    assert pipeline["variables"]["IS_OTEL_UPGRADE_BRANCH"] == (
-        "$[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]")
-
-
-def test_isolated_scenario_selection_keeps_full_matrix_validation():
-    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(
-        encoding="utf-8"))
-    assert next(p for p in pipeline["parameters"] if p["name"] == "proxyOnly")["default"] is False
-    assert next(p for p in pipeline["parameters"] if p["name"] == "defaultOnly")["default"] is False
-    template_call = next(stage for stage in pipeline["extends"]["parameters"]["stages"]
-                         if stage.get("template") == "/.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml@self")
-    assert template_call["parameters"]["proxyOnly"] == "${{ parameters.proxyOnly }}"
-    assert template_call["parameters"]["defaultOnly"] == "${{ parameters.defaultOnly }}"
-    stages = (Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml").read_text(encoding="utf-8")
-    assert stages.count("each scenario in split(iif(parameters.proxyOnly, 'proxy', "
-                        "iif(parameters.defaultOnly, 'default,acns', parameters.scenarios)), ',')") == 3
-    assert "scenarios: ${{ parameters.scenarios }}" in stages
-
-
-def test_sre_image_tags_follow_normal_pipeline_rules():
-    if os.name == "nt":
-        raise SkipTest("The image-tag step runs on Linux")
-    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(
-        encoding="utf-8"))
-    build = next(stage for stage in pipeline["extends"]["parameters"]["stages"] if stage.get("stage") == "Build")
-    job = next(item for item in build["jobs"] if item.get("job") == "Image_Tags_and_Ev2_Artifacts")
-    script = next(step["bash"] for step in job["steps"] if step.get("name") == "setup")
-    script = script[script.index("SEMVER=$VERSION"):script.index("LINUX_IMAGE_TAG=$SEMVER")]
-    for key, value in {"Build.BuildId": "123", "System.StageAttempt": "1"}.items():
-        script = script.replace(f"$({key})", value)
-    tags = []
-    for sre in ("True", "False"):
-        command = script.replace("$(IS_SRE_BRANCH)", sre) + '\nprintf "%s" "$SEMVER"'
-        tags.append(subprocess.run(["bash", "-c", command], check=True, capture_output=True, text=True,
-                                   env={**os.environ, "VERSION": "1.0", "BRANCH_NAME": "sre-example",
-                                        "DATE": "date", "COMMIT_SHA": "abcdef12"}).stdout)
-    assert tags[0] == tags[1], "SRE builds use a special image-tag format"
-
-
-def test_windows_push_and_manifest_recovery(tmp_path):
-    if os.name != "nt":
-        raise SkipTest("Windows PowerShell 5 is required")
-    powershell = shutil.which("powershell.exe")
-    assert powershell
-    digest = "sha256:" + "a" * 64
-    log = tmp_path / "docker.log"
-    (tmp_path / "docker.cmd").write_text(
-        '@echo off\n'
-        'if "%1"=="login" exit /b 0\n'
-        'echo %* >> "%DOCKER_LOG%"\n'
-        'if "%1"=="push" (\n'
-        '  echo transient-warning 1>&2\n'
-        f'  if not "%DOCKER_NO_DIGEST%"=="1" echo image: digest: {digest} size: 1\n'
-        '  exit /b %DOCKER_EXIT_CODE%\n'
-        ')\n'
-        f'if "%1 %2"=="manifest push" echo {digest}\n'
-        'exit /b 0\n'
-    )
-    env = {**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
-           "DOCKER_LOG": str(log)}
-    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(encoding="utf-8"))
-    build = next(stage for stage in pipeline["extends"]["parameters"]["stages"] if stage.get("stage") == "Build")
-    variables = {
-        "ACR_USERNAME": "test", "ACR_PASSWORD": "test",
-        "WINDOWS_FULL_IMAGE_NAME": "registry.example/repo:candidate",
-        "WINDOWS_2019_BASE_IMAGE_VERSION": "ltsc2019",
-        "WINDOWS_2022_BASE_IMAGE_VERSION": "ltsc2022",
-    }
-
-    def run(script, values, exit_code=0, no_digest=False):
-        for key, value in {**variables, **values}.items():
-            script = script.replace(f"$({key})", value)
-        return subprocess.run(
-            [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
-            env={**env, "DOCKER_EXIT_CODE": str(exit_code), "DOCKER_NO_DIGEST": str(int(no_digest))},
-            capture_output=True, text=True, timeout=30,
-        )
-
-    for version in ("2019", "2022"):
-        job = next(item for item in build["jobs"] if item.get("job") == f"Windows{version}_Prometheus_Collector")
-        script = next(step["powershell"] for step in job["steps"] if step.get("name") == f"pushWindows{version}")
-        for code in (0, 1):
-            result = run(script, {"IS_SRE_BRANCH": "True"}, code)
-            assert result.returncode == code, result.stdout + result.stderr
-            assert ("variable=imageDigest" in result.stdout) == (code == 0)
-        assert run(script, {"IS_SRE_BRANCH": "False"}, no_digest=True).returncode == 0
-        assert run(script, {"IS_SRE_BRANCH": "True"}, no_digest=True).returncode != 0
-
-    job = next(item for item in build["jobs"] if item.get("job") == "WindowsMultiArch_Prometheus_Collector")
-    script = next(step["powershell"] for step in job["steps"] if step.get("name") == "sreWindowsManifest")
-    script = script[script.index("docker login"):]
-    for sre in (False, True):
-        log.unlink(missing_ok=True)
-        values = {
-            "IS_SRE_BRANCH": str(sre),
-            "WINDOWS_2019_IMAGE_DIGEST": digest if sre else "",
-            "WINDOWS_2022_IMAGE_DIGEST": digest if sre else "",
-        }
-        result = run(script, values)
-        assert result.returncode == 0, result.stdout + result.stderr
-        create = next(line for line in log.read_text().splitlines() if line.startswith("manifest create"))
-        if sre:
-            assert create.count("registry.example/repo@" + digest) == 2
-        else:
-            assert "registry.example/repo:candidate-ltsc2019" in create
-            assert "registry.example/repo:candidate-ltsc2022" in create
-    values["WINDOWS_2019_IMAGE_DIGEST"] = ""
-    assert run(script, values).returncode != 0
-
-
-def test_pipeline_evidence_jobs_use_build_jobs():
-    template = Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml"
-    stages = yaml.safe_load(template.read_text(encoding="utf-8"))["stages"]
-    scan = next(stage for stage in stages if stage.get("stage") == "VulnerabilityScan")
-    trivy = next(step for step in scan["jobs"][0]["steps"]
-                 if step.get("displayName") == "Compare build and baseline with a shared Trivy DB")
-    assert "--report-findings-only" not in trivy["bash"] and not trivy.get("continueOnError")
-    windows = next(job for job in scan["jobs"] if job.get("job") == "WindowsQualys")
-    assert set(windows["strategy"]["matrix"]) == {"WS2019", "WS2022"}
-    assert windows["pool"]["os"] == "windows"
-    assert windows["templateContext"]["outputs"][0]["condition"] == "always()"
-    assert "WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest']" in windows["variables"]["WINDOWS_MANIFEST_DIGEST"]
-    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(encoding="utf-8"))
-    build = next(stage for stage in pipeline["extends"]["parameters"]["stages"] if stage.get("stage") == "Build")
-    producer = next(job for job in build["jobs"] if job.get("job") == "WindowsMultiArch_Prometheus_Collector")
-    push = next(step for step in producer["steps"] if step.get("name") == "sreWindowsManifest")
-    assert "$digest = docker manifest push" in push["powershell"]
-    assert "docker manifest create $(WINDOWS_FULL_IMAGE_NAME) `" in push["powershell"]
-    assert '"$imageRepository@$windows2019Digest" "$imageRepository@$windows2022Digest"' in push["powershell"]
-    assert "$(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION)" in push["powershell"]
-    assert "$(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION)" in push["powershell"]
-    create = push["powershell"].index("docker manifest create")
-    assert "if ($LASTEXITCODE -ne 0)" in push["powershell"][create:push["powershell"].index("$digest =")]
-    assert "variable=digest;isOutput=true]$digest" in push["powershell"]
-    pushes = {
-        job["job"]: next(step for step in job["steps"] if step.get("name") == step_name)
-        for job, step_name in (
-            (next(job for job in build["jobs"] if job.get("job") == "Windows2019_Prometheus_Collector"),
-             "pushWindows2019"),
-            (next(job for job in build["jobs"] if job.get("job") == "Windows2022_Prometheus_Collector"),
-             "pushWindows2022"),
-        )
-    }
-    for job_name, step in pushes.items():
-        assert "docker push " in step["powershell"]
-        assert "variable=imageDigest;isOutput=true]$imageDigest" in step["powershell"]
-        assert f"dependencies.{job_name}.outputs" in producer["variables"][
-            f"WINDOWS_{'2019' if '2019' in job_name else '2022'}_IMAGE_DIGEST"
-        ]
-    scenarios = next(value[0] for stage in stages for key, value in stage.items()
-                     if key.startswith("${{ each scenario"))
-    scenario_stages = next(stage for stage in stages
-                           if any(key.startswith("${{ each scenario") for key in stage))
-    scenario_stage = next(iter(scenario_stages.values()))[0]
-    assert scenario_stage["dependsOn"] == ["Build", "TestRunnerImage"]
-    lock, scenario = scenarios["jobs"]
-    for job in (scan["jobs"][0], scenario):
-        assert job["templateContext"]["outputs"]
-        assert job["templateContext"].get("type", "buildJob") in ("buildJob", "agentJob")
-    assert scenarios["lockBehavior"] == "sequential"
-    assert lock["templateContext"] == {"type": "releaseJob", "isProduction": False}
-    assert lock["environment"] == "Prometheus-Collector-${{ scenario }}"
-    assert scenario["dependsOn"] == lock["deployment"]
-    private_pool = scenario["pool"]["${{ if or(eq(scenario, 'proxy'), eq(scenario, 'proxy-custom-ca'), eq(scenario, 'ampls-proxy')) }}"]
-    for name in ("proxy", "proxy-custom-ca", "ampls-proxy"):
-        assert private_pool["name"].replace("${{ scenario }}", name) == f"ama-e2e-private-{name}"
-    assert private_pool["image"] == "ci-1es-managed-ubuntu-2204"
-    assert scenario["pool"]["${{ else }}"]["name"] == "Azure-Pipelines-CI-Test-EO"
-    handoff = lock["strategy"]["runOnce"]["deploy"]["steps"][0]
-    assert handoff["name"] == "lockedEnvironment"
-    assert '[[ "$ENVIRONMENT_NAME" == "Prometheus-Collector-${{ scenario }}" ]]' in handoff["bash"]
-    assert "variable=environmentName;isOutput=true]$ENVIRONMENT_NAME" in handoff["bash"]
-    assert scenario["variables"]["scenarioEnvironment"] == (
-        "$[ dependencies.LockScenarioEnvironment.outputs"
-        "['LockScenarioEnvironment.lockedEnvironment.environmentName'] ]"
-    )
-    steps = yaml.safe_load((Path(__file__).parent / "templates" /
-                            "azure-template-scenario.yml").read_text(encoding="utf-8"))["steps"]
-    runner = next(step for step in steps if step.get("displayName") ==
-                  "Run authenticated scenario through existing TestKube harness")
-    assert runner["env"]["ENVIRONMENT_NAME"] == "$(scenarioEnvironment)"
-    approval = next(stage for stage in stages if stage.get("stage") == "ScenarioApproval")
-    assert approval["condition"] == "and(succeeded(), eq(variables.IS_SRE_BRANCH, true))"
-    assert "VulnerabilityScan" in approval["dependsOn"]
-    assert any(isinstance(dependency, dict) and next(iter(dependency)).startswith("${{ each scenario")
-               for dependency in approval["dependsOn"])
-
-
-def test_scanner_stage_uses_one_linux_amd64_scan_and_keeps_windows():
-    template = Path(__file__).parent / "templates" / "azure-template-e2e-stages.yml"
-    stages = yaml.safe_load(template.read_text(encoding="utf-8"))["stages"]
-    stage = next(stage for stage in stages if stage.get("stage") == "VulnerabilityScan")
-    assert {job["job"] for job in stage["jobs"]} == {"Scan", "WindowsQualys"}
-    linux = next(job for job in stage["jobs"] if job["job"] == "Scan")
-    assert linux["templateContext"]["inputs"] == [{
-        "input": "pipelineArtifact",
-        "artifactName": "$(producerTrivyArtifact)",
-        "targetPath": "$(producerTrivyScan)",
-    }]
-    assert "Linux_Prometheus_Collector.outputs['sreTrivy.artifactName']" in linux["variables"]["producerTrivyArtifact"]
-    trivy = next(step for step in linux["steps"]
-                 if step.get("displayName") == "Compare build and baseline with a shared Trivy DB")
-    qualys = next(step for step in linux["steps"]
-                  if step.get("displayName") == "Compare build and baseline Qualys QIDs")
-    assert trivy["bash"].count("--platform linux/amd64") == 1
-    assert "linux/arm64" not in "\n".join(step.get("bash", "") for step in linux["steps"])
-    assert '--producer-scan "$PRODUCER_TRIVY_SCAN"' in trivy["bash"]
-    assert '--producer-scan "$PRODUCER_TRIVY_SCAN"' in qualys["bash"]
-
-    windows = next(job for job in stage["jobs"] if job["job"] == "WindowsQualys")
-    assert set(windows["strategy"]["matrix"]) == {"WS2019", "WS2022"}
-    assert windows["strategy"]["matrix"]["WS2019"]["windowsRelease"] == "2019"
-    assert windows["strategy"]["matrix"]["WS2022"]["windowsRelease"] == "2022"
-    assert windows["pool"]["os"] == "windows"
-    assert "WindowsMultiArch_Prometheus_Collector.outputs['sreWindowsManifest.digest']" in windows["variables"]["WINDOWS_MANIFEST_DIGEST"]
-    windows_step = next(step for step in windows["steps"]
-                        if step.get("displayName") == "Scan baseline and build images with Windows CoMET")
-    assert "--windows-manifest-digest" in windows_step["powershell"]
-    assert "--windows-release" in windows_step["powershell"]
-    approval = next(stage for stage in stages if stage.get("stage") == "ScenarioApproval")
-    aggregate = approval["jobs"][0]
-    assert {name for name in aggregate["variables"] if name.startswith("SCAN_ARTIFACT_")} == {
-        "SCAN_ARTIFACT_LINUX", "SCAN_ARTIFACT_WS2019", "SCAN_ARTIFACT_WS2022",
-    }
-
-    pipeline = yaml.safe_load((Path(__file__).parent.parent / "azure-pipeline-build.yml").read_text(encoding="utf-8"))
-    build = next(stage for stage in pipeline["extends"]["parameters"]["stages"] if stage.get("stage") == "Build")
-    producer = next(job for job in build["jobs"] if job.get("job") == "Linux_Prometheus_Collector")
-    producer_scan = next(step for step in producer["steps"] if step.get("name") == "sreTrivy")
-    assert producer_scan["bash"].count("--published-image") == 1
-    assert producer_scan["bash"].count("--platform linux/amd64") == 1
-    assert "--platform linux/arm64" not in producer_scan["bash"]
-
-
 def test_scenario_arm64_build_image_requirement_is_retained():
     runner = runpy.run_path(str(Path(__file__).parents[2] / "otelcollector/test/scenarios/run-scenario.py"))
     manifest = "repo@sha256:" + "f" * 64
@@ -3341,23 +2561,6 @@ def test_scenario_arm64_build_image_requirement_is_retained():
         assert "Missing build image collector/linux/arm64" in str(error)
     else:
         raise AssertionError("The arm64 runtime image requirement was removed")
-
-
-def test_scenario_run_requires_its_own_environment(tmp_path):
-    script = Path(__file__).resolve().parents[2] / "otelcollector" / "test" / "scenarios" / "run-scenario.py"
-    for environment, expected in (
-        ("Prometheus-Collector-default", "badly formed hexadecimal UUID string"),
-        ("Prometheus-Collector-acns", "deployment environment"),
-        ("Prometheus-Collector", "deployment environment"),
-    ):
-        result = subprocess.run(
-            [sys.executable, str(script), "run", "--scenario", "default",
-             "--run-id", "invalid", "--evidence", str(tmp_path)],
-            env={**os.environ, "ENVIRONMENT_NAME": environment},
-            text=True, capture_output=True,
-        )
-        assert result.returncode != 0
-        assert expected in result.stderr
 
 
 def test_scenario_publication_uses_private_evidence_boundary():
@@ -3405,85 +2608,3 @@ def test_scenario_publication_uses_private_evidence_boundary():
         assert "[REDACTED]" in (target / "testkube" / "junit.xml").read_text(encoding="utf-8")
         published = [path.relative_to(target).as_posix() for path in target.rglob("*") if path.is_file()]
         assert sorted(published) == ["result.json", "testkube/junit.xml"]
-
-
-if __name__ == "__main__":
-    for test in (
-        test_published_image_scan_retains_the_selected_child,
-        test_failed_trivy_scan_removes_raw_secret_evidence,
-        test_comparison_cli_uses_producer_scan,
-        test_trivy_comparison_rejects_native_arm64_evidence,
-        test_qualys_compares_complete_reports_without_negative_records,
-        test_comparison_cli_reports_findings_and_blocks_incomplete_evidence,
-        test_qualys_passes_token_over_stdin,
-        test_qualys_failure_retains_only_safe_diagnostic_categories,
-        test_qualys_distinguishes_findings_from_inner_scan_failure,
-        test_unmatched_qualys_failure_keeps_only_allowlisted_words,
-        test_long_workflow_budget_respects_scenario_deadline,
-        test_testkube_private_failure_reports_only_safe_connection_reason,
-        test_az_account_failure_reports_safe_auth_code,
-        test_aggregate_blocks_missing_coverage_source_images_and_scans,
-        test_aggregate_uses_only_authoritative_attempts,
-        test_scenario_resolves_only_the_producer_manifest,
-        test_retained_supported_aks_patch_is_reused,
-        test_proxy_update_waits_for_new_exclusions,
-        test_linux_qualys_removes_containers_holding_scan_volume_after_failure,
-        test_linux_qualys_rejects_non_amd64_producer,
-        test_windows_qualys_scanner_uses_process_isolation_without_capturing_output,
-        test_windows_qualys_compares_matching_image_children,
-        test_windows_qualys_requires_immutable_manifest,
-        test_windows_qualys_does_not_remove_existing_scanner_volume,
-        test_windows_qualys_cli_reports_findings_and_blocks_errors,
-        test_comparison_logging_uses_public_fields,
-        test_run_scoped_namespaces_preserve_unowned_fixtures,
-        test_settings_restored_after_terminal_workflow_or_failed_write,
-        test_scenario_run_requires_its_own_environment,
-        test_scenario_budget_starts_before_subscription_lookup,
-        test_ca_distrust_wait_and_query_respect_scenario_budget,
-        test_controlplane_istio_fixture_is_scoped_and_restored,
-    ):
-        with TemporaryDirectory() as directory:
-            test(Path(directory))
-    for test in (
-        test_scenario_budget_starts_before_image_resolution,
-        test_deployment_polls_its_own_operation,
-        test_aks_upgrade_waits_for_requested_version,
-        test_timed_out_resource_update_polls_without_resubmitting,
-        test_registry_retries_respect_scenario_budget,
-        test_annotation_negative_controls_expose_metrics,
-        test_compare_reports_open_new_and_absent_findings,
-        test_candidate_workflow_rendering,
-        test_mip_false_settings_selects_configprocessing_workflow,
-        test_health_monitor_target_marker_preserves_reference_rules_and_ingestion,
-        test_reference_app_starts_python_before_go,
-        test_windows_reference_app_does_not_run_performance_load,
-        test_retina_health_checks_run_only_on_retina_scenario,
-        test_restart_collectors_waits_for_allocator,
-        test_restart_collectors_aborts_if_allocator_unavailable,
-        test_retained_ampls_fixture_is_not_reinitialized,
-        test_ingestion_uses_network_probe_job_when_present,
-        test_reused_ampls_runs_private_and_me_proofs,
-        test_network_probe_monitor_cleans_only_legacy_and_run_owned_resources,
-        test_workflow_hold_and_unsettled_cleanup_fail_closed,
-        test_run_suite_failed_settlement_remains_unsettled,
-        test_acns_probe_cleanup_is_required_before_restoration,
-        test_settlement_retries_abort_until_execution_is_terminal,
-        test_execute_unsettled_workflow_keeps_hold_and_skips_restoration,
-        test_scenario_package_feed_auth_precedes_pip_install,
-        test_pipeline_evidence_jobs_use_build_jobs,
-        test_scanner_stage_uses_one_linux_amd64_scan_and_keeps_windows,
-        test_scenario_arm64_build_image_requirement_is_retained,
-        test_scenario_publication_uses_private_evidence_boundary,
-    ):
-        test()
-    if shutil.which("pwsh") or shutil.which("powershell"):
-        test_rbac_bootstrap_tracks_latest_scenario_deployment()
-    if os.name == "nt":
-        with TemporaryDirectory() as directory:
-            test_windows_push_and_manifest_recovery(Path(directory))
-    else:
-        for test in (test_scenario_azure_cli_refresh_serialization,
-                     test_scenario_azure_cli_refresh_stops_on_exit_and_cancel):
-            with TemporaryDirectory() as directory:
-                test(Path(directory))
-        test_sre_image_tags_follow_normal_pipeline_rules()

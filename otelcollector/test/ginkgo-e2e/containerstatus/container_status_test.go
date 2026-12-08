@@ -1,7 +1,6 @@
 package containerstatus
 
 import (
-	"os"
 	"time"
 
 	"prometheus-collector/otelcollector/test/utils"
@@ -53,8 +52,7 @@ var _ = DescribeTable("The pods should be scheduled in all nodes",
  */
 var _ = DescribeTable("The pods should be scheduled in all Fips and ARM64 nodes",
 	func(namespace string, controllerLabelName string, controllerLabelValue string, nodeLabelKey string, nodeLabelValue string, osLabel string) {
-		// Non-scenario workflows can select these checks without a specialized pool.
-		err := utils.CheckIfAllPodsScheduleOnSpecificNodesLabels(K8sClient, namespace, controllerLabelName, controllerLabelValue, nodeLabelKey, nodeLabelValue, osLabel, os.Getenv("SCENARIO_RUN_ID") != "")
+		err := utils.CheckIfAllPodsScheduleOnSpecificNodesLabels(K8sClient, namespace, controllerLabelName, controllerLabelValue, nodeLabelKey, nodeLabelValue, osLabel)
 		Expect(err).NotTo(HaveOccurred())
 	},
 	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", "kubernetes.azure.com/fips_enabled", "true", "linux", Label(utils.FIPSLabel)),

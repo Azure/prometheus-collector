@@ -2,25 +2,30 @@ package utils
 
 import (
 	"encoding/json"
-	"fmt"
-	promv1 "github.com/prometheus/client_golang/api/prometheus/v1"
-	corev1 "k8s.io/api/core/v1"
-	"k8s.io/client-go/kubernetes"
+
 	"k8s.io/client-go/rest"
+
+	"k8s.io/client-go/kubernetes"
+
+	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
+
+	"fmt"
 	"slices"
 	"strings"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 )
 
 /*
  * The format of the response from the Prometheus UI API paths: /api/v1/*
  */
 type APIResponse struct {
-	Status    string           `json:"status"`
-	Data      json.RawMessage  `json:"data"`
-	ErrorType promv1.ErrorType `json:"errorType"`
-	Error     string           `json:"error"`
-	Warnings  []string         `json:"warnings,omitempty"`
+	Status    string          `json:"status"`
+	Data      json.RawMessage `json:"data"`
+	ErrorType v1.ErrorType    `json:"errorType"`
+	Error     string          `json:"error"`
+	Warnings  []string        `json:"warnings,omitempty"`
 }
 
 /*

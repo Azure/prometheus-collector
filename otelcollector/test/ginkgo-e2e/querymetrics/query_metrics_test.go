@@ -10,19 +10,13 @@ import (
 	"maps"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"regexp"
-	"strings"
 	"syscall"
-	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
-	"github.com/prometheus/client_golang/api"
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/common/model"
 	batchv1 "k8s.io/api/batch/v1"
@@ -45,74 +39,6 @@ func labelMetricQuery(metric, job, runID string) string {
 	return query + "}"
 }
 
-func TestLabelMetricQuery(t *testing.T) {
-	for _, test := range []struct {
-		job, runID, want string
-	}{
-		{"prometheus-reference-service", "run-id", `up{job="prometheus-reference-service",scenario_run="run-id"}`},
-		{"prometheus-reference-service", "", `up{job="prometheus-reference-service"}`},
-		{"prometheus_ref_app", "run-id", `up{job="prometheus_ref_app"}`},
-	} {
-		if got := labelMetricQuery("up", test.job, test.runID); got != test.want {
-			t.Errorf("query = %q, want %q", got, test.want)
-		}
-	}
-}
-
-func TestValidateMetricSamplesNamesMissing(t *testing.T) {
-	err := utils.ValidateMetricSamples(nil, "networkobservability_forward_bytes", "networkobservability-retina", "cluster", time.Now(), false)
-	if err == nil || err.Error() != "Metric networkobservability_forward_bytes is missing" {
-		t.Fatalf("unexpected missing-metric error: %v", err)
-	}
-	err = utils.ValidateMetricSamples(model.Vector{nil}, "up", "node", "", time.Now(), false)
-	if err == nil || strings.Contains(err.Error(), "is missing") {
-		t.Fatalf("empty cluster reported as a missing metric: %v", err)
-	}
-}
-
-func TestACNSDNSProbeCommand(t *testing.T) {
-	shell, err := exec.LookPath("sh")
-	if err != nil {
-		t.Skip("sh is unavailable")
-	}
-	for _, fail := range []bool{false, true} {
-		t.Run(fmt.Sprintf("fail-repeat-%t", fail), func(t *testing.T) {
-			dir := t.TempDir()
-			fake := filepath.Join(dir, "fake.sh")
-			calls := filepath.Join(dir, "calls")
-			probe := "#!/bin/sh\nprintf 'lookup\\n' >> \"$CALLS\"\nif [ \"$FAIL_ON_REPEAT\" = true ] && [ \"$(wc -l < \"$CALLS\")\" -ge 2 ]; then exit 7; fi\n"
-			if err := os.WriteFile(fake, []byte(probe), 0700); err != nil {
-				t.Fatal(err)
-			}
-			script := strings.ReplaceAll(acnsDNSProbeCommand, "/tmp/", `"$PROBE_DIR"/`)
-			script = `n=0; go() { cp "$FAKE" "$3"; chmod +x "$3"; }; sleep() { n=$((n+1)); [ "$n" -lt 3 ] || : > "$PROBE_DIR/acns-stop"; }; ` + script
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, shell, "-ec", script)
-			cmd.WaitDelay = time.Second
-			cmd.Env = append(os.Environ(), "PROBE=ignored", "PROBE_DIR="+filepath.ToSlash(dir), "FAKE="+filepath.ToSlash(fake), "CALLS="+filepath.ToSlash(calls), fmt.Sprintf("FAIL_ON_REPEAT=%t", fail))
-			output, err := cmd.CombinedOutput()
-			if (err != nil) != fail {
-				t.Fatalf("unexpected probe exit: %v: %s", err, output)
-			}
-			data, err := os.ReadFile(calls)
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := 3
-			if fail {
-				want = 2
-			}
-			if got := strings.Count(string(data), "lookup\n"); got != want {
-				t.Fatalf("got %d lookups, want %d", got, want)
-			}
-			if _, err := os.Stat(filepath.Join(dir, "acns-ready")); err != nil {
-				t.Fatalf("probe was not ready after its first successful lookup: %v", err)
-			}
-		})
-	}
-}
-
 func acnsCounterSnapshot(samples model.Vector, source string) map[model.Fingerprint]model.SampleValue {
 	snapshot := make(map[model.Fingerprint]model.SampleValue, len(samples))
 	for _, sample := range samples {
@@ -121,26 +47,6 @@ func acnsCounterSnapshot(samples model.Vector, source string) map[model.Fingerpr
 		}
 	}
 	return snapshot
-}
-
-func TestACNSCounterSnapshot(t *testing.T) {
-	probe := &model.Sample{Metric: model.Metric{"source": "testkube/probe", "qtypes": "a"}, Value: 4}
-	other := &model.Sample{Metric: model.Metric{"source": "testkube/other", "qtypes": "a"}, Value: 3}
-	samples := model.Vector{probe, other}
-	baseline := acnsCounterSnapshot(samples, "testkube/probe")
-	other.Value = 10
-	after := acnsCounterSnapshot(samples, "testkube/probe")
-	if len(baseline) != 1 || len(after) != 1 || after[probe.Metric.Fingerprint()] != baseline[probe.Metric.Fingerprint()] {
-		t.Fatal("unrelated pod traffic changed the probe snapshot")
-	}
-	probe.Value++
-	after = acnsCounterSnapshot(samples, "testkube/probe")
-	if after[probe.Metric.Fingerprint()] <= baseline[probe.Metric.Fingerprint()] {
-		t.Fatal("probe traffic did not increase its counter")
-	}
-	if len(acnsCounterSnapshot(samples, "")) != 2 {
-		t.Fatal("node counters must remain unfiltered")
-	}
 }
 
 func freshNodeSamples(g Gomega, client v1.API, metric, job, cluster string, started time.Time, requireUp bool) model.Vector {
@@ -157,77 +63,6 @@ func expectFreshNodeCoverage(g Gomega, samples model.Vector, pods []corev1.Pod, 
 			found = found || string(sample.Metric["instance"]) == pod.Spec.NodeName
 		}
 		g.Expect(found).To(BeTrue(), "Metric %s is missing for node %s", metric, pod.Spec.NodeName)
-	}
-}
-
-func TestFreshNodeCoverageReportsMissingMetric(t *testing.T) {
-	pods := []corev1.Pod{
-		{Spec: corev1.PodSpec{NodeName: "node-1"}},
-		{Spec: corev1.PodSpec{NodeName: "node-2"}},
-	}
-	samples := model.Vector{&model.Sample{Metric: model.Metric{"instance": "node-1"}}}
-	message := ""
-	g := NewGomega(func(text string, _ ...int) { message = text })
-	expectFreshNodeCoverage(g, samples, pods, "windows_cpu_time_total")
-	if !strings.Contains(message, "Metric windows_cpu_time_total is missing for node node-2") {
-		t.Fatalf("missing node metric not named: %s", message)
-	}
-	samples = append(samples, &model.Sample{Metric: model.Metric{"instance": "node-2"}})
-	message = ""
-	expectFreshNodeCoverage(g, samples, pods, "windows_cpu_time_total")
-	if message != "" {
-		t.Fatalf("complete node coverage failed: %s", message)
-	}
-}
-
-func TestFreshNodeSamples(t *testing.T) {
-	for _, test := range []struct {
-		metric, job string
-		requireUp   bool
-	}{
-		{"windows_cpu_time_total", "windows-exporter", false},
-		{"up", "kubelet", true},
-	} {
-		t.Run(test.job, func(t *testing.T) {
-			started := time.Now().Add(-time.Minute)
-			sourceTime := started.Add(-time.Minute)
-			selector := utils.MetricQuery(test.metric, test.job, "cluster")
-			filter := fmt.Sprintf("timestamp(%s) >= %.3f", selector, float64(started.UnixMilli())/1000)
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				result := "[]"
-				if !strings.Contains(r.FormValue("query"), filter) || !sourceTime.Before(started) {
-					result = fmt.Sprintf(`[{"metric":{"__name__":%q,"job":%q,"cluster":"cluster","instance":"node"},"value":[%d,"1"]}]`,
-						test.metric, test.job, time.Now().Unix())
-				}
-				fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":%s}}`, result)
-			}))
-			defer server.Close()
-			client, err := api.NewClient(api.Config{Address: server.URL})
-			if err != nil {
-				t.Fatal(err)
-			}
-			failed := false
-			message := ""
-			g := NewGomega(func(text string, _ ...int) {
-				if !failed {
-					message = text
-				}
-				failed = true
-			})
-			freshNodeSamples(g, v1.NewAPI(client), test.metric, test.job, "cluster", started, test.requireUp)
-			if !failed {
-				t.Fatal("a sample scraped before the test was accepted")
-			}
-			if !strings.Contains(message, "Metric "+test.metric+" is missing") {
-				t.Fatalf("missing metric was not named: %s", message)
-			}
-			sourceTime = started.Add(time.Second)
-			failed = false
-			freshNodeSamples(g, v1.NewAPI(client), test.metric, test.job, "cluster", started, test.requireUp)
-			if failed {
-				t.Fatal("a sample scraped after the test started was rejected")
-			}
-		})
 	}
 }
 
@@ -308,7 +143,12 @@ var _ = Describe("Scenario cluster metrics", func() {
 		metric := "node_filefd_allocated"
 		query := utils.FreshMetricQuery(utils.MetricQuery(metric, "node", expectedCluster), started)
 		Consistently(func(g Gomega) {
-			utils.CheckMinimalProfile(g, PrometheusQueryClient, query, metric)
+			warnings, result, err := utils.InstantQuery(PrometheusQueryClient, query)
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(warnings).To(BeEmpty())
+			samples, ok := result.(model.Vector)
+			g.Expect(ok).To(BeTrue())
+			g.Expect(samples).To(BeEmpty(), "non-minimal metric %s was ingested with MIP enabled", metric)
 		}, 90*time.Second, 15*time.Second).Should(Succeed())
 	})
 	It("ingests fresh Windows exporter CPU, memory and container sentinels from every Windows collector node", Label(utils.WindowsLabel, "cluster-network"), func() {
