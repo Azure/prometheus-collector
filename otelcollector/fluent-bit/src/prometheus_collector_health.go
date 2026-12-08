@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"math"
 	"net/http"
 	"os"
@@ -81,9 +83,8 @@ var (
 
 const (
 	prometheusCollectorHealthInterval = 60
-	prometheusCollectorHealthPort = ":2234"
+	prometheusCollectorHealthPort     = ":2234"
 )
-
 
 // newPrometheusCollectorHealthMux serves only /metrics. A dedicated mux is used instead of
 // http.DefaultServeMux so debug handlers (expvar /debug/vars, pprof) are not exposed on the pod IP.
@@ -102,14 +103,20 @@ func newPrometheusCollectorHealthMux() *http.ServeMux {
 }
 
 // Expose Prometheus metrics about the health of the agent
-func ExposePrometheusCollectorHealthMetrics() {
+func ExposePrometheusCollectorHealthMetrics(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	mux := newPrometheusCollectorHealthMux()
 
+	volumeDone := make(chan struct{})
 	go func() {
+		defer close(volumeDone)
 		TimeseriesVolumeTicker = time.NewTicker(time.Second * time.Duration(prometheusCollectorHealthInterval))
+		defer TimeseriesVolumeTicker.Stop()
 		lastTickerStart := time.Now()
-		
-		for ; true; <-TimeseriesVolumeTicker.C {
+
+		for running := ctx.Err() == nil; running; running = waitForTelemetryTick(ctx, TimeseriesVolumeTicker.C) {
 			elapsed := time.Since(lastTickerStart)
 			timePassedInMinutes := (float64(elapsed) / float64(time.Second)) / float64(prometheusCollectorHealthInterval)
 
@@ -118,10 +125,10 @@ func ExposePrometheusCollectorHealthMetrics() {
 			timeseriesSentRate := math.Round(TimeseriesSentTotal / timePassedInMinutes)
 			bytesSentRate := math.Round(BytesSentTotal / timePassedInMinutes)
 
-			timeseriesReceivedMetric.With(prometheus.Labels{"computer":CommonProperties["computer"], "release":CommonProperties["helmreleasename"], "controller_type":CommonProperties["controllertype"]}).Set(timeseriesReceivedRate)
-			timeseriesSentMetric.With(prometheus.Labels{"computer":CommonProperties["computer"], "release":CommonProperties["helmreleasename"], "controller_type":CommonProperties["controllertype"]}).Set(timeseriesSentRate)
-			bytesSentMetric.With(prometheus.Labels{"computer":CommonProperties["computer"], "release":CommonProperties["helmreleasename"], "controller_type":CommonProperties["controllertype"]}).Set(bytesSentRate)
-		
+			timeseriesReceivedMetric.With(prometheus.Labels{"computer": CommonProperties["computer"], "release": CommonProperties["helmreleasename"], "controller_type": CommonProperties["controllertype"]}).Set(timeseriesReceivedRate)
+			timeseriesSentMetric.With(prometheus.Labels{"computer": CommonProperties["computer"], "release": CommonProperties["helmreleasename"], "controller_type": CommonProperties["controllertype"]}).Set(timeseriesSentRate)
+			bytesSentMetric.With(prometheus.Labels{"computer": CommonProperties["computer"], "release": CommonProperties["helmreleasename"], "controller_type": CommonProperties["controllertype"]}).Set(bytesSentRate)
+
 			TimeseriesReceivedTotal = 0.0
 			TimeseriesSentTotal = 0.0
 			BytesSentTotal = 0.0
@@ -133,10 +140,10 @@ func ExposePrometheusCollectorHealthMetrics() {
 				isInvalidCustomConfig = 1
 				invalidConfigErrorString = os.Getenv("INVALID_CONFIG_FATAL_ERROR")
 			}
-			invalidCustomConfigMetric.With(prometheus.Labels{"computer":CommonProperties["computer"], "release":CommonProperties["helmreleasename"], "controller_type":CommonProperties["controllertype"], "error":invalidConfigErrorString}).Set(float64(isInvalidCustomConfig))
-		
+			invalidCustomConfigMetric.With(prometheus.Labels{"computer": CommonProperties["computer"], "release": CommonProperties["helmreleasename"], "controller_type": CommonProperties["controllertype"], "error": invalidConfigErrorString}).Set(float64(isInvalidCustomConfig))
+
 			OtelColExportingFailedMutex.Lock()
-			otelcolExportFailuresMetric.With(prometheus.Labels{"computer":CommonProperties["computer"], "release":CommonProperties["helmreleasename"], "controller_type":CommonProperties["controllertype"]}).Add(float64(OtelColExportFailureEventCount))
+			otelcolExportFailuresMetric.With(prometheus.Labels{"computer": CommonProperties["computer"], "release": CommonProperties["helmreleasename"], "controller_type": CommonProperties["controllertype"]}).Add(float64(OtelColExportFailureEventCount))
 			OtelColExportFailureEventCount = 0
 			OtelColExportingFailedMutex.Unlock()
 
@@ -144,8 +151,13 @@ func ExposePrometheusCollectorHealthMetrics() {
 		}
 	}()
 
-	err := http.ListenAndServe(prometheusCollectorHealthPort, mux)
-	if err != nil {
+	server := &http.Server{Addr: prometheusCollectorHealthPort, Handler: mux}
+	stopServer := context.AfterFunc(ctx, func() { server.Close() })
+	defer stopServer()
+	err := server.ListenAndServe()
+	cancel()
+	<-volumeDone
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		Log("Error for Prometheus Collector Health endpoint: %s", err.Error())
 		exception := appinsights.NewExceptionTelemetry(err.Error())
 		TelemetryClient.Track(exception)
