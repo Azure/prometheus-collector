@@ -28,5 +28,8 @@ Mariner packages repo
 Telegraf
 1. https://github.com/influxdata/telegraf/releases
 
-ME(windows)
-1. https://msblox.visualstudio.com/Azure%20Geneva%20Monitoring%20and%20Diagnostics%20Pipeline/_artifacts/feed/AzureGenevaMonitoring/NuGet/MdmMetricsExtension/versions/2.2023.224.2214
+ME and GenevaMonitoringAgent (windows)
+
+Bump these together with the Linux ME and mdsd pins in setup.sh and ccpsetup.sh. setup.ps1 downloads both packages from GitHub release assets in this repo: download the new version from the feed below, upload the unchanged bytes to a new prerelease (for example `Prometheus-MA-Windows-47-15-1`) with the SHA256 in the release notes, then update the URLs in setup.ps1. Rename the GenevaMonitoringAgent `.nupkg` to `.zip`.
+1. MdmMetricsExtension: https://dev.azure.com/msazure/_artifacts/feed/Official/NuGet/MdmMetricsExtension/overview/2.2026.1127.1615
+2. GenevaMonitoringAgent: https://dev.azure.com/msazure/_artifacts/feed/Official/NuGet/GenevaMonitoringAgent/overview/47.15.1
