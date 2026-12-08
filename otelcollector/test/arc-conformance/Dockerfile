@@ -1,10 +1,15 @@
 ARG GOLANG_VERSION
+FROM mcr.microsoft.com/oss/v2/helm/helm:v3.15.2@sha256:da87c61cbf3d863b125e679df95c6b229dc5fc741db0d886a9027eebe074e5f4 AS helm
+
 FROM mcr.microsoft.com/oss/go/microsoft/golang:${GOLANG_VERSION}
+ARG GOPROXY
+ARG GOPRIVATE
+ENV GOTOOLCHAIN=local
 
-RUN go install -v github.com/onsi/ginkgo/v2/ginkgo@latest
+COPY --from=helm /usr/bin/helm /usr/local/bin/helm
+RUN helm version
 
-RUN curl https://raw.githubusercontent.com/helm/helm/master/scripts/get-helm-3 | bash \
-    && helm version
+RUN go install -v github.com/onsi/ginkgo/v2/ginkgo@v2.27.2
 
 RUN apt-get update && apt-get -y upgrade && \
     apt-get -f -y install curl apt-transport-https lsb-release gnupg python3-pip jq && \
