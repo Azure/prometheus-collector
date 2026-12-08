@@ -23,11 +23,18 @@ param(
     [string[]]$Jobs = @('perf-refapp', 'perf-refapp-win'),
     # Metric names exposed by every scraped target; the defaults exist when the reference app METRIC_COUNT is 2500 or more.
     [string[]]$CompletenessMetrics = @('myapp_temperature_0', 'myapp_temperature_1249', 'myapp_temperature_2499'),
+    # Exact expected target counts per job, for example @{ 'perf-podmonitor' = 50; 'perf-servicemonitor' = 50 }.
+    [hashtable]$ExpectedTargets = @{},
     [int]$ScrapeIntervalSeconds = 30,
     # Defaults to the workspace Prometheus query endpoint.
     [string]$QueryEndpoint
 )
 $ErrorActionPreference = 'Stop'
+foreach ($job in $ExpectedTargets.Keys) {
+    if ($job -notin $Jobs -or [int]$ExpectedTargets[$job] -le 0) {
+        throw "ExpectedTargets must contain positive counts for jobs included in Jobs: $job"
+    }
+}
 $styles = [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal
 $windowStart = [datetime]::Parse($Start, [Globalization.CultureInfo]::InvariantCulture, $styles)
 $windowEnd = [datetime]::Parse($End, [Globalization.CultureInfo]::InvariantCulture, $styles)
@@ -103,6 +110,24 @@ $completeness = foreach ($k in $results.Keys | Where-Object { $_ -like 'complete
 }
 $upMin = @($results['up_min'].result | ForEach-Object { $_.value })
 $upCount = @($results['up_count'].result | ForEach-Object { $_.value })
+$jobTargets = foreach ($job in $Jobs) {
+    $targets = @($results['up_min'].result | Where-Object { $_.labels['job'] -eq $job })
+    $counts = @($results['up_count'].result | Where-Object { $_.labels['job'] -eq $job })
+    $incompleteMetrics = @($CompletenessMetrics | Where-Object {
+            $metric = $_
+            -not @($completeness | Where-Object { $_.job -eq $job -and $_.metric -eq $metric -and $_.series -gt 0 -and $_.short -eq 0 }).Count
+        })
+    [pscustomobject]@{
+        job = $job
+        expected = if ($ExpectedTargets.ContainsKey($job)) { [int]$ExpectedTargets[$job] } else { $null }
+        actual = $targets.Count
+        passed = ($targets.Count -gt 0 -and
+            (-not $ExpectedTargets.ContainsKey($job) -or $targets.Count -eq [int]$ExpectedTargets[$job]) -and
+            @($targets | Where-Object value -NE 1).Count -eq 0 -and
+            $counts.Count -eq $targets.Count -and @($counts | Where-Object { $_.value -lt ($expected - 1) }).Count -eq 0 -and
+            $incompleteMetrics.Count -eq 0)
+    }
+}
 
 function Get-PlatformMetrics([string[]]$Metrics, [string]$Filter) {
     $filterArgs = if ($Filter) { @('--filter', $Filter) } else { @() }
@@ -129,6 +154,7 @@ $summary = [ordered]@{
     expectedSamples  = $expected
     completeness     = @($completeness)
     targets          = $upMin.Count
+    jobTargets       = @($jobTargets)
     upMin            = if ($upMin.Count) { ($upMin | Measure-Object -Minimum).Minimum } else { $null }
     upSamplesMin     = if ($upCount.Count) { ($upCount | Measure-Object -Minimum).Minimum } else { $null }
     platform         = @($platform)
@@ -138,4 +164,5 @@ $summary = [ordered]@{
 "AMW window $($summary.start) - $($summary.end): expected $expected samples per series"
 $completeness | Format-Table -AutoSize | Out-String -Width 250
 "targets=$($summary.targets) up_min=$($summary.upMin) up_samples_min=$($summary.upSamplesMin)"
+$jobTargets | Format-Table -AutoSize | Out-String -Width 250
 $platform | Format-Table -AutoSize | Out-String -Width 250

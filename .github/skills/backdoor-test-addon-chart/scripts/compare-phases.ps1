@@ -171,6 +171,7 @@ function Test-Phase($Phase) {
         'No workspace drops (EventsDropped, TimeSeriesSamplesDropped)' = ($null -ne $evDrop -and $null -ne $tsDrop -and $evDrop -eq 0 -and $tsDrop -eq 0)
         'Every checked series has every sample'                   = ($null -ne $c -and $c.Series -gt 0 -and $c.Full -eq $c.Series)
         'Every scrape target stayed up'                           = ($null -ne $Phase.Amw -and $Phase.Amw.targets -gt 0 -and $Phase.Amw.upMin -eq 1)
+        'Every requested job has its expected targets and samples' = $(if ($null -eq $Phase.Amw.jobTargets) { $null } else { @($Phase.Amw.jobTargets).Count -gt 0 -and @($Phase.Amw.jobTargets | Where-Object { -not $_.passed }).Count -eq 0 })
         'No container restarts in the window'                     = ($Phase.Restarts -eq 0)
     }
 }
@@ -222,6 +223,11 @@ Add-Line "| Workspace active time series (max) | $(Format-Number $bAts.max) | $(
 $bc = Get-Completeness $b; $cc = Get-Completeness $c
 Add-Line "| Checked series with all $($bc.Expected) samples | $($bc.Full)/$($bc.Series) | $($cc.Full)/$($cc.Series) |"
 Add-Line "| Scrape targets / minimum up | $($b.Amw.targets) / $($b.Amw.upMin) | $($c.Amw.targets) / $($c.Amw.upMin) |"
+foreach ($job in @(@($b.Amw.jobTargets.job) + @($c.Amw.jobTargets.job) | Sort-Object -Unique)) {
+    $x = $b.Amw.jobTargets | Where-Object job -EQ $job
+    $y = $c.Amw.jobTargets | Where-Object job -EQ $job
+    Add-Line "| $job targets (actual / expected) | $($x.actual) / $($x.expected) | $($y.actual) / $($y.expected) |"
+}
 Add-Line "| Container restarts in the window | $($b.Restarts) | $($c.Restarts) $($c.RestartReasons -join '; ') |"
 Add-Line
 
@@ -264,7 +270,11 @@ Add-Line
 Add-Line '| Check | Baseline | Candidate |'
 Add-Line '|---|---|---|'
 $bt = Test-Phase $b; $ct = Test-Phase $c
-foreach ($name in $ct.Keys) { Add-Line "| $name | $(if ($bt[$name]) { 'PASS' } else { 'FAIL' }) | $(if ($ct[$name]) { 'PASS' } else { 'FAIL' }) |" }
+foreach ($name in $ct.Keys) {
+    $before = if ($null -eq $bt[$name]) { 'N/A: rerun workspace query' } elseif ($bt[$name]) { 'PASS' } else { 'FAIL' }
+    $after = if ($null -eq $ct[$name]) { 'N/A: rerun workspace query' } elseif ($ct[$name]) { 'PASS' } else { 'FAIL' }
+    Add-Line "| $name | $before | $after |"
+}
 $volumeOk = $bPerMin -and $cPerMin -and ([Math]::Abs($cPerMin - $bPerMin) / $bPerMin * 100 -le $VolumeTolerancePercent)
 Add-Line "| Same ingestion volume as baseline (within $VolumeTolerancePercent%) | | $(if ($volumeOk) { 'PASS' } else { 'FAIL' }) |"
 $splitOk = $b.RsPerMin.Count -gt 0 -and $b.RsPerMin.Count -eq $c.RsPerMin.Count

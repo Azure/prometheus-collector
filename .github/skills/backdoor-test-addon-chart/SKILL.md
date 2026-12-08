@@ -27,6 +27,7 @@ All paths are relative to the repository root. The skill scripts need PowerShell
 | `.github/skills/backdoor-test-addon-chart/scripts/recreate-dcr.ps1` | Recreates the DCE, DCR, and DCR association that disabling the addon deletes |
 | `.github/skills/backdoor-test-addon-chart/scripts/probe.yaml` | A `probe` pod that `measure-window.ps1` reads the collectors' health endpoints from |
 | `.github/skills/backdoor-test-addon-chart/scripts/perf-load.yaml`, `perf-load-windows.yaml` | Scrape load: reference apps and scrape configmaps |
+| `.github/skills/backdoor-test-addon-chart/scripts/new-monitor-load.ps1` | Generates configurable PodMonitor/ServiceMonitor scale load with separate targets per monitor |
 | `.github/skills/backdoor-test-addon-chart/scripts/measure-window.ps1` | Measures one phase (a time window) and writes CSV and JSON files |
 | `.github/skills/backdoor-test-addon-chart/scripts/query-amw-window.ps1` | Queries the Azure Monitor workspace for one window; `measure-window.ps1` calls it |
 | `.github/skills/backdoor-test-addon-chart/scripts/compare-phases.ps1` | Writes a Markdown report that compares two phases |
@@ -132,7 +133,12 @@ Pass when:
 
 ## Phase 5 — Scale and regression comparison (optional)
 
-1. **Apply the load.** `perf-load.yaml` runs 4 reference-app pods with 80,000 series each, scraped every 30 seconds
+Run both profiles when scale coverage is requested: **high-series volume** and **PodMonitor/ServiceMonitor scale**.
+High volume from a few targets does not exercise discovery, generated scrape jobs, or allocation at monitor scale.
+For each profile, use identical load resources and reference-app images for baseline and candidate; change only
+the collector image tags. Keep the results in separate output directories and do not combine the profiles by default.
+
+1. **Apply the load.** For the high-series-volume profile, `perf-load.yaml` runs 4 reference-app pods with 80,000 series each, scraped every 30 seconds
    by the ReplicaSet. `perf-load-windows.yaml` runs 1 Windows pod with about 20,000 series, scraped by the Windows
    DaemonSet. Together the workspace sees about 354,000 active series and 700,000–840,000 events per minute. The default
    workspace limit is about 1,000,000 events per minute, so request an increase before you scale the load further. The
@@ -148,10 +154,65 @@ Pass when:
    (Get-Content "$scripts/perf-load-windows.yaml" -Raw).Replace('${REF_APP_TAG}', $refAppTag) | kubectl --kubeconfig $kc apply -f -
    ```
 
+   **PodMonitor/ServiceMonitor profile:** instead of `perf-load.yaml`, generate independent monitor workloads.
+   The defaults are 50 PodMonitors, 50 ServiceMonitors, 100 Linux reference-app pods, and 50 Services. Each monitor
+   selects exactly one distinct target; no target is scraped by both kinds or the `perf-refapp` ConfigMap job.
+   With `METRIC_COUNT=400`, this produces about 320,000 application series and 640,000 samples/minute, plus runtime,
+   scrape, and default-target metrics. Keep the Windows load if Windows coverage is needed. This is a starting point,
+   not a claim about a maximum supported monitor count; choose counts representative of the intended deployment.
+   Check node pod/IP capacity, CPU/memory, and workspace limits before increasing counts or metric cardinality.
+   Additional node pools or nodes need the user's approval.
+
+   Verify that the chart has installed `podmonitors.azmonitoring.coreos.com` and
+   `servicemonitors.azmonitoring.coreos.com`; OSS `monitoring.coreos.com` resources are not discovered by this addon.
+   Keep the health settings ConfigMap and probe pod from the volume profile.
+
+   ```powershell
+   kubectl --kubeconfig $kc get crd podmonitors.azmonitoring.coreos.com servicemonitors.azmonitoring.coreos.com
+   # When switching from the volume profile, stop its Linux load; do not measure both together.
+   kubectl --kubeconfig $kc delete deployment perf-refapp -n perf-test --ignore-not-found
+   $monitorLoad = Join-Path $env:TEMP 'ama-metrics-monitor-load.json'
+   $podMonitors = 50; $serviceMonitors = 50
+   & "$scripts/new-monitor-load.ps1" -ImageTag $refAppTag -OutFile $monitorLoad `
+     -PodMonitorCount $podMonitors -ServiceMonitorCount $serviceMonitors
+   kubectl --kubeconfig $kc apply -f $monitorLoad
+   kubectl --kubeconfig $kc rollout status deployment -n perf-test -l app=perf-monitor-refapp --timeout=10m
+   kubectl --kubeconfig $kc get podmonitors.azmonitoring.coreos.com,servicemonitors.azmonitoring.coreos.com -n perf-test
+   $monitorArgs = @{
+     Jobs = @('perf-podmonitor', 'perf-servicemonitor') # add perf-refapp-win if its load is installed
+     CompletenessMetrics = @('myapp_temperature_0', 'myapp_temperature_199', 'myapp_temperature_399')
+     ExpectedTargets = @{ 'perf-podmonitor' = $podMonitors; 'perf-servicemonitor' = $serviceMonitors }
+   }
+   ```
+
+   For Windows, append `perf-refapp-win` to `Jobs` and add `'perf-refapp-win' = 1` to `ExpectedTargets`.
+   If one monitor count is zero, omit that job from both `Jobs` and `ExpectedTargets`. If changing `MetricCount`,
+   choose completeness metric suffixes below that count.
+   The generated monitor endpoints relabel `job` to the two stable names above for the existing measurement queries.
+   Before timing either phase, check target-allocator logs for CR discovery/reconciliation errors and verify that
+   workspace `count by (job) (up{job=~"perf-podmonitor|perf-servicemonitor"})` matches the requested counts, with every
+   target up. Do not start measuring until all resources are ready and discovery/allocation have converged.
+   Record monitor/Service/pod counts and any discovery delay. For another scale point, delete the generated resources
+   by label before regenerating them so reducing counts does not leave old monitors behind:
+
+   ```powershell
+   kubectl --kubeconfig $kc delete deployment,service,podmonitors.azmonitoring.coreos.com,servicemonitors.azmonitoring.coreos.com `
+     -n perf-test -l app=perf-monitor-refapp
+   ```
+
 2. **Measure the baseline.** Install the baseline tag (Phase 3), verify it (Phase 4), and wait 15 minutes. Then run:
 
    ```powershell
    & "$scripts/measure-window.ps1" -Phase baseline -OutDir $out -AmwResourceId $amwId -Kubeconfig $kc
+   ```
+
+   For the monitor profile, use a separate `$monitorOut` and pass the same `@monitorArgs` to **both** phases:
+
+   ```powershell
+   $monitorOut = Join-Path $out 'monitors'
+   & "$scripts/measure-window.ps1" -Phase baseline -OutDir $monitorOut -AmwResourceId $amwId -Kubeconfig $kc @monitorArgs
+   # After the candidate install, verification, convergence checks, and warm-up in step 3:
+   & "$scripts/measure-window.ps1" -Phase candidate -OutDir $monitorOut -AmwResourceId $amwId -Kubeconfig $kc @monitorArgs
    ```
 
    The window is 30 minutes from the next full minute. The script waits 5 minutes after the window before it queries
@@ -168,6 +229,14 @@ Pass when:
    ```powershell
    & "$scripts/compare-phases.ps1" -BaselineDir "$out/baseline" -CandidateDir "$out/candidate" -OutFile "$out/report.md"
    ```
+
+   Repeat for `"$monitorOut/baseline"` and `"$monitorOut/candidate"`, writing `"$monitorOut/report.md"`.
+   Review target-allocator CPU/memory, restarts, and reconciliation errors as well as collector/ME resource usage.
+   The report must show the expected target count for **each** monitor job, every target up throughout the window,
+   and complete samples for all requested metrics. A missing job or expected target is a failure, even if the remaining
+   targets are healthy. Inspect `loghits.txt` for discovery, allocation, and scrape errors.
+   Older `amw.json` files lack per-job target checks; the report marks those checks N/A. Rerun `query-amw-window.ps1`
+   for that historical window with the same `@monitorArgs` before treating monitor-scale coverage as validated.
 
 `measure-window.ps1` writes these files to `<OutDir>/<Phase>/`:
 
@@ -192,6 +261,7 @@ The report's checks:
 - The workspace `EventsDropped` and `TimeSeriesSamplesDropped` metrics are 0 or have no points. The report lists the
   drop reasons; for `Duplicate` drops, see Gotchas.
 - Every checked series has every expected sample (window length divided by scrape interval), and every target stays up.
+  Every requested job must be present; monitor runs also require its exact `ExpectedTargets` count.
 - No container restarts during the window.
 - Ingestion volume is within 5% of the baseline, which confirms both phases ran the same load.
 - Each ReplicaSet pod's sample rate is within 10% of the matching baseline pod's (both sorted), so per-pod numbers
@@ -207,6 +277,11 @@ kubectl --kubeconfig $kc delete configmap ama-metrics-settings-configmap ama-met
 helm uninstall ama-metrics --kubeconfig $kc
 Remove-Item -Recurse -Force $chart, "$chart.rendered.yaml"
 ```
+
+If generated, remove the local `$monitorLoad` file too. Deleting `perf-test` removes the generated monitors, Services,
+and load Deployments. To switch back to volume testing without deleting the namespace, delete the monitor resources
+by label as above, reapply the volume load, and repeat the warm-up. Do not delete the whole generated manifest for this
+switch: it includes the Namespace and would also delete the probe and Windows load.
 
 Then either re-enable the managed addon (`az aks update ... --enable-azure-monitor-metrics`) or, with the user's
 approval, delete the resource group.
@@ -253,3 +328,10 @@ approval, delete the resource group.
   restarted once before you measure.
 - Calls to the API server can time out now and then; the scripts retry them.
 - The backdoor test doesn't cover the control plane (`-ccp`) image.
+
+## Validate changes to the monitor-scale tooling
+
+Run `& .\.github\skills\backdoor-test-addon-chart\scripts\test-monitor-load.ps1` from the repository root.
+It checks generated target isolation, monitor counts/ports/API group, and workspace/report handling of missing jobs,
+missing targets/metrics, partial-window discovery, and unhealthy targets using mocked APIs; it does not deploy resources.
+Also parse the PowerShell scripts and run `git diff --check`. These checks do not replace a live monitor-scale A/B run.

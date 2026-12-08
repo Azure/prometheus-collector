@@ -34,6 +34,7 @@ param(
     [string]$ProbePod = 'probe',
     [string[]]$Jobs = @('perf-refapp', 'perf-refapp-win'),
     [string[]]$CompletenessMetrics = @('myapp_temperature_0', 'myapp_temperature_1249', 'myapp_temperature_2499'),
+    [hashtable]$ExpectedTargets = @{},
     [string]$DebugImage = 'mcr.microsoft.com/azurelinux/busybox:1.36.1-azl3.0.20261128',
     [switch]$SkipAmw
 )
@@ -285,7 +286,7 @@ function Wait-Until([datetime]$When) {
 }
 
 Write-Step "phase=$Phase window $($windowStart.ToString($fmt)) - $($windowEnd.ToString($fmt)), output $dir"
-[ordered]@{ phase = $Phase; start = $windowStart.ToString($fmt); end = $windowEnd.ToString($fmt); windowMinutes = $WindowMinutes; scrapeJobs = $Jobs } |
+[ordered]@{ phase = $Phase; start = $windowStart.ToString($fmt); end = $windowEnd.ToString($fmt); windowMinutes = $WindowMinutes; scrapeJobs = $Jobs; expectedTargets = $ExpectedTargets } |
     ConvertTo-Json | Set-Content -Path (Join-Path $dir 'window.json') -Encoding utf8
 Wait-Until $windowStart
 Save-PodState 't0'
@@ -311,6 +312,6 @@ Save-ContainerLogErrors
 
 if (-not $SkipAmw) {
     Wait-Until $windowEnd.AddMinutes($IngestDelayMinutes)
-    & (Join-Path $PSScriptRoot 'query-amw-window.ps1') -AmwResourceId $AmwResourceId -Start $windowStart.ToString($fmt) -End $windowEnd.ToString($fmt) -OutDir $dir -Jobs $Jobs -CompletenessMetrics $CompletenessMetrics
+    & (Join-Path $PSScriptRoot 'query-amw-window.ps1') -AmwResourceId $AmwResourceId -Start $windowStart.ToString($fmt) -End $windowEnd.ToString($fmt) -OutDir $dir -Jobs $Jobs -CompletenessMetrics $CompletenessMetrics -ExpectedTargets $ExpectedTargets
 }
 Write-Step "done phase=$Phase"
