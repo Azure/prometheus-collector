@@ -7,6 +7,94 @@ parameters:
   default: false
 
 stages:
+# Linux/amd64 findings apply to arm64 by policy, not by an independent arm64 scan.
+- stage: VulnerabilityScan
+  displayName: Compare build and baseline vulnerabilities
+  dependsOn: Build
+  condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), eq(variables.IS_SRE_BRANCH, true))
+  jobs:
+  - job: Scan
+    timeoutInMinutes: 240
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        displayName: Retain vulnerability comparison
+        condition: always()
+        targetPath: $(scanPublication)
+        artifactName: vulnerability-scan-$(scanAttempt)
+    pool:
+      name: Azure-Pipelines-CI-Test-EO
+      image: ci-1es-managed-ubuntu-2204
+      os: linux
+    variables:
+      COLLECTOR_IMAGE_TAG: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
+      scanAttempt: $(Build.BuildId)-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)
+      baselineCollectorImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:195b238b026fcf7cfef5fddf66d4ea8b305ad093d99171b3079089a665030324
+      scanPublication: $(Build.ArtifactStagingDirectory)/vulnerability-scan-$(scanAttempt)
+    steps:
+    - checkout: self
+      clean: true
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.11'
+    - bash: |
+        set -euo pipefail
+        "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/.pipelines/pr-e2e/scan/scan_qualys.py" \
+          --baseline-image "$BASELINE_IMAGE" \
+          --candidate-tag "$COLLECTOR_IMAGE_TAG" --output "$SCAN_PUBLICATION/qualys"
+      displayName: Compare build and baseline Qualys QIDs
+      env:
+        COLLECTOR_IMAGE_TAG: $(COLLECTOR_IMAGE_TAG)
+        PYTHON: python3
+        SCAN_PUBLICATION: $(scanPublication)
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+        BASELINE_IMAGE: $(baselineCollectorImage)
+  - job: WindowsQualys
+    displayName: Compare Windows Qualys QIDs
+    timeoutInMinutes: 240
+    strategy:
+      matrix:
+        WS2019:
+          windowsRelease: '2019'
+          baselineImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:5e7cd6c02b2a6b888fc0702fe943509bb1241b61cc8b65fc6f83e193abd71d06
+        WS2022:
+          windowsRelease: '2022'
+          baselineImage: mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images@sha256:80bb7123ff66dd7d771a8078fcd89a0688ba9b1ce8c97aaa6fab3cec72915698
+    templateContext:
+      outputs:
+      - output: pipelineArtifact
+        displayName: Retain Windows Qualys comparison
+        condition: always()
+        targetPath: $(windowsPublication)
+        artifactName: vulnerability-windows-$(scanAttempt)
+    pool:
+      name: Azure-Pipelines-CI-Test-EO
+      image: ci-1es-managed-windows-2022
+      os: windows
+    variables:
+      WINDOWS_IMAGE_TAG: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_IMAGE_TAG'] ]
+      scanAttempt: $(Build.BuildId)-$(System.StageAttempt)-$(System.JobAttempt)-$(System.JobId)
+      windowsPublication: $(Build.ArtifactStagingDirectory)\windows-qualys-$(scanAttempt)
+    steps:
+    - checkout: self
+      clean: true
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.11'
+    - powershell: |
+        $ErrorActionPreference = 'Stop'
+        python -B "$env:BUILD_SOURCESDIRECTORY\.pipelines\pr-e2e\scan\scan_qualys.py" `
+          --baseline-image "$env:BASELINE_IMAGE" --windows-tag "$env:WINDOWS_IMAGE_TAG" `
+          --windows-release "$env:WINDOWS_RELEASE" --output "$env:SCAN_PUBLICATION"
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      displayName: Scan baseline and build images with Windows CoMET
+      env:
+        BASELINE_IMAGE: $(baselineImage)
+        WINDOWS_IMAGE_TAG: $(WINDOWS_IMAGE_TAG)
+        WINDOWS_RELEASE: $(windowsRelease)
+        SCAN_PUBLICATION: $(windowsPublication)
+        SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+
 - ${{ each scenario in parameters.scenarios }}:
   - stage: Scenario_${{ replace(scenario, '-', '_') }}
     displayName: Scenario ${{ scenario }}
