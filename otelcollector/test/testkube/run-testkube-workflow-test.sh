@@ -57,6 +57,16 @@ kubectl() {
                                 printf '{"result":{"status":"%s"}}\n' "${MOCK_CASE#workflow-}"
                                 ;;
                             workflow-missing-status) echo '{"result":{}}' ;;
+                            workflow-running-then-passed)
+                                local polls
+                                polls=$(cat "$MOCK_DIR/status-polls" 2>/dev/null || echo 0)
+                                echo $((polls + 1)) > "$MOCK_DIR/status-polls"
+                                if [[ "$polls" -lt 2 ]]; then
+                                    echo '{"result":{"status":"running"}}'
+                                else
+                                    echo '{"result":{"status":"passed"}}'
+                                fi
+                                ;;
                             *) echo '{"result":{"status":"passed"}}' ;;
                         esac
                     fi
@@ -73,7 +83,7 @@ wget() { :; }
 sudo() { :; }
 export -f kubectl sleep wget sudo
 
-for scenario in existing-workflows new-workflows permissions-failure list-failure annotation-failure apply-failure generation-failure workflow-start-failure workflow-failed workflow-aborted workflow-running workflow-missing-status; do
+for scenario in existing-workflows new-workflows workflow-running-then-passed permissions-failure list-failure annotation-failure apply-failure generation-failure workflow-start-failure workflow-failed workflow-aborted workflow-running workflow-missing-status; do
     export MOCK_CASE="$scenario"
     export MOCK_DIR="$test_dir/$scenario"
     export BUILD_ARTIFACTSTAGINGDIRECTORY="$MOCK_DIR/results"
@@ -90,10 +100,14 @@ for scenario in existing-workflows new-workflows permissions-failure list-failur
             testkube-config-test-custom-configmap-error-crs.yaml generated.yaml false 0 ConfigTests
     ) > "$MOCK_DIR/output" 2>&1 || status=$?
 
-    if [[ "$scenario" == existing-workflows || "$scenario" == new-workflows ]]; then
+    if [[ "$scenario" == existing-workflows || "$scenario" == new-workflows || "$scenario" == workflow-running-then-passed ]]; then
         if [[ "$status" -ne 0 ]] || ! jq -e '.status == "passed"' "$MOCK_DIR/results/testkube-results-ConfigTests.json" > /dev/null; then
             cat "$MOCK_DIR/output"
             echo "FAIL: $scenario did not complete successfully" >&2
+            exit 1
+        fi
+        if [[ "$scenario" == workflow-running-then-passed && $(cat "$MOCK_DIR/status-polls") -lt 3 ]]; then
+            echo "FAIL: $scenario did not poll until the execution status was final" >&2
             exit 1
         fi
         grep -q 'testkube run testworkflow configprocessingcommon' "$MOCK_DIR/commands"
