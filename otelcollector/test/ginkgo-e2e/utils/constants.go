@@ -26,6 +26,8 @@ var (
 		"http: TLS handshake error",
 		"failed to encode data for http response",
 		"connection reset by peer",
+		// Collector -> target allocator job-list fetch while the TA service is briefly unreachable (e.g. pod restart)
+		"Failed to retrieve job list",
 		// Config reader
 		"AZMON_OPERATOR_HTTPS_ENABLED is not set/false or error in cert creation",
 		// MDSD - transient server-side HTTP 500 from the ingestion/config endpoint logged to mdsd.err
