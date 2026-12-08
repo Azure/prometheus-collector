@@ -157,11 +157,11 @@ spec:
               value: "{{ template "addon_mcr_repository_base" . }}{{ .Values.AzureMonitorMetrics.KubeStateMetrics.ImageRepository }}:{{ .Values.AzureMonitorMetrics.KubeStateMetrics.ImageTag }}"
                 {{- if .Values.AzureMonitorMetrics.KubeStateMetrics.MetricLabelsAllowList }}
             - name: KUBE_STATE_METRIC_LABELS_ALLOWLIST
-              value: "{{ .Values.AzureMonitorMetrics.KubeStateMetrics.MetricLabelsAllowList }}"
+              value: {{ .Values.AzureMonitorMetrics.KubeStateMetrics.MetricLabelsAllowList | quote }}
                 {{-  end  }}
                 {{- if .Values.AzureMonitorMetrics.KubeStateMetrics.MetricAnnotationsAllowList }}
             - name: KUBE_STATE_METRIC_ANNOTATIONS_ALLOWLIST
-              value: "{{ .Values.AzureMonitorMetrics.KubeStateMetrics.MetricAnnotationsAllowList }}"
+              value: {{ .Values.AzureMonitorMetrics.KubeStateMetrics.MetricAnnotationsAllowList | quote }}
                 {{-  end  }}
               {{-  end  }}
             {{-  end  }}
