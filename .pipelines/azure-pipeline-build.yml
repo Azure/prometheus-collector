@@ -832,15 +832,6 @@ extends:
         - task: CodeQL3000Init@0
           displayName: 'SDL: init codeql'
         - bash: |
-            set -e
-            wget -q https://go.dev/dl/go$(GOLANG_VERSION).linux-arm64.tar.gz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf go$(GOLANG_VERSION).linux-arm64.tar.gz
-            export PATH="/usr/local/go/bin:${PATH}"
-            echo "##vso[task.prependpath]/usr/local/go/bin"
-            go version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
-        - bash: |
             # Add Docker's official GPG key:
             # sudo apt-get update
             # sudo apt-get install ca-certificates curl -y
@@ -888,14 +879,6 @@ extends:
         - task: CodeQL3000Init@0
           displayName: 'SDL: init codeql'
         - bash: |
-            set -e
-            wget -q https://go.dev/dl/go$(GOLANG_VERSION).linux-amd64.tar.gz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf go$(GOLANG_VERSION).linux-amd64.tar.gz
-            echo "##vso[task.prependpath]/usr/local/go/bin"
-            go version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
-        - bash: |
             echo "=== Docker Version Info (AMD64 Agent) ==="
             docker version
             echo "==========================================="
@@ -940,14 +923,6 @@ extends:
           submodules: true
         - task: CodeQL3000Init@0
           displayName: 'SDL: init codeql'
-        - bash: |
-            set -e
-            wget -q https://go.dev/dl/go$(GOLANG_VERSION).linux-amd64.tar.gz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf go$(GOLANG_VERSION).linux-amd64.tar.gz
-            echo "##vso[task.prependpath]/usr/local/go/bin"
-            go version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
         - bash: |
             mkdir -p $(Build.ArtifactStagingDirectory)/linux
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
@@ -1161,14 +1136,6 @@ extends:
         - task: CodeQL3000Init@0
           displayName: 'SDL: init codeql'
         - bash: |
-            set -e
-            wget -q https://go.dev/dl/go$(GOLANG_VERSION).linux-amd64.tar.gz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf go$(GOLANG_VERSION).linux-amd64.tar.gz
-            echo "##vso[task.prependpath]/usr/local/go/bin"
-            go version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
-        - bash: |
             mkdir -p $(Build.ArtifactStagingDirectory)/linuxccp
             # Necessary due to necessary due to https://stackoverflow.com/questions/60080264/docker-cannot-build-multi-platform-images-with-docker-buildx
             sudo apt-get update && sudo apt-get -y install qemu binfmt-support qemu-user-static
@@ -1337,14 +1304,6 @@ extends:
         - checkout: self
           persistCredentials: true
         - bash: |
-            set -e
-            wget -q https://go.dev/dl/go$(GOLANG_VERSION).linux-amd64.tar.gz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf go$(GOLANG_VERSION).linux-amd64.tar.gz
-            echo "##vso[task.prependpath]/usr/local/go/bin"
-            go version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
-        - bash: |
             mkdir -p $(Build.ArtifactStagingDirectory)/targetallocator
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
 
@@ -1378,15 +1337,6 @@ extends:
         steps:
         - checkout: self
           persistCredentials: true
-        - bash: |
-            set -e
-            wget -q https://go.dev/dl/go$(GOLANG_VERSION).linux-arm64.tar.gz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf go$(GOLANG_VERSION).linux-arm64.tar.gz
-            export PATH="/usr/local/go/bin:${PATH}"
-            echo "##vso[task.prependpath]/usr/local/go/bin"
-            go version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
         - bash: |
             # Add Docker's official GPG key:
             # sudo apt-get update
@@ -1434,14 +1384,6 @@ extends:
         steps:
         - checkout: self
           persistCredentials: true
-        - bash: |
-            set -e
-            wget -q https://go.dev/dl/go$(GOLANG_VERSION).linux-amd64.tar.gz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf go$(GOLANG_VERSION).linux-amd64.tar.gz
-            echo "##vso[task.prependpath]/usr/local/go/bin"
-            go version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
         - bash: |
             mkdir -p $(Build.ArtifactStagingDirectory)/targetallocator
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
@@ -1601,14 +1543,6 @@ extends:
           DOCKER_BUILDKIT: 1
           skipComponentGovernanceDetection: true
         steps:
-        - bash: |
-            set -e
-            wget -q https://go.dev/dl/go$(GOLANG_VERSION).linux-amd64.tar.gz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf go$(GOLANG_VERSION).linux-amd64.tar.gz
-            echo "##vso[task.prependpath]/usr/local/go/bin"
-            go version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
         - bash: |
             mkdir -p $(Build.ArtifactStagingDirectory)/linuxcfgreader
             # Necessary due to necessary due to https://stackoverflow.com/questions/60080264/docker-cannot-build-multi-platform-images-with-docker-buildx
@@ -2094,14 +2028,6 @@ extends:
             targetPath: '$(Build.ArtifactStagingDirectory)/windows'
             artifactName: windows-drop
         steps:
-        - powershell: |
-            $ErrorActionPreference = "Stop"
-            Invoke-WebRequest -Uri "https://go.dev/dl/go$(GOLANG_VERSION).windows-amd64.zip" -OutFile "go.zip"
-            Expand-Archive -Path "go.zip" -DestinationPath "C:\" -Force
-            Write-Host "##vso[task.prependpath]C:\go\bin"
-            & "C:\go\bin\go.exe" version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
-          retryCountOnTaskFailure: 3
         - bash: |
             set -euo pipefail
             printf '%s' "$ACR_PASSWORD" | docker login containerinsightsprod.azurecr.io -u "$ACR_USERNAME" --password-stdin
