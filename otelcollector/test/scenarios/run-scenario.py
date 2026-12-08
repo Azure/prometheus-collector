@@ -33,7 +33,10 @@ import yaml
 ROOT = Path(__file__).resolve().parent
 REPO = ROOT.parents[2]
 DIGEST = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]*@sha256:[0-9a-f]{64}$")
-FIXTURE_NAMESPACES = ("ama-settings-auth",)
+FIXTURE_NAMESPACES = (
+    "ama-settings-included-similar", "ama-settings-included", "ama-settings-excluded",
+    "ama-settings-auth", "candidate-ksm-allowlist",
+)
 FIXTURE_NAMESPACE_PATTERN = re.compile(
     r"(?<![a-z0-9-])(?:" + "|".join((*FIXTURE_NAMESPACES, "ama-settings-runner")) + r")(?![a-z0-9-])")
 
@@ -77,8 +80,12 @@ def compatible(scenario, variant):
 
 def scenario_settings(scenario, variants):
     selected = scenario["settingsVariants"]
+    excluded = scenario.get("excludeSettingsVariants", [])
     if selected == ["*"]:
-        return [name for name, variant in variants.items() if compatible(scenario, variant)]
+        return [name for name, variant in variants.items()
+                if compatible(scenario, variant) and name not in excluded]
+    if excluded:
+        raise ValueError(f"{scenario['id']}: excludeSettingsVariants requires the wildcard selector")
     if "*" in selected:
         raise ValueError(f"{scenario['id']}: wildcard must be the only settings selector")
     return selected
@@ -149,6 +156,12 @@ def validate_matrix(document, variants, check_paths=True):
             if name not in variants or not compatible(row, variants[name]):
                 raise ValueError(f"{row['id']}: incompatible or absent settings variant {name}")
             label_filter(row, variants[name])
+    # A wildcard exclusion shards variants to another cluster; it must not drop coverage.
+    for row in document["scenarios"]:
+        for name in row.get("excludeSettingsVariants", []):
+            if not any(name in other["settingsVariants"] for other in document["scenarios"]
+                       if other is not row and not other.get("blockedReason")):
+                raise ValueError(f"{row['id']}: excluded settings variant {name} runs in no other scenario")
     return document
 
 
@@ -311,7 +324,7 @@ class Host:
             save(self.receipt_path, self.receipt)
             save(self.args.evidence / "deployment.json", existing)
             return existing
-        if {"private-api", "ampls"} & set(self.scenario["clusterFeatures"]):
+        if {"private-api", "ampls", "secrets-watch-enforcement"} & set(self.scenario["clusterFeatures"]):
             raise RuntimeError("This scenario's retained fixture is missing; refusing to recreate it")
         self.receipt = {"subscription": self.args.subscription, "resourceGroup": name,
                         "runId": owner, "scenario": self.scenario["id"], "token": owner}
@@ -374,6 +387,8 @@ class Host:
         if (cluster.get("provisioningState") != "Succeeded"
                 or (cluster.get("powerState") or {}).get("code") != "Running"):
             raise ValueError("Persistent AKS cluster is not running")
+        if "cilium" in self.scenario["clusterFeatures"]:
+            verify_cilium_profile(cluster)
         self.receipt["managedGroups"] = sorted({outputs["nodeResourceGroupName"], outputs["amwManagedResourceGroupName"]})
         return outputs
 
@@ -541,9 +556,18 @@ def render_workflow(source, workflow, sha, image, label_filter=None, expectation
                 {"name": "ama-e2e-gocache", "hostPath": {"path": "/var/lib/ama-e2e-gocache", "type": "DirectoryOrCreate"}})
             if suite == "./operator":
                 values["EXPECT_OPERATOR_HTTPS"] = "true"
+            if suite == "./querymetrics":
+                values["SCENARIO_PROBE_IMAGE"] = image
             values.update(expectations or {})
             env[:] = [item for item in env if item["name"] not in values]
             env.extend({"name": name, "value": value} for name, value in values.items())
+            if suite == "./querymetrics":
+                pod_fields = {"SCENARIO_POD_NAME": "metadata.name",
+                              "SCENARIO_POD_NAMESPACE": "metadata.namespace",
+                              "SCENARIO_POD_UID": "metadata.uid"}
+                env[:] = [item for item in env if item["name"] not in pod_fields]
+                env.extend({"name": name, "valueFrom": {"fieldRef": {"fieldPath": field}}}
+                           for name, field in pod_fields.items())
         if "go run github.com/onsi/ginkgo/v2/ginkgo@" in "\n".join(lines):
             step["shell"] = "mkdir -p /data/reports\n" + "\n".join(
                 line for line in lines if line.strip() != "mkdir -p /data/reports"
@@ -784,6 +808,27 @@ def settle_workflow(host, destination, workflow, env):
     return False
 
 
+def cleanup_acns_probes(host):
+    selector = (f"ama-metrics.azure.com/scenario-run={uuid.UUID(host.args.run_id)},"
+                "ama-metrics.azure.com/acns-probe=dns")
+    deadline = host.commands.deadline
+    host.commands.deadline = time.monotonic() + 180
+    try:
+        host.kube("delete", "jobs", "-l", selector, "-n", "testkube", "--ignore-not-found",
+                  "--cascade=foreground", "--wait=true", "--timeout=2m")
+        for kind in ("jobs", "pods"):
+            while True:
+                if time.monotonic() >= host.commands.deadline:
+                    raise RuntimeError(f"ACNS probe {kind} termination not confirmed")
+                remaining = host.kube("get", kind, "-l", selector, "-n", "testkube",
+                                      "-o", "json", json_output=True, private=True)
+                if not remaining["items"]:
+                    break
+                time.sleep(min(5, max(0, host.commands.deadline - time.monotonic())))
+    finally:
+        host.commands.deadline = deadline
+
+
 def run_suite(host, suite, destination, expression, template="testkube-test-crs.yaml", workflow=None,
               expected_cluster=None):
     workflow = workflow or suite
@@ -872,6 +917,13 @@ def run_suite(host, suite, destination, expression, template="testkube-test-crs.
             if not settle_workflow(host, destination, workflow, env):
                 message = f"TestKube execution for {workflow} is not confirmed stopped"
                 raise RuntimeError(f"{suite_error}; {message}" if suite_error else message)
+            if (workflow == "querymetrics" and "managed-acns" in host.scenario.get("clusterFeatures", [])
+                    and (destination / "testkube-submission-started").exists()):
+                try:
+                    cleanup_acns_probes(host)
+                except (RuntimeError, ValueError, OSError, KeyError) as failure:
+                    message = f"ACNS probe cleanup: {failure}"
+                    raise RuntimeError(f"{suite_error}; {message}" if suite_error else message) from failure
             host.workflow_unsettled = False
             if not published and (destination / "testkube-submission-started").exists():
                 try:
@@ -1099,6 +1151,63 @@ def restart_collectors(host):
     wait_for_allocator(True)
 
 
+def configure_istio_deployment(host, name, original, enabled):
+    deployment = host.kube("get", "deployment", name, "-n", "kube-system", "-o", "json",
+                           json_output=True, private=True)
+    spec = deployment["spec"]["template"]["spec"]
+    original_spec = original["spec"]["template"]["spec"]
+    token = "mcp-metrics-ama-metrics-token"
+    mount_path = "/var/run/secrets/ama-metrics"
+    endpoint = "https://fake-istiod.example.com"
+    changes = [
+        (spec, original_spec, "volumes", "name", token, {
+            "name": token,
+            "projected": {"defaultMode": 420, "sources": [{"serviceAccountToken": {
+                "path": "token", "expirationSeconds": 3600, "audience": endpoint + ":443",
+            }}]},
+        }),
+    ]
+    containers = {item["name"]: item for item in spec["containers"]}
+    original_containers = {item["name"]: item for item in original_spec["containers"]}
+    for container_name in (("prometheus-collector",) if name == "ama-metrics"
+                           else ("targetallocator", "config-reader")):
+        container = containers[container_name]
+        original_container = original_containers[container_name]
+        changes.append((container, original_container, "volumeMounts", "mountPath", mount_path,
+                        {"name": token, "mountPath": mount_path, "readOnly": True}))
+        if container_name != "targetallocator":
+            changes.append((container, original_container, "env", "name", "MESH_MEMBER_METRICS_FQDN",
+                            {"name": "MESH_MEMBER_METRICS_FQDN", "value": endpoint}))
+
+    changed = False
+    for current, baseline, field, key, value, injected in changes:
+        items = current.get(field, [])
+        before = [item for item in baseline.get(field, []) if item.get(key) == value]
+        matches = [index for index, item in enumerate(items) if item.get(key) == value]
+        if len(before) > 1 or len(matches) > 1:
+            raise RuntimeError(f"Ambiguous Istio fixture {field} in deployment/{name}")
+        old = before[0] if before else None
+        actual = items[matches[0]] if matches else None
+        if actual != old and actual != injected:
+            raise RuntimeError(f"Istio fixture {field} changed unexpectedly in deployment/{name}")
+        desired = injected if enabled else old
+        if actual == desired:
+            continue
+        changed = True
+        if matches:
+            if desired is None:
+                del items[matches[0]]
+                if not items and field not in baseline:
+                    current.pop(field, None)
+            else:
+                items[matches[0]] = copy.deepcopy(desired)
+        else:
+            current.setdefault(field, []).append(copy.deepcopy(desired))
+    if changed:
+        host.kube("replace", "-f", "-", data=json.dumps(deployment), private=True)
+    return changed
+
+
 def settings_slot(host, variant, lifecycle):
     template, workflow = settings_workflow(variant)
     expression = label_filter(host.scenario, variant)
@@ -1141,6 +1250,11 @@ def settings_slot(host, variant, lifecycle):
     namespaces = {doc["metadata"]["name"] for doc in documents if doc["kind"] == "Namespace"}
     if not namespaces <= {name + suffix for name in FIXTURE_NAMESPACES}:
         raise ValueError("Fixture namespace is not run-scoped")
+    istio_deployments = {}
+    if variant["id"] == "controlplane-istio":
+        for name in ("ama-metrics-operator-targets", "ama-metrics"):
+            istio_deployments[name] = host.kube("get", "deployment", name, "-n", "kube-system", "-o", "json",
+                                                json_output=True, private=True)
     error = None
     try:
         for name in lifecycle["resetConfigMaps"]:
@@ -1156,10 +1270,31 @@ def settings_slot(host, variant, lifecycle):
                         resources.remove(doc)
             if resources:
                 host.kube("apply", "-f", "-", data=yaml.safe_dump_all(resources, sort_keys=False), private=True)
+        for name, original in istio_deployments.items():
+            configure_istio_deployment(host, name, original, True)
         restart_collectors(host)
         result = run_suite(host, "configprocessing",
                            host.args.evidence / variant["id"] / "configprocessing",
                            expression, template=template, workflow=workflow)
+        if set(variant["ginkgoLabels"]) & {"config-processing-customer-settings-v1",
+                                         "config-processing-customer-settings-v2"}:
+            query_labels = "cluster-identity"
+            if {"managed-acns", "cilium"} <= set(host.scenario["clusterFeatures"]):
+                query_labels += " || managed-acns-cilium"
+            result["aliasIngestion"] = run_suite(
+                host, "querymetrics", host.args.evidence / variant["id"] / "alias-ingestion",
+                query_labels, expected_cluster="Customer_Config_POC",
+            )
+        if variant["id"] == "collector-controls":
+            result["ksmAllowlist"] = run_suite(
+                host, "querymetrics", host.args.evidence / variant["id"] / "ksm-allowlist",
+                "ksm-allowlist",
+            )
+        if variant["id"] == "windows":
+            result["nodeConfigMapIngestion"] = run_suite(
+                host, "querymetrics", host.args.evidence / variant["id"] / "node-configmap-ingestion",
+                "config-processing-settings-node-config-map",
+            )
         return result
     except (RuntimeError, ValueError) as failure:
         error = failure
@@ -1172,12 +1307,26 @@ def settings_slot(host, variant, lifecycle):
                 if getattr(host, "workflow_unsettled", False):
                     raise RuntimeError("TestKube execution not confirmed stopped; fixture restoration is unsafe")
                 cleanup_failures = []
+                if "config-processing-scenario-deny-fs-access" in variant["ginkgoLabels"]:
+                    try:
+                        host.kube("delete", "servicemonitors.azmonitoring.coreos.com,podmonitors.azmonitoring.coreos.com",
+                                  "-n", "default", "-l",
+                                  f"ama-metrics.azure.com/scenario-run={uuid.UUID(host.args.run_id)}",
+                                  "--ignore-not-found", "--wait=true", "--timeout=5m")
+                    except (RuntimeError, ValueError, OSError, KeyError) as failure:
+                        cleanup_failures.append(f"Monitor cleanup failed: {failure}")
                 try:
                     restore(host, originals, preserve_settings, settings_identity)
                     if ksm_config_touched:
                         verify_ksm_settings(host, originals.get(settings_identity))
                 except (RuntimeError, ValueError, OSError, KeyError) as failure:
                     cleanup_failures.append(f"Restoration failed: {failure}")
+                for name, original in reversed(list(istio_deployments.items())):
+                    try:
+                        if configure_istio_deployment(host, name, original, False):
+                            host.kube("rollout", "status", f"deployment/{name}", "-n", "kube-system", "--timeout=5m")
+                    except (RuntimeError, ValueError, OSError, KeyError) as failure:
+                        cleanup_failures.append(f"Istio fixture restoration failed: {failure}")
                 if cleanup_failures:
                     raise RuntimeError("; ".join(cleanup_failures))
             except (RuntimeError, ValueError, OSError, KeyError) as restore_failure:
@@ -1791,6 +1940,17 @@ def prepare_testkube(args, commands):
     return package, principal, "User" if user["type"] == "user" else "ServicePrincipal"
 
 
+def verify_cilium_profile(cluster):
+    network = cluster.get("networkProfile") or {}
+    advanced = network.get("advancedNetworking") or {}
+    if (network.get("networkPlugin") != "azure"
+            or network.get("networkDataplane") != "cilium"
+            or advanced.get("enabled") is not True
+            or (advanced.get("observability") or {}).get("enabled") is not True
+            or (advanced.get("security") or {}).get("enabled") is not True):
+        raise RuntimeError("AKS must report the managed Cilium ACNS dataplane, observability and security enabled")
+
+
 def bootstrap_testkube(host, outputs, package, principal, principal_type):
     group = host.receipt["resourceGroup"]
     identity = host.az("identity", "create", "--resource-group", group,
@@ -1819,6 +1979,14 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type):
                    "--assignee-principal-type", kind, "--role", role, "--scope", scope)
     cluster = host.az("aks", "show", "--resource-group", group, "--name", outputs["clusterName"],
                       json_output=True, private=True)
+    if "managed-acns" in host.scenario["clusterFeatures"]:
+        advanced = ((cluster.get("networkProfile") or {}).get("advancedNetworking") or {})
+        if (advanced.get("enabled") is not True
+                or (advanced.get("observability") or {}).get("enabled") is not True):
+            raise RuntimeError("AKS must report managed advanced networking and observability enabled")
+        if "cilium" in host.scenario["clusterFeatures"]:
+            verify_cilium_profile(cluster)
+            host.kube("rollout", "status", "daemonset/cilium", "-n", "kube-system", "--timeout=10m")
     issuer = (cluster.get("oidcIssuerProfile") or {}).get("issuerUrl")
     if not issuer or not (cluster.get("securityProfile", {}).get("workloadIdentity") or {}).get("enabled"):
         raise RuntimeError("The host must enable OIDC and workload identity")
@@ -1894,6 +2062,24 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type):
     workflows = host.kube("api-resources", "--api-group=testworkflows.testkube.io", "--no-headers")
     if not re.search(r"^testworkflows\s", workflows, re.MULTILINE):
         raise RuntimeError("TestKube workflow API was not installed")
+    if "cilium" in host.scenario["clusterFeatures"]:
+        # Cilium emits DNS metrics only for inspected DNS traffic; preserve all other egress.
+        policy = {
+            "apiVersion": "cilium.io/v2", "kind": "CiliumNetworkPolicy",
+            "metadata": {"name": "candidate-acns-dns", "namespace": "testkube"},
+            "spec": {
+                "endpointSelector": {"matchLabels": {"azure.workload.identity/use": "true"}},
+                "egress": [
+                    {"toPorts": [{"ports": [{"port": "53", "protocol": "ANY"}],
+                                  "rules": {"dns": [{"matchPattern": "*"}]}}]},
+                    {"toPorts": [{"ports": [
+                        {"port": "1", "endPort": 52, "protocol": "ANY"},
+                        {"port": "54", "endPort": 65535, "protocol": "ANY"},
+                    ]}]},
+                ],
+            },
+        }
+        host.kube("apply", "-f", "-", data=json.dumps(policy))
     host.query_client_id = identity["clientId"]
     host.query_endpoint = outputs["queryEndpoint"]
     host.cluster_name = outputs["clusterName"]
@@ -1920,6 +2106,9 @@ def cleanup_reference_apps(host):
                   "--ignore-not-found", "--wait=true", "--timeout=5m")
         if getattr(host, "created_monitoring", False):
             host.kube("delete", "namespace", "monitoring", "--ignore-not-found", "--wait=true", "--timeout=5m")
+    if "otlp" in host.scenario["clusterFeatures"]:
+        host.kube("delete", "service", "candidate-otlp", "-n", "kube-system",
+                  "--ignore-not-found", "--wait=true", "--timeout=5m")
     if (set(host.scenario["clusterFeatures"]) & {"private-api", "ampls"}
             and host.created_network_probe_monitor):
         host.kube("delete", resource, host.network_probe_name, "-n", "default",
@@ -1971,6 +2160,7 @@ def execute(args, scenario, variants, lifecycle, suites, commands):
     ampls_proxy = ampls and "http-proxy" in features
     otlp = "otlp" in features
     enable_otlp = ampls_proxy or otlp
+    managed_acns_cilium = {"managed-acns", "cilium"} <= features
     args.source_sha = os.environ["BUILD_SOURCEVERSION"]
     source = args.source_sha
     selected_settings = scenario_settings(scenario, variants)
@@ -1997,7 +2187,8 @@ def execute(args, scenario, variants, lifecycle, suites, commands):
             configure_ampls_cluster_proxy(host, outputs)
         host.kube("wait", "nodes", "--all", "--for=condition=Ready", "--timeout=20m")
         state = bootstrap_testkube(host, outputs, *testkube)
-        handoff = not host.reused
+        handoff = not host.reused or (managed_acns_cilium
+            and ((state.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled") is True)
         enable_addon = not host.reused
         if (ampls and not host.reused) or (
                 not ampls and "http-proxy" in features and "custom-ca" not in features):
@@ -2019,13 +2210,23 @@ def execute(args, scenario, variants, lifecycle, suites, commands):
         if ampls and not host.reused:
             initialize_ampls(host, outputs, handoff)
         elif handoff:
-            host.az("aks", "update", "--resource-group", group, "--name", cluster,
-                    "--disable-azure-monitor-metrics", "--no-wait", timeout_seconds=600)
-            wait_for_aks(host, cluster, lambda row: (
-                ((row.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled") is False),
-                "AKS metrics addon disablement")
+            if managed_acns_cilium:
+                # CLI addon disable deletes the DCR/DCRAs still owned by this fixture.
+                update_resource(host, outputs["clusterId"], "2024-10-01", "azureMonitorProfile.metrics.enabled", False)
+            else:
+                host.az("aks", "update", "--resource-group", group, "--name", cluster,
+                        "--disable-azure-monitor-metrics", "--no-wait", timeout_seconds=600)
+                wait_for_aks(host, cluster, lambda row: (
+                    ((row.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled") is False),
+                    "AKS metrics addon disablement")
+        if managed_acns_cilium:
+            association_url = f"https://management.azure.com{outputs['ruleAssociationId']}?api-version=2023-03-11"
+            host.az("rest", "--method", "put", "--url", association_url,
+                    "--body", json.dumps({"properties": {"dataCollectionRuleId": outputs["dcrId"]}}))
 
         state = host.az("aks", "show", "--resource-group", group, "--name", cluster, json_output=True)
+        if managed_acns_cilium:
+            verify_cilium_profile(state)
         if ((state.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled"):
             raise RuntimeError("Managed addon is still enabled; refusing competing Helm ownership")
         if handoff:
@@ -2070,6 +2271,8 @@ def execute(args, scenario, variants, lifecycle, suites, commands):
             for pod in warm["collectors"]:
                 host.kube("wait", "--for=delete", f"pod/{pod['pod']}", "-n", "kube-system", "--timeout=5m")
             outcome["meConfiguration"] = verify_me_configuration(host, outcome["ampls"], proxy_started)
+        if managed_acns_cilium:
+            apply_reference_app(host)
         for name in selected_settings:
             outcome["settings"][name] = settings_slot(host, variants[name], lifecycle)
         if "windows" in scenario["platforms"] and not ampls:
@@ -2096,6 +2299,16 @@ def execute(args, scenario, variants, lifecycle, suites, commands):
         for suite in suites:
             outcome["suites"][suite] = run_suite(host, suite, args.evidence / "health" / suite,
                                                 label_filter(scenario))
+        if otlp:
+            service = {
+                "apiVersion": "v1", "kind": "Service",
+                "metadata": {"name": "candidate-otlp", "namespace": "kube-system"},
+                "spec": {"selector": {"dsName": "ama-metrics-node"},
+                         "ports": [{"port": 56681, "targetPort": 56681}]},
+            }
+            host.kube("apply", "-f", "-", data=json.dumps(service), private=True)
+            outcome["suites"]["otlp"] = run_suite(
+                host, "querymetrics", args.evidence / "health" / "otlp", "scenario-otlp")
         if enable_otlp:
             outcome["suites"]["otlp-processes"] = run_suite(
                 host, "containerstatus", args.evidence / "health" / "otlp-processes", "otlp && !windows")

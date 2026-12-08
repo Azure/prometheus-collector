@@ -7,18 +7,29 @@
       "cluster": "clusters/default.bicepparam",
       "clusterFeatures": ["aks", "windows", "windows2025", "azure-linux", "arm64", "fips", "workload-identity", "operator"],
       "settingsVariants": ["*"],
+      "excludeSettingsVariants": ["customer-transitions-v2", "custom-config-error", "global-labels-error", "controlplane-istio", "default-targets-v2"],
       "platforms": ["linux", "windows"],
-      "ginkgoLabels": ["windows", "operator", "mdsd", "fips", "arm64"],
+      "ginkgoLabels": ["windows", "operator", "mdsd", "cluster-network", "fips", "arm64", "network-profile", "mip-enabled"],
       "tier": "pr"
+    },
+    {
+      "id": "operator-secret-watch",
+      "location": "eastus2",
+      "cluster": "clusters/operator-secret-watch.bicepparam",
+      "clusterFeatures": ["aks", "workload-identity", "operator", "secrets-watch-enforcement"],
+      "settingsVariants": ["secret-transitions-v1", "secret-transitions-v2"],
+      "platforms": ["linux"],
+      "ginkgoLabels": ["operator", "mdsd", "cluster-network", "mip-enabled"],
+      "tier": "weekly"
     },
     {
       "id": "ampls",
       "location": "centralus",
       "cluster": "clusters/ampls.bicepparam",
       "clusterFeatures": ["aks", "windows", "ampls", "private-query", "workload-identity", "operator"],
-      "settingsVariants": ["default"],
+      "settingsVariants": ["default", "customer-settings-v1", "customer-settings-v2"],
       "platforms": ["linux", "windows"],
-      "ginkgoLabels": ["windows", "operator", "mdsd"],
+      "ginkgoLabels": ["windows", "operator", "mdsd", "cluster-network"],
       "tier": "weekly"
     },
     {
@@ -26,9 +37,9 @@
       "location": "westcentralus",
       "cluster": "clusters/proxy.bicepparam",
       "clusterFeatures": ["aks", "private-api", "http-proxy", "workload-identity", "operator"],
-      "settingsVariants": [],
+      "settingsVariants": ["customer-settings-v1", "customer-settings-v2"],
       "platforms": ["linux"],
-      "ginkgoLabels": ["operator", "mdsd"],
+      "ginkgoLabels": ["operator", "mdsd", "cluster-network"],
       "tier": "weekly"
     },
     {
@@ -36,9 +47,9 @@
       "location": "westcentralus",
       "cluster": "clusters/proxy-custom-ca.bicepparam",
       "clusterFeatures": ["aks", "private-api", "http-proxy", "custom-ca", "workload-identity", "operator"],
-      "settingsVariants": [],
+      "settingsVariants": ["customer-settings-v1", "customer-settings-v2"],
       "platforms": ["linux"],
-      "ginkgoLabels": ["operator", "mdsd"],
+      "ginkgoLabels": ["operator", "mdsd", "cluster-network"],
       "tier": "weekly"
     },
     {
@@ -46,9 +57,29 @@
       "location": "westcentralus",
       "cluster": "clusters/ampls-proxy.bicepparam",
       "clusterFeatures": ["aks", "private-api", "http-proxy", "ampls", "private-query", "workload-identity", "operator"],
-      "settingsVariants": [],
+      "settingsVariants": ["customer-settings-v1", "customer-settings-v2"],
       "platforms": ["linux"],
-      "ginkgoLabels": ["operator"],
+      "ginkgoLabels": ["operator", "cluster-network"],
+      "tier": "weekly"
+    },
+    {
+      "id": "acns",
+      "location": "eastus2",
+      "cluster": "clusters/acns.bicepparam",
+      "clusterFeatures": ["aks", "windows", "managed-acns", "workload-identity", "operator"],
+      "settingsVariants": ["customer-transitions-v2", "custom-config-error", "global-labels-error", "controlplane-istio", "default-targets-v2"],
+      "platforms": ["linux", "windows"],
+      "ginkgoLabels": ["windows", "operator", "mdsd", "cluster-network", "managed-acns", "retina", "network-profile", "mip-enabled"],
+      "tier": "weekly"
+    },
+    {
+      "id": "acns-cilium",
+      "location": "eastus2",
+      "cluster": "clusters/acns-cilium.bicepparam",
+      "clusterFeatures": ["aks", "cilium", "managed-acns", "workload-identity", "operator"],
+      "settingsVariants": ["customer-settings-v1", "customer-settings-v2"],
+      "platforms": ["linux"],
+      "ginkgoLabels": ["operator", "mdsd", "cluster-network", "managed-acns-cilium"],
       "tier": "weekly"
     },
     {
@@ -58,7 +89,7 @@
       "clusterFeatures": ["aks", "workload-identity", "operator", "otlp"],
       "settingsVariants": ["*"],
       "platforms": ["linux"],
-      "ginkgoLabels": ["operator"],
+      "ginkgoLabels": ["operator", "cluster-network"],
       "tier": "weekly"
     }
   ]

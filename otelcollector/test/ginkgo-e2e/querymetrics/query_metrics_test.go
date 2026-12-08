@@ -14,6 +14,14 @@ import (
 	"prometheus-collector/otelcollector/test/utils"
 )
 
+func labelMetricQuery(metric, job, runID string) string {
+	query := fmt.Sprintf(`%s{job=%q`, metric, job)
+	if job == "prometheus-reference-service" && runID != "" {
+		query += fmt.Sprintf(`,scenario_run=%q`, runID)
+	}
+	return query + "}"
+}
+
 var _ = Describe("Query Metrics Test Suite", func() {
 
 	DescribeTable("should ingest fresh application metrics from CRD scrape configs",
@@ -43,7 +51,7 @@ var _ = Describe("Query Metrics Test Suite", func() {
 	DescribeTable("should return the expected results for specified Prometheus metrics in each job",
 		func(job string, expectedMetrics []string) {
 			for _, metric := range expectedMetrics {
-				query := fmt.Sprintf("%s{job=\"%s\"}", metric, job)
+				query := labelMetricQuery(metric, job, os.Getenv("SCENARIO_RUN_ID"))
 
 				warnings, result, err := utils.InstantQuery(PrometheusQueryClient, query)
 				Expect(err).NotTo(HaveOccurred())

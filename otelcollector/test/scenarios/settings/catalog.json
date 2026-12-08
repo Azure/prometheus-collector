@@ -2,6 +2,121 @@
   "schemaVersion": 1,
   "variants": [
     {
+      "id": "customer-transitions-v1",
+      "workflow": "testkube-config-test-customer-settings-v1-crs.yaml",
+      "description": "Sequential alias change/clear across monitor and Windows metrics, then annotation namespace update, invalid-regex fallback and removal, schema v1.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows",
+          "operator"
+        ]
+      },
+      "configmaps": [
+        "initial.yaml"
+      ],
+      "customResources": [
+        "../shared/annotation-targets.yaml",
+        "../shared/monitor-targets.yaml"
+      ],
+      "ginkgoLabels": [
+        "config-processing-customer-transitions-v1"
+      ]
+    },
+    {
+      "id": "customer-transitions-v2",
+      "workflow": "testkube-config-test-customer-settings-v1-crs.yaml",
+      "description": "Sequential alias change/clear across monitor and Windows metrics, then annotation namespace update, invalid-regex fallback and removal, schema v2.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows",
+          "operator"
+        ]
+      },
+      "configmaps": [
+        "initial.yaml"
+      ],
+      "customResources": [
+        "../shared/annotation-targets.yaml",
+        "../shared/monitor-targets.yaml"
+      ],
+      "ginkgoLabels": [
+        "config-processing-customer-transitions-v2"
+      ]
+    },
+    {
+      "id": "secret-transitions-v1",
+      "workflow": "testkube-config-test-basic-auth-smon-crs.yaml",
+      "description": "Schema v1 authenticated scrape recovery after credential reload; not two-valid-password rotation.",
+      "platforms": [
+        "linux"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "operator"
+        ]
+      },
+      "configmaps": [
+        "allowed.yaml"
+      ],
+      "customResources": [
+        "../shared/auth-targets.yaml"
+      ],
+      "ginkgoLabels": [
+        "config-processing-secret-transitions-v1"
+      ]
+    },
+    {
+      "id": "secret-transitions-v2",
+      "workflow": "testkube-config-test-basic-auth-smon-v2-crs.yaml",
+      "description": "Schema v2 authenticated scrape recovery after credential reload; not two-valid-password rotation.",
+      "platforms": [
+        "linux"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "operator"
+        ]
+      },
+      "configmaps": [
+        "allowed.yaml"
+      ],
+      "customResources": [
+        "../shared/auth-targets.yaml"
+      ],
+      "ginkgoLabels": [
+        "config-processing-secret-transitions-v2"
+      ]
+    },
+    {
+      "id": "windows-kube-proxy",
+      "workflow": "testkube-config-test-custom-node-configmap-crs.yaml",
+      "description": "Fresh Windows kube-proxy ingestion per Windows node, not just generated job configuration.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "settings.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-windows-kube-proxy-ingestion"
+      ]
+    },
+    {
       "id": "default",
       "workflow": "testkube-config-test-default-targets-on-crs.yaml",
       "description": "Existing ConfigTests default targets enabled, schema v1.",
@@ -73,9 +188,196 @@
       ]
     },
     {
+      "id": "customer-settings-v1",
+      "workflow": "testkube-config-test-customer-settings-v1-crs.yaml",
+      "description": "Assert effective normalized cluster alias, annotation namespace inclusion/exclusion, keep-list and non-default scrape interval, schema v1.",
+      "platforms": [
+        "linux"
+      ],
+      "requires": {
+        "clusterFeatures": []
+      },
+      "configmaps": [
+        "settings.yaml"
+      ],
+      "customResources": [
+        "../shared/annotation-targets.yaml"
+      ],
+      "ginkgoLabels": [
+        "config-processing-customer-settings-v1"
+      ]
+    },
+    {
+      "id": "customer-settings-v2",
+      "workflow": "testkube-config-test-customer-settings-v1-crs.yaml",
+      "description": "Assert effective normalized cluster alias, annotation namespace inclusion/exclusion, keep-list and non-default scrape interval, schema v2.",
+      "platforms": [
+        "linux"
+      ],
+      "requires": {
+        "clusterFeatures": []
+      },
+      "configmaps": [
+        "settings.yaml"
+      ],
+      "customResources": [
+        "../shared/annotation-targets.yaml"
+      ],
+      "ginkgoLabels": [
+        "config-processing-customer-settings-v2"
+      ]
+    },
+    {
+      "id": "collector-controls",
+      "workflow": "testkube-config-test-deny-fs-access-crs.yaml",
+      "description": "Collector/operator and KSM inputs. Filesystem-denial and common health assertions do not prove every input's runtime behavior.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows",
+          "operator"
+        ]
+      },
+      "configmaps": [
+        "settings.yaml"
+      ],
+      "customResources": [
+        "allowlist-target.yaml",
+        "../shared/monitor-runner-rbac.yaml"
+      ],
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-deny-fs-access",
+        "config-processing-scenario-deny-fs-access"
+      ]
+    },
+    {
+      "id": "collector-controls-v1",
+      "workflow": "testkube-config-test-deny-fs-access-crs.yaml",
+      "description": "Schema v1 collector/operator and KSM inputs. Common health and filesystem-denial checks, not full runtime field assertions.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows",
+          "operator"
+        ]
+      },
+      "configmaps": [
+        "settings.yaml"
+      ],
+      "customResources": [
+        "../shared/monitor-runner-rbac.yaml"
+      ],
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-deny-fs-access",
+        "config-processing-scenario-deny-fs-access"
+      ]
+    },
+    {
+      "id": "custom-config-error",
+      "workflow": "testkube-config-test-custom-configmap-error-crs.yaml",
+      "description": "Existing ConfigTests custom-configmap-error scenario; reuses its exact workflow labels and fixtures.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map/ama-metrics-prometheus-config-configmap-with-error.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map-node/ama-metrics-prometheus-config-node-configmap-errors.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map-win/ama-metrics-prometheus-config-node-windows-configmap-errors.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-common-with-error-config-maps",
+        "config-processing-custom-config-map-error"
+      ]
+    },
+    {
+      "id": "custom-config-error-no-default-targets",
+      "workflow": "testkube-config-test-custom-configmap-error-crs.yaml",
+      "description": "Invalid custom scrape config does not enable default targets when they are disabled.",
+      "platforms": [
+        "linux"
+      ],
+      "requires": {
+        "clusterFeatures": []
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-all-targets-disabled.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map/ama-metrics-prometheus-config-configmap-with-error.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-no-default-targets-invalid-custom-config"
+      ]
+    },
+    {
+      "id": "global-labels-error",
+      "workflow": "testkube-config-test-global-ext-labels-error-crs.yaml",
+      "description": "Existing ConfigTests global-ext-labels-error scenario with the node error configmaps inherited from the preceding slot.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on.yaml",
+        "../../../test-cluster-yamls/configmaps/global-settings/ama-metrics-prometheus-config-configmap-with-global-error.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map-node/ama-metrics-prometheus-config-node-configmap-errors.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map-win/ama-metrics-prometheus-config-node-windows-configmap-errors.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-common-with-error-config-maps",
+        "config-processing-global-settings-error"
+      ]
+    },
+    {
+      "id": "controlplane-istio",
+      "workflow": "testkube-config-test-controlplane-istio-crs.yaml",
+      "description": "Existing ConfigTests controlplane-istio scenario; reuses its exact workflow labels and fixtures.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-controlplane-istio-enabled.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-common-with-config-maps",
+        "config-processing-controlplane-istio-enabled"
+      ]
+    },
+    {
       "id": "deny-filesystem-access",
       "workflow": "testkube-config-test-deny-fs-access-crs.yaml",
-      "description": "Existing ConfigTests deny-fs-access scenario.",
+      "description": "Existing ConfigTests deny-fs-access scenario with monitor enforcement checks.",
       "platforms": [
         "linux"
       ],
@@ -87,9 +389,35 @@
       "configmaps": [
         "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-deny-fs-access.yaml"
       ],
+      "customResources": [
+        "../shared/monitor-runner-rbac.yaml"
+      ],
+      "ginkgoLabels": [
+        "config-processing-deny-fs-access",
+        "config-processing-scenario-deny-fs-access"
+      ]
+    },
+    {
+      "id": "default-targets-v2",
+      "workflow": "testkube-config-test-default-targets-on-v2-crs.yaml",
+      "description": "Explicit schema-v2 default target switches with the same RS/Linux/Windows job assertions as schema v1.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on-v2.yaml"
+      ],
       "customResources": [],
       "ginkgoLabels": [
-        "config-processing-deny-fs-access"
+        "config-processing-common",
+        "config-processing-common-with-config-maps-v2",
+        "config-processing-no-config-maps"
       ]
     },
     {

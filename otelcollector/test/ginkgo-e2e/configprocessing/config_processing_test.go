@@ -1,7 +1,9 @@
 package configprocessing
 
 import (
+	"context"
 	"encoding/json"
+	"os"
 	"prometheus-collector/otelcollector/test/utils"
 	"strings"
 	"time"
@@ -11,6 +13,9 @@ import (
 	v1 "github.com/prometheus/client_golang/api/prometheus/v1"
 	"github.com/prometheus/prometheus/config"
 	_ "github.com/prometheus/prometheus/discovery/install" // Register service discovery implementations.
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	utilversion "k8s.io/apimachinery/pkg/util/version"
 )
 
@@ -44,14 +49,12 @@ var _ = DescribeTable("otelcollector is running",
 		[]string{
 			"otelcollector",
 		}, Label(utils.ConfigProcessingCommon),
-		FlakeAttempts(3),
 	),
 	Entry("when checking the ama-metrics-node daemonset pods", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector",
 		[]string{
 			"otelcollector",
 		},
 		Label(utils.ConfigProcessingCommon),
-		FlakeAttempts(3),
 	),
 )
 
@@ -70,7 +73,6 @@ var _ = DescribeTable("otelcollector is running",
 			"otelcollector",
 		},
 		Label(utils.ConfigProcessingCommon),
-		FlakeAttempts(3),
 	),
 )
 
@@ -1363,5 +1365,139 @@ var _ = Describe("deny_fs_access_through_sms setting", Label(utils.ConfigProcess
 				[]string{"cat", "/ta-configuration/targetallocator.yaml"})
 			return stdout, err
 		}, 5*time.Minute, 15*time.Second).Should(ContainSubstring("deny_fs_access_through_sms: true"))
+	})
+})
+
+var _ = Describe("Customer ConfigMap annotation selection",
+	Label("config-processing-customer-settings-v1", "config-processing-customer-settings-v2"), func() {
+		It("discovers the included annotated pod but never scrapes the excluded pod", func() {
+			Eventually(func(g Gomega) {
+				includedNamespace := utils.ScenarioNamespace("ama-settings-included")
+				excludedNamespace := utils.ScenarioNamespace("ama-settings-excluded")
+				for _, ns := range []string{includedNamespace, excludedNamespace} {
+					pod, err := K8sClient.CoreV1().Pods(ns).Get(context.Background(), "annotation-target", metav1.GetOptions{})
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(string(pod.Status.Phase)).To(Equal("Running"), ns)
+					g.Expect(pod.Status.PodIP).NotTo(BeEmpty(), ns)
+				}
+				targets, err := utils.TransitionTargets()
+				g.Expect(err).NotTo(HaveOccurred())
+				included, excluded := false, false
+				for _, target := range targets {
+					if target.ScrapePool != "kubernetes-pods" || target.Labels["kubernetes_pod_name"] != "annotation-target" {
+						continue
+					}
+					switch target.Labels["kubernetes_namespace"] {
+					case includedNamespace:
+						included = included || target.Health == "up"
+						g.Expect(target.LastScrape).To(BeTemporally(">", time.Now().Add(-5*time.Minute)))
+					case excludedNamespace:
+						excluded = true
+					}
+				}
+				g.Expect(included).To(BeTrue(), "included annotation target must be discovered and healthy")
+				g.Expect(excluded).To(BeFalse(), "excluded annotation target must not be scraped")
+			}, 8*time.Minute, 15*time.Second).Should(Succeed())
+		})
+	})
+
+var _ = Describe("Invalid custom scrape configuration with default targets disabled",
+	Label(utils.ConfigProcessingNoDefaultTargetsInvalidCustomConfig), func() {
+		It("falls back to empty_job and reports the validation failure", func() {
+			type source struct {
+				key, value string
+				linux      bool
+			}
+			sources := []source{
+				{"rsName", "ama-metrics", true},
+				{"dsName", "ama-metrics-node", true},
+			}
+			if os.Getenv("EXPECT_WINDOWS_EXPORTER") == "true" {
+				sources = append(sources, source{"dsName", "ama-metrics-win-node", false})
+			}
+			Eventually(func(g Gomega) {
+				for _, source := range sources {
+					pods, err := utils.GetPodsWithLabel(K8sClient, "kube-system", source.key, source.value)
+					g.Expect(err).NotTo(HaveOccurred())
+					responses := make([]*utils.APIResponse, len(pods))
+					for i := range responses {
+						responses[i] = &utils.APIResponse{}
+					}
+					g.Expect(utils.QueryPromUIFromPods(K8sClient, Cfg, "kube-system", source.key, source.value,
+						"prometheus-collector", "/api/v1/status/config", source.linux, true, responses)).To(Succeed())
+					for _, response := range responses {
+						var result v1.ConfigResult
+						g.Expect(json.Unmarshal(response.Data, &result)).To(Succeed())
+						cfg, err := config.Load(result.YAML, nil)
+						g.Expect(err).NotTo(HaveOccurred())
+						var jobs []string
+						for _, job := range cfg.ScrapeConfigs {
+							jobs = append(jobs, job.JobName)
+						}
+						g.Expect(jobs).To(ConsistOf("empty_job"), source.value)
+					}
+				}
+				pods, err := utils.GetPodsWithLabel(K8sClient, "kube-system", "rsName", "ama-metrics-operator-targets")
+				g.Expect(err).NotTo(HaveOccurred())
+				for _, pod := range pods {
+					logs, err := K8sClient.CoreV1().Pods("kube-system").GetLogs(pod.Name, &corev1.PodLogOptions{
+						Container: "config-reader",
+					}).DoRaw(context.Background())
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(string(logs)).To(ContainSubstring("Prometheus custom config validation failed"), pod.Name)
+				}
+			}, 8*time.Minute, 15*time.Second).Should(Succeed())
+		})
+	})
+
+var _ = Describe("Monitor filesystem access enforcement", Label("config-processing-scenario-deny-fs-access"), func() {
+	BeforeEach(func() {
+		Expect(os.Getenv("SCENARIO_RUN_ID")).To(MatchRegexp(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`))
+	})
+	It("drops ServiceMonitor file references while retaining a file-free control", func() {
+		denied := []string{}
+		for _, endpoint := range []map[string]interface{}{
+			{"port": "ba-metrics", "bearerTokenFile": "/ama-e2e-nonexistent/token"},
+			{"port": "ba-metrics", "tlsConfig": map[string]interface{}{"caFile": "/ama-e2e-nonexistent/ca"}},
+			{"port": "ba-metrics", "tlsConfig": map[string]interface{}{
+				"certFile": "/ama-e2e-nonexistent/cert", "keyFile": "/ama-e2e-nonexistent/key"}},
+		} {
+			denied = append(denied, createMonitor("servicemonitors", "default", endpoint))
+		}
+		allowed := createMonitor("servicemonitors", "default", map[string]interface{}{"port": "ba-metrics"})
+		expectMonitorJobs([]string{allowed}, denied)
+	})
+
+	It("rejects unsupported PodMonitor file references at strict CRD admission", func() {
+		client := utils.MonitorClient("podmonitors", "default")
+		monitor, err := client.Create(context.Background(),
+			utils.MonitorObject("podmonitors", "default", map[string]interface{}{
+				"port": "ba-metrics", "bearerTokenFile": "/ama-e2e-nonexistent/token",
+			}, scenarioRunLabels()), metav1.CreateOptions{FieldValidation: "Strict"})
+		if err == nil {
+			DeferCleanup(func() {
+				Expect(client.Delete(context.Background(), monitor.GetName(), metav1.DeleteOptions{})).To(Succeed())
+			})
+		}
+		Expect(apierrors.IsBadRequest(err) || apierrors.IsInvalid(err)).To(BeTrue(), "PodMonitor schema must reject, not silently prune, unsupported local-file fields: %v", err)
+		Expect(err.Error()).To(ContainSubstring("bearerTokenFile"))
+	})
+})
+
+func scenarioRunLabels() map[string]interface{} {
+	runID := os.Getenv("SCENARIO_RUN_ID")
+	if runID == "" {
+		return nil
+	}
+	return map[string]interface{}{"ama-metrics.azure.com/scenario-run": runID}
+}
+
+func createMonitor(resource, namespace string, endpoint map[string]interface{}) string {
+	return utils.CreateMonitor(resource, namespace, endpoint, scenarioRunLabels())
+}
+
+var _ = Describe("Dedicated Windows kube-proxy ingestion", Label(utils.ConfigProcessingWindowsKubeProxy), func() {
+	It("observes the actual node endpoint and fresh healthy per-node AMW samples", func() {
+		utils.ExpectWindowsKubeProxy(utils.TransitionAPI(), utils.TransitionCluster(), time.Now())
 	})
 })

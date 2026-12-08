@@ -16,7 +16,10 @@ param windowsAdminPassword string = ''
 
 @minLength(1)
 param nodePools nodePool[]
+@allowed(['azure', 'cilium'])
+param dataplane string = 'azure'
 param privateApi bool = false
+param acns bool = false
 param privateMonitoring bool = false
 param proxyEnabled bool = false
 param proxyCustomCa bool = false
@@ -225,12 +228,19 @@ resource cluster 'Microsoft.ContainerService/managedClusters@2025-07-01' = if (!
     networkProfile: {
       networkPlugin: 'azure'
       networkPluginMode: 'overlay'
+      networkDataplane: dataplane
+      networkPolicy: dataplane == 'cilium' ? 'cilium' : null
       outboundType: 'loadBalancer'
       loadBalancerSku: 'standard'
       loadBalancerProfile: { managedOutboundIPs: { count: 1 } }
       podCidr: '10.244.0.0/16'
       serviceCidr: '10.0.0.0/16'
       dnsServiceIP: '10.0.0.10'
+      advancedNetworking: {
+        enabled: acns
+        observability: { enabled: acns }
+        security: { enabled: acns && dataplane == 'cilium' }
+      }
     }
     agentPoolProfiles: [for pool in nodePools: {
       name: pool.name
@@ -445,6 +455,15 @@ resource queryDns 'Microsoft.Network/privateEndpoints/privateDnsZoneGroups@2024-
       properties: { privateDnsZoneId: zones[length(monitorZoneNames)].id }
     }]
   }
+}
+
+resource retainCilium 'Microsoft.Authorization/locks@2020-05-01' = if (scenarioId == 'acns-cilium') {
+  name: 'retain-acns-cilium'
+  properties: {
+    level: 'CanNotDelete'
+    notes: 'Persistent managed ACNS Cilium scenario; retain for future candidate runs.'
+  }
+  dependsOn: [cluster, workspace]
 }
 
 output clusterId string = proxyBootstrapOnly ? '' : cluster!.id

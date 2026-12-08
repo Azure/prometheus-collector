@@ -1,6 +1,7 @@
 package livenessprobe
 
 import (
+	"context"
 	"fmt"
 	"prometheus-collector/otelcollector/test/utils"
 	"time"
@@ -30,7 +31,6 @@ var _ = Describe("When replicaset prometheus-collector container liveness probe 
 			// Wait for all processes in pod to start up before running any other tests
 			time.Sleep(120 * time.Second)
 		},
-		// A fresh container waits initialDelaySeconds=120, then 3x15s probe failures, before restarting.
 		Entry("otelcollector is not running, the container should restart", "kube-system", "rsName", "ama-metrics", "prometheus-collector",
 			"OpenTelemetryCollector is not running", "otelcollector", int64(240),
 		),
@@ -38,16 +38,16 @@ var _ = Describe("When replicaset prometheus-collector container liveness probe 
 			"Metrics Extension is not running (configuration exists)", "MetricsExtension", int64(240),
 		),
 		Entry("mdsd is not running, the container should restart", "kube-system", "rsName", "ama-metrics", "prometheus-collector",
-			"mdsd is not running (configuration exists)", "mdsd -a -A -e", int64(240), Label(utils.MDSDLabel),
+			"mdsd not running (configuration exists)", "mdsd -a -A -e", int64(240), Label(utils.MDSDLabel),
 		),
 	)
 
 	Specify("the ama-metrics-prometheus-config configmap has updated, the container should restart", func() {
 		changed := time.Now()
-		err := utils.GetAndUpdateConfigMap(K8sClient, "ama-metrics-prometheus-config", "kube-system")
-		Expect(err).NotTo(HaveOccurred())
-		err = utils.WatchForPodRestart(K8sClient, "kube-system", "rsName", "ama-metrics", 120, "prometheus-collector",
-			"inotifyoutput.txt has been updated - config changed",
+		err := utils.WatchForPodRestart(K8sClient, "kube-system", "rsName", "ama-metrics", 120, "prometheus-collector",
+			"inotifyoutput.txt has been updated - config changed", func(ctx context.Context) error {
+				return utils.GetAndUpdateConfigMap(ctx, K8sClient, "ama-metrics-prometheus-config", "kube-system")
+			},
 		)
 		Expect(err).NotTo(HaveOccurred())
 		// config-reader also reloads and rotates the client TLS Secret; its reprojection restarts the collector again.
@@ -55,10 +55,10 @@ var _ = Describe("When replicaset prometheus-collector container liveness probe 
 	})
 
 	Specify("the TokenConfig.json file has updated from mdsd, the container should restart", Label(utils.MDSDLabel), func() {
-		err := utils.GetAndUpdateTokenConfig(K8sClient, Cfg, "kube-system", "rsName", "ama-metrics", "prometheus-collector", []string{"bash", "-c", linuxTokenConfigUpdate})
-		Expect(err).NotTo(HaveOccurred())
-		err = utils.WatchForPodRestart(K8sClient, "kube-system", "rsName", "ama-metrics", 180, "prometheus-collector",
-			"inotifyoutput-mdsd-config.txt has been updated - mdsd config changed",
+		err := utils.WatchForPodRestart(K8sClient, "kube-system", "rsName", "ama-metrics", 180, "prometheus-collector",
+			"inotifyoutput-mdsd-config.txt has been updated - mdsd config changed", func(ctx context.Context) error {
+				return utils.GetAndUpdateTokenConfig(ctx, K8sClient, Cfg, "kube-system", "rsName", "ama-metrics", "prometheus-collector", []string{"bash", "-c", linuxTokenConfigUpdate})
+			},
 		)
 		Expect(err).NotTo(HaveOccurred())
 		// The next suite queries replicas immediately. Zero cutoff: config-reader doesn't reload for TokenConfig.
@@ -83,25 +83,25 @@ var _ = Describe("When the daemonset prometheus-collector container liveness pro
 			"Metrics Extension is not running (configuration exists)", "MetricsExtension", int64(180), FlakeAttempts(2),
 		),
 		Entry("mdsd is not running, the container should restart", "kube-system", "dsName", "ama-metrics-node", "prometheus-collector",
-			"mdsd is not running (configuration exists)", "mdsd -a -A -e", int64(180), FlakeAttempts(2), Label(utils.MDSDLabel),
+			"mdsd not running (configuration exists)", "mdsd -a -A -e", int64(180), FlakeAttempts(2), Label(utils.MDSDLabel),
 		),
 	)
 
 	It("the ama-metrics-config-node configmap has updated, the container should restart", Label(utils.LinuxDaemonsetCustomConfig), func() {
-		err := utils.GetAndUpdateConfigMap(K8sClient, "ama-metrics-prometheus-config-node", "kube-system")
-		Expect(err).NotTo(HaveOccurred())
-		err = utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-node", 180, "prometheus-collector",
-			"inotifyoutput.txt has been updated - config changed",
+		err := utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-node", 180, "prometheus-collector",
+			"inotifyoutput.txt has been updated - config changed", func(ctx context.Context) error {
+				return utils.GetAndUpdateConfigMap(ctx, K8sClient, "ama-metrics-prometheus-config-node", "kube-system")
+			},
 		)
 		Expect(err).NotTo(HaveOccurred())
 		time.Sleep(180 * time.Second)
 	})
 
 	Specify("the TokenConfig.json file has updated from mdsd, the container should restart", Label(utils.MDSDLabel), func() {
-		err := utils.GetAndUpdateTokenConfig(K8sClient, Cfg, "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", []string{"bash", "-c", linuxTokenConfigUpdate})
-		Expect(err).NotTo(HaveOccurred())
-		err = utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-node", 180, "prometheus-collector",
-			"inotifyoutput-mdsd-config.txt has been updated - mdsd config changed",
+		err := utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-node", 180, "prometheus-collector",
+			"inotifyoutput-mdsd-config.txt has been updated - mdsd config changed", func(ctx context.Context) error {
+				return utils.GetAndUpdateTokenConfig(ctx, K8sClient, Cfg, "kube-system", "dsName", "ama-metrics-node", "prometheus-collector", []string{"bash", "-c", linuxTokenConfigUpdate})
+			},
 		)
 		Expect(err).NotTo(HaveOccurred())
 	})
@@ -117,33 +117,32 @@ var _ = Describe("When the windows prometheus-collector container liveness probe
 			// Wait for all processes in pod to start up before running any other tests
 			time.Sleep(240 * time.Second)
 		},
-		// A fresh Windows container waits initialDelaySeconds=300, then 3x60s probe failures, before restarting.
 		Entry("otelcollector is not running, the container should restart", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector",
-			"", "otelcollector", int64(600), FlakeAttempts(2),
+			"OpenTelemetryCollector is not running", "otelcollector", int64(600), FlakeAttempts(2),
 		),
 		Entry("MetricsExtension is not running, the container should restart", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector",
-			"", "MetricsExtension.Native", int64(600), FlakeAttempts(2),
+			"Metrics Extension is not running (configuration exists)", "MetricsExtension.Native", int64(600), FlakeAttempts(2),
 		),
 		Entry("mdsd is not running, the container should restart", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector",
-			"", "MonAgentLauncher", int64(600), FlakeAttempts(2), Label(utils.MDSDLabel),
+			"mdsd not running (configuration exists)", "MonAgentLauncher", int64(600), FlakeAttempts(2), Label(utils.MDSDLabel),
 		),
 	)
 
 	It("the prometheus config for the windows daemonset has updated, the container should restart", func() {
-		err := utils.GetAndUpdateConfigMap(K8sClient, "ama-metrics-prometheus-config-node-windows", "kube-system")
-		Expect(err).NotTo(HaveOccurred())
-		err = utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-win-node", 300, "prometheus-collector",
-			"",
+		err := utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-win-node", int64(600), "prometheus-collector",
+			"Config Map Updated or DCR/DCE updated since agent started", func(ctx context.Context) error {
+				return utils.GetAndUpdateConfigMap(ctx, K8sClient, "ama-metrics-prometheus-config-node-windows", "kube-system")
+			},
 		)
 		Expect(err).NotTo(HaveOccurred())
 		utils.WaitForWindowsSettled(time.Time{})
 	})
 
 	Specify("the TokenConfig.json file has updated from mdsd, the container should restart", Label(utils.MDSDLabel), func() {
-		err := utils.GetAndUpdateTokenConfig(K8sClient, Cfg, "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", []string{"powershell", "-Command", "echo ' ' >> C:\\opt\\genevamonitoringagent\\datadirectory\\mcs\\metricsextension\\TokenConfig.json"})
-		Expect(err).NotTo(HaveOccurred())
-		err = utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-win-node", 300, "prometheus-collector",
-			"",
+		err := utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-win-node", int64(600), "prometheus-collector",
+			"Config Map Updated or DCR/DCE updated since agent started", func(ctx context.Context) error {
+				return utils.GetAndUpdateTokenConfig(ctx, K8sClient, Cfg, "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", []string{"powershell", "-Command", "echo ' ' >> C:\\opt\\genevamonitoringagent\\datadirectory\\mcs\\metricsextension\\TokenConfig.json"})
+			},
 		)
 		Expect(err).NotTo(HaveOccurred())
 		// The next suite can start seconds later and hit a Windows collector mid-restart.

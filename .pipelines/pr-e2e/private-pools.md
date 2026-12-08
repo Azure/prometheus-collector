@@ -89,8 +89,10 @@ run in parallel.
 | ID | Environment | ID | Environment |
 |---|---|---|---|
 | 32 | `-default` | 37 | `-ampls-proxy` |
-| 34 | `-ampls` | 40 | `-otlp` |
-| 35 | `-proxy` | 36 | `-proxy-custom-ca` |
+| 33 | `-operator-secret-watch` | 38 | `-acns` |
+| 34 | `-ampls` | 39 | `-acns-cilium` |
+| 35 | `-proxy` | 40 | `-otlp` |
+| 36 | `-proxy-custom-ca` | | |
 
 ## Recreate from scratch
 

@@ -68,7 +68,7 @@ steps:
       subscription="$(az account show --query id -o tsv)"
       [[ -n "$subscription" ]] || { echo "Azure service connection has no active subscription" >&2; exit 1; }
       max_run_seconds=28800
-      if [[ "$SCENARIO" == default ]]; then max_run_seconds=86400; fi
+      if [[ "$SCENARIO" == default || "$SCENARIO" == acns ]]; then max_run_seconds=86400; fi
       SCENARIO_RUN_ID="$("$PYTHON" -c 'import uuid; print(uuid.uuid4())')"
       "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/run-scenario.py" run \
         --scenario "$SCENARIO" --run-id "$SCENARIO_RUN_ID" \
@@ -98,6 +98,7 @@ steps:
     searchFolder: $(scenarioEvidence)
     testResultsFiles: |
       */configprocessing/testkube-executions/**/artifacts/**/junit.xml
+      */alias-ingestion/testkube-executions/**/artifacts/**/junit.xml
       health/**/artifacts/**/junit.xml
     failTaskOnFailedTests: true
     failTaskOnMissingResultsFile: true
