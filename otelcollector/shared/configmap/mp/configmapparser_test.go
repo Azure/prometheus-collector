@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io/ioutil"
 	"os"
+	"path/filepath"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -77,7 +78,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 			err := checkEnvVars(envVars)
 			Expect(err).NotTo(HaveOccurred())
 
-			checkHashMaps(configMapKeepListEnvVarPath, map[string]string {
+			checkHashMaps(configMapKeepListEnvVarPath, withNewKeepLists(map[string]string {
 				"KUBELET_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",kubeletRegex_minimal_mac),
 				"COREDNS_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",coreDNSRegex_minimal_mac),
 				"CADVISOR_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",cadvisorRegex_minimal_mac),
@@ -91,10 +92,10 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"KAPPIEBASIC_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",kappiebasicRegex_minimal_mac),
 				"NETWORKOBSERVABILITYRETINA_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",networkobservabilityRetinaRegex_minimal_mac),
 				"NETWORKOBSERVABILITYHUBBLE_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",networkobservabilityHubbleRegex_minimal_mac),
-				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": "",
-			})
+				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",networkobservabilityCiliumRegex_minimal_mac),
+			}, true))
 
-			checkHashMaps(scrapeIntervalEnvVarPath, map[string]string {
+			checkHashMaps(scrapeIntervalEnvVarPath, withNewIntervals(map[string]string {
 				"KUBELET_SCRAPE_INTERVAL": "30s",
 				"COREDNS_SCRAPE_INTERVAL": "30s",
 				"CADVISOR_SCRAPE_INTERVAL": "30s",
@@ -110,7 +111,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"NETWORKOBSERVABILITYRETINA_SCRAPE_INTERVAL": "30s",
 				"NETWORKOBSERVABILITYHUBBLE_SCRAPE_INTERVAL": "30s",
 				"NETWORKOBSERVABILITYCILIUM_SCRAPE_INTERVAL": "30s",
-			})
+			}))
 
 			mergedFileContents, err := ioutil.ReadFile(mergedDefaultConfigPath)
 			Expect(err).NotTo(HaveOccurred())
@@ -170,7 +171,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 			err := checkEnvVars(envVars)
 			Expect(err).NotTo(HaveOccurred())
 
-			checkHashMaps(configMapKeepListEnvVarPath, map[string]string {
+			checkHashMaps(configMapKeepListEnvVarPath, withNewKeepLists(map[string]string {
 				"KUBELET_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",kubeletRegex_minimal_mac),
 				"COREDNS_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",coreDNSRegex_minimal_mac),
 				"CADVISOR_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",cadvisorRegex_minimal_mac),
@@ -184,10 +185,10 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"KAPPIEBASIC_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",kappiebasicRegex_minimal_mac),
 				"NETWORKOBSERVABILITYRETINA_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",networkobservabilityRetinaRegex_minimal_mac),
 				"NETWORKOBSERVABILITYHUBBLE_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",networkobservabilityHubbleRegex_minimal_mac),
-				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": "",
-			})
+				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",networkobservabilityCiliumRegex_minimal_mac),
+			}, true))
 
-			checkHashMaps(scrapeIntervalEnvVarPath, map[string]string {
+			checkHashMaps(scrapeIntervalEnvVarPath, withNewIntervals(map[string]string {
 				"KUBELET_SCRAPE_INTERVAL": "30s",
 				"COREDNS_SCRAPE_INTERVAL": "30s",
 				"CADVISOR_SCRAPE_INTERVAL": "30s",
@@ -203,7 +204,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"NETWORKOBSERVABILITYRETINA_SCRAPE_INTERVAL": "30s",
 				"NETWORKOBSERVABILITYHUBBLE_SCRAPE_INTERVAL": "30s",
 				"NETWORKOBSERVABILITYCILIUM_SCRAPE_INTERVAL": "30s",
-			})
+			}))
 
 			mergedFileContents, err := ioutil.ReadFile(mergedDefaultConfigPath)
 			Expect(err).NotTo(HaveOccurred())
@@ -247,7 +248,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"AZMON_DEFAULT_METRIC_ACCOUNT_NAME":                "",
 				"AZMON_CLUSTER_LABEL":                              "",
 				"AZMON_CLUSTER_ALIAS":                              "",
-				"AZMON_OPERATOR_ENABLED_CHART_SETTING":              "false",
+				"AZMON_OPERATOR_ENABLED_CHART_SETTING":              "true",
 				"AZMON_OPERATOR_ENABLED":                            "true",
 				"AZMON_OPERATOR_ENABLED_CFG_MAP_SETTING":            "",
 				"AZMON_PROMETHEUS_KUBELET_SCRAPING_ENABLED":         "true",
@@ -274,7 +275,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 			err := checkEnvVars(envVars)
 			Expect(err).NotTo(HaveOccurred())
 			
-			checkHashMaps(configMapKeepListEnvVarPath, map[string]string {
+			checkHashMaps(configMapKeepListEnvVarPath, withNewKeepLists(map[string]string {
 				"KUBELET_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",kubeletRegex_minimal_mac),
 				"COREDNS_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",coreDNSRegex_minimal_mac),
 				"CADVISOR_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",cadvisorRegex_minimal_mac),
@@ -288,10 +289,10 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"KAPPIEBASIC_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",kappiebasicRegex_minimal_mac),
 				"NETWORKOBSERVABILITYRETINA_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",networkobservabilityRetinaRegex_minimal_mac),
 				"NETWORKOBSERVABILITYHUBBLE_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",networkobservabilityHubbleRegex_minimal_mac),
-				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": "",
-			})
+				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("|%s",networkobservabilityCiliumRegex_minimal_mac),
+			}, true))
 
-			checkHashMaps(scrapeIntervalEnvVarPath, map[string]string {
+			checkHashMaps(scrapeIntervalEnvVarPath, withNewIntervals(map[string]string {
 				"KUBELET_SCRAPE_INTERVAL": "30s",
 				"COREDNS_SCRAPE_INTERVAL": "30s",
 				"CADVISOR_SCRAPE_INTERVAL": "30s",
@@ -307,7 +308,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"NETWORKOBSERVABILITYRETINA_SCRAPE_INTERVAL": "30s",
 				"NETWORKOBSERVABILITYHUBBLE_SCRAPE_INTERVAL": "30s",
 				"NETWORKOBSERVABILITYCILIUM_SCRAPE_INTERVAL": "30s",
-			})
+			}))
 
 			mergedFileContents, err := ioutil.ReadFile(mergedDefaultConfigPath)
 			Expect(err).NotTo(HaveOccurred())
@@ -343,9 +344,10 @@ var _ = Describe("Configmapparser", Ordered, func() {
 
 			schemaVersionFile = createTempFile("schema-version", "v1")
 			configVersionFile = createTempFile("config-version", "ver1")
-			configMapMountPathForPodAnnotation = createTempFile("podannotation", `podannotationnamespaceregex = ".*|value"`)
-			collectorSettingsMountPath = createTempFile("collector-settings", `cluster_alias = "alias"`)
-			defaultSettingsMountPath = createTempFile("default-settings", `
+			writeSettings(map[string]string{
+				"pod-annotation-based-scraping": `podannotationnamespaceregex = ".*|value"`,
+				"prometheus-collector-settings": `cluster_alias = "alias"`,
+				"default-scrape-settings-enabled": `
 				kubelet = true
 				coredns = true
 				cadvisor = true
@@ -360,9 +362,9 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				networkobservabilityHubble = true
 				networkobservabilityCilium = true
 				prometheuscollectorhealth = true
-			`)
-			configMapDebugMountPath = createTempFile("debug-mode", `enabled = true`)
-			configMapKeepListMountPath = createTempFile("keep-list", `
+			`,
+				"debug-mode": `enabled = true`,
+				"default-targets-metrics-keep-list": `
 				kubelet = "test.*|test2"
 				coredns = "test.*|test2"
 				cadvisor = "test.*|test2"
@@ -378,8 +380,8 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				networkobservabilityHubble = "test.*|test2"
 				networkobservabilityCilium = "test.*|test2"
 				minimalingestionprofile = true
-			`)
-			configMapScrapeIntervalMountPath = createTempFile("scrape-interval", `
+			`,
+				"default-targets-scrape-interval-settings": `
 				kubelet = "15s"
 				coredns = "15s"
 				cadvisor = "15s"
@@ -395,7 +397,8 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				networkobservabilityCilium = "15s"
 				prometheuscollectorhealth = "15s"
 				podannotations = "15s"
-			`)
+			`,
+			})
 
 			setupProcessedFiles()
 
@@ -404,7 +407,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 			envVars := map[string]string {
 				"AZMON_AGENT_CFG_SCHEMA_VERSION": "v1",
 				"AZMON_AGENT_CFG_FILE_VERSION":   "ver1",
-			  "AZMON_PROMETHEUS_POD_ANNOTATION_NAMESPACES_REGEX": "'.*|value'",
+			  "AZMON_PROMETHEUS_POD_ANNOTATION_NAMESPACES_REGEX": ".*|value",
 				"AZMON_DEFAULT_METRIC_ACCOUNT_NAME":                "",
 				"AZMON_CLUSTER_LABEL":                              "alias",
 				"AZMON_CLUSTER_ALIAS":                              "alias",
@@ -435,7 +438,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 			err := checkEnvVars(envVars)
 			Expect(err).NotTo(HaveOccurred())
 
-			checkHashMaps(configMapKeepListEnvVarPath, map[string]string {
+			checkHashMaps(configMapKeepListEnvVarPath, withNewKeepLists(map[string]string {
 				"KUBELET_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("test.*|test2|%s",kubeletRegex_minimal_mac),
 				"COREDNS_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("test.*|test2|%s",coreDNSRegex_minimal_mac),
 				"CADVISOR_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("test.*|test2|%s",cadvisorRegex_minimal_mac),
@@ -449,10 +452,10 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"KAPPIEBASIC_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("test.*|test2|%s",kappiebasicRegex_minimal_mac),
 				"NETWORKOBSERVABILITYRETINA_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("test.*|test2|%s",networkobservabilityRetinaRegex_minimal_mac),
 				"NETWORKOBSERVABILITYHUBBLE_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("test.*|test2|%s",networkobservabilityHubbleRegex_minimal_mac),
-				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": "test.*|test2",
-			})
+				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": fmt.Sprintf("test.*|test2|%s",networkobservabilityCiliumRegex_minimal_mac),
+			}, true))
 
-			checkHashMaps(scrapeIntervalEnvVarPath, map[string]string {
+			checkHashMaps(scrapeIntervalEnvVarPath, withNewIntervals(map[string]string {
 				"KUBELET_SCRAPE_INTERVAL": "15s",
 				"COREDNS_SCRAPE_INTERVAL": "15s",
 				"CADVISOR_SCRAPE_INTERVAL": "15s",
@@ -468,7 +471,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"NETWORKOBSERVABILITYRETINA_SCRAPE_INTERVAL": "15s",
 				"NETWORKOBSERVABILITYHUBBLE_SCRAPE_INTERVAL": "15s",
 				"NETWORKOBSERVABILITYCILIUM_SCRAPE_INTERVAL": "15s",
-			})
+			}))
 		})
 
 		It("should process the config for the Linux Daemonset", func() {
@@ -499,11 +502,12 @@ var _ = Describe("Configmapparser", Ordered, func() {
 
 			schemaVersionFile = createTempFile("schema-version", "v1")
 			configVersionFile = createTempFile("config-version", "ver1")
-			configMapMountPathForPodAnnotation = createTempFile("podannotation", "")
-			collectorSettingsMountPath = createTempFile("collector-settings", "")
-			defaultSettingsMountPath = createTempFile("default-settings", "")
-			configMapDebugMountPath = createTempFile("debug-mode", "")
-			configMapKeepListMountPath = createTempFile("keep-list", `
+			writeSettings(map[string]string{
+				"pod-annotation-based-scraping": "",
+				"prometheus-collector-settings": "",
+				"default-scrape-settings-enabled": "",
+				"debug-mode": "",
+				"default-targets-metrics-keep-list": `
 				kubelet = "test.*|test2"
 				coredns = "test.*|test2"
 				cadvisor = "test.*|test2"
@@ -519,14 +523,15 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				networkobservabilityHubble = "test.*|test2"
 				networkobservabilityCilium = "test.*|test2"
 				minimalingestionprofile = false
-			`)
-			configMapScrapeIntervalMountPath = createTempFile("scrape-interval", ``)
+			`,
+				"default-targets-scrape-interval-settings": ``,
+			})
 
 			setupProcessedFiles()
 
 			Configmapparser()
 
-			checkHashMaps(configMapKeepListEnvVarPath, map[string]string {
+			checkHashMaps(configMapKeepListEnvVarPath, withNewKeepLists(map[string]string {
 				"KUBELET_METRICS_KEEP_LIST_REGEX": "test.*|test2",
 				"COREDNS_METRICS_KEEP_LIST_REGEX": "test.*|test2",
 				"CADVISOR_METRICS_KEEP_LIST_REGEX": "test.*|test2",
@@ -541,7 +546,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"NETWORKOBSERVABILITYRETINA_METRICS_KEEP_LIST_REGEX": "test.*|test2",
 				"NETWORKOBSERVABILITYHUBBLE_METRICS_KEEP_LIST_REGEX": "test.*|test2",
 				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": "test.*|test2",
-			})
+			}, false))
 		})
 
 		It("should handle it being set to false with no keeplist regex values", func() {
@@ -558,14 +563,16 @@ var _ = Describe("Configmapparser", Ordered, func() {
 
 			schemaVersionFile = createTempFile("schema-version", "v1")
 			configVersionFile = createTempFile("config-version", "ver1")
-			configMapMountPathForPodAnnotation = createTempFile("podannotation", "")
-			collectorSettingsMountPath = createTempFile("collector-settings", "")
-			defaultSettingsMountPath = createTempFile("default-settings", "")
-			configMapDebugMountPath = createTempFile("debug-mode", "")
-			configMapKeepListMountPath = createTempFile("keep-list", `
+			writeSettings(map[string]string{
+				"pod-annotation-based-scraping": "",
+				"prometheus-collector-settings": "",
+				"default-scrape-settings-enabled": "",
+				"debug-mode": "",
+				"default-targets-metrics-keep-list": `
 				minimalingestionprofile = false
-			`)
-			configMapScrapeIntervalMountPath = createTempFile("scrape-interval", ``)
+			`,
+				"default-targets-scrape-interval-settings": ``,
+			})
 
 			podAnnotationEnvVarPath = createTempFile("podannotation-envvar", "")
 			collectorSettingsEnvVarPath = createTempFile("collector-settings-envvar", "")
@@ -576,7 +583,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 
 			Configmapparser()
 
-			checkHashMaps(configMapKeepListEnvVarPath, map[string]string {
+			checkHashMaps(configMapKeepListEnvVarPath, withNewKeepLists(map[string]string {
 				"KUBELET_METRICS_KEEP_LIST_REGEX": "",
 				"COREDNS_METRICS_KEEP_LIST_REGEX": "",
 				"CADVISOR_METRICS_KEEP_LIST_REGEX": "",
@@ -591,7 +598,7 @@ var _ = Describe("Configmapparser", Ordered, func() {
 				"NETWORKOBSERVABILITYRETINA_METRICS_KEEP_LIST_REGEX": "",
 				"NETWORKOBSERVABILITYHUBBLE_METRICS_KEEP_LIST_REGEX": "",
 				"NETWORKOBSERVABILITYCILIUM_METRICS_KEEP_LIST_REGEX": "",
-			})
+			}, false))
 		})
 	})	
 })
@@ -622,14 +629,50 @@ func checkHashMaps(filepath string, expectedHash map[string]string) {
 	Expect(hash).To(BeComparableTo(expectedHash))
 }
 
+// withNewIntervals adds scrape intervals for targets these specs don't customize.
+func withNewIntervals(expected map[string]string) map[string]string {
+	for _, key := range []string{"ACSTORCAPACITYPROVISIONER_SCRAPE_INTERVAL", "ACSTORMETRICSEXPORTER_SCRAPE_INTERVAL", "LOCALCSIDRIVER_SCRAPE_INTERVAL",
+		"ZTUNNEL_SCRAPE_INTERVAL", "ISTIOCNI_SCRAPE_INTERVAL", "DCGMEXPORTER_SCRAPE_INTERVAL", "CONTROLPLANE_ISTIO_SCRAPE_INTERVAL"} {
+		expected[key] = "30s"
+	}
+	return expected
+}
+
 func setEnvVars(envVars map[string]string) {
 	for key, value := range envVars {
 		os.Setenv(key, value)
 	}
 }
 
+// withNewKeepLists adds keep lists that these specs don't customize: "|<minimal>" when the minimal profile is on, else "".
+func withNewKeepLists(expected map[string]string, minimal bool) map[string]string {
+	for key, regex := range map[string]string{
+		"ACSTORCAPACITYPROVISONER_KEEP_LIST_REGEX": acstorCapacityProvisionerRegex_minimal_mac,
+		"ACSTORMETRICSEXPORTER_KEEP_LIST_REGEX":    acstorMetricsExporter_minimal_mac,
+		"LOCALCSIDRIVER_KEEP_LIST_REGEX":           localCsiDriver_minimal_mac,
+		"ZTUNNEL_METRICS_KEEP_LIST_REGEX":          ztunnel_minimal_mac,
+		"ISTIOCNI_METRICS_KEEP_LIST_REGEX":         istioCni_minimal_mac,
+		"DCGMEXPORTER_METRICS_KEEP_LIST_REGEX":     dcgmexporter_minimal_mac,
+		"CONTROLPLANE_ISTIO_KEEP_LIST_REGEX":       controlplaneIstio_minimal_mac,
+	} {
+		expected[key] = ""
+		if minimal {
+			expected[key] = "|" + regex
+		}
+	}
+	return expected
+}
+
+func writeSettings(sections map[string]string) {
+	configMapSettingsDir = GinkgoT().TempDir()
+	for name, content := range sections {
+		Expect(os.WriteFile(filepath.Join(configMapSettingsDir, name), []byte(content), 0644)).To(Succeed())
+	}
+}
+
 func setupConfigFiles(defaultPath bool) {
 	if defaultPath {
+		configMapSettingsDir = filepath.Join(GinkgoT().TempDir(), "missing")
 		configMapDebugMountPath   = "/etc/config/settings/debug-mode"
 		replicaSetCollectorConfig = "/opt/microsoft/otelcollector/collector-config-replicaset.yml"
 		defaultSettingsMountPath = "/etc/config/settings/default-scrape-settings"
@@ -642,12 +685,14 @@ func setupConfigFiles(defaultPath bool) {
 	} else {
 		schemaVersionFile = createTempFile("schema-version", "v1")
 		configVersionFile = createTempFile("config-version", "ver1")
-		configMapMountPathForPodAnnotation = createTempFile("podannotation", "")
-		collectorSettingsMountPath = createTempFile("collector-settings", "")
-		defaultSettingsMountPath = createTempFile("default-settings", "")
-		configMapDebugMountPath = createTempFile("debug-mode", "")
-		configMapKeepListMountPath = createTempFile("keep-list", "")
-		configMapScrapeIntervalMountPath = createTempFile("scrape-interval", "")
+		writeSettings(map[string]string{
+			"pod-annotation-based-scraping":            "",
+			"prometheus-collector-settings":            "",
+			"default-scrape-settings-enabled":          "",
+			"debug-mode":                               "",
+			"default-targets-metrics-keep-list":        "",
+			"default-targets-scrape-interval-settings": "",
+		})
 		replicaSetCollectorConfig = "./testdata/collector-config-replicaset.yml"
 	}
 }

@@ -193,8 +193,7 @@ func Configmapparser() {
 			log.Printf("Using defaults as error parsing files: %v\n", err)
 		}
 	} else if os.Getenv("AZMON_AGENT_CFG_SCHEMA_VERSION") == "v1" {
-		configDir := "/etc/config/settings"
-		metricsConfigBySection, err = shared.ParseV1Config(configDir)
+		metricsConfigBySection, err = shared.ParseV1Config(configMapSettingsDir)
 		if err != nil {
 			log.Printf("Using defaults as error parsing config: %v\n", err)
 		}
@@ -207,7 +206,7 @@ func Configmapparser() {
 	if os.Getenv("AZMON_AGENT_CFG_SCHEMA_VERSION") == "v2" {
 		configmapVer = "v2"
 	} else if os.Getenv("AZMON_AGENT_CFG_SCHEMA_VERSION") == "v1" {
-		files, err := os.ReadDir("/etc/config/settings")
+		files, err := os.ReadDir(configMapSettingsDir)
 		if err == nil {
 			for _, file := range files {
 				if file.IsDir() || strings.HasPrefix(file.Name(), ".") {
