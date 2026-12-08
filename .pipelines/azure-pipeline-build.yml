@@ -28,12 +28,12 @@ variables:
   IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranchName'], 'otelcollector-upgrade-')]
   BUILD_WINDOWS: true
   Codeql.Enabled: true
+  GOTOOLCHAIN: 'local'
   GOLANG_VERSION: '1.26.11'
   FLUENTBIT_GOLANG_VERSION: '1.26.10'
   TESTKUBE_GOLANG_VERSION: '1.26.10'
   FLUENT_BIT_VERSION: '4.2.2'
   PROMETHEUS_VERSION: '3.2.1'
-  HELM_VERSION: '3.12.3'
   ORAS_IMAGE: 'mcr.microsoft.com/oss/v2/oras-project/oras:v1.4.0-3@sha256:f35cc587e46e623e1eb2b81b7d5c643acd264e229708db55b5575c57665d5c4c'
   TRIVY_IMAGE: 'mcr.microsoft.com/oss/v2/aquasecurity/trivy:v0.76.2-3@sha256:5fc77a14af53a2ece5f6ea6a139af07809081435657e3fc2bbefcef279a559a9'
   QEMU_BINFMT_IMAGE: 'mcr.microsoft.com/mirror/docker/tonistiigi/binfmt:qemu-v9.2.2-52@sha256:1b804311fe87047a4c96d38b4b3ef6f62fca8cd125265917a9e3dc3c996c39e6'
@@ -48,6 +48,9 @@ extends:
   parameters:
     featureFlags:
       disableNetworkIsolation: true
+      golang:
+        internalModuleProxy:
+          enabled: true
     pool:
       name: Azure-Pipelines-CI-Test-EO
       image: ci-1es-managed-ubuntu-2204
@@ -205,11 +208,9 @@ extends:
             echo $(Build.BuildNumber) > "$(Build.SourcesDirectory)/.pipelines/deployment/ServiceGroupRoot/buildver.txt"
             echo $(Build.BuildNumber) > "$(Build.SourcesDirectory)/.pipelines/deployment/arc-extension-release/ServiceGroupRoot/buildver.txt"
           displayName: 'Ev2: package artifacts.tar.gz for prod release'
-        - task: HelmInstaller@1
-          displayName: 'CI/CD: Install Helm version for linting'
-          condition: or(eq(variables.IS_PR, true), eq(variables.IS_MAIN_BRANCH, true))
-          inputs:
-            helmVersionToInstall: $(HELM_VERSION)
+        - template: /.pipelines/azure-template-install-helm.yml@self
+          parameters:
+            condition: or(eq(variables.IS_PR, true), eq(variables.IS_MAIN_BRANCH, true))
         - bash: |
             # Lint ama-metrics chart (AKS ARC extension)
             cd $(Build.SourcesDirectory)/.pipelines/deployment/ServiceGroupRoot/Scripts/ama-metrics
@@ -278,10 +279,7 @@ extends:
         steps:
         - checkout: self
           persistCredentials: true
-        - task: HelmInstaller@1
-          displayName: Install Helm version
-          inputs:
-            helmVersionToInstall: $(HELM_VERSION)
+        - template: /.pipelines/azure-template-install-helm.yml@self
         - bash: |
             # Use the newest stable retina release whose images and chart are all published to ghcr.io.
             # A GitHub release can exist without its images (e.g. v1.3.1, whose image release job failed),
@@ -749,15 +747,13 @@ extends:
           submodules: true
         - task: CodeQL3000Init@0
           displayName: 'SDL: init codeql'
+        - task: GoTool@0
+          displayName: "Build: install Microsoft Go $(GOLANG_VERSION)"
+          inputs:
+            version: $(GOLANG_VERSION)
+            goDownloadUrl: 'https://aka.ms/golang/release/latest'
         - bash: |
-            set -e
-            wget -q https://go.dev/dl/go$(GOLANG_VERSION).linux-amd64.tar.gz
-            sudo rm -rf /usr/local/go
-            sudo tar -C /usr/local -xzf go$(GOLANG_VERSION).linux-amd64.tar.gz
-            echo "##vso[task.prependpath]/usr/local/go/bin"
-            go version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
-        - bash: |
+            : "${GOPROXY:?Centralized Go proxy is not configured}"
             sudo apt-get install build-essential -y
             make
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/opentelemetry-collector-builder/
@@ -840,7 +836,7 @@ extends:
             echo "=== Disk usage after Docker cleanup ==="
             df -h
             sudo docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            sudo docker build . --file ./build/linux/Dockerfile -t $(LINUX_ARM64_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --build-arg "FLUENTBIT_GOLANG_VERSION=$(FLUENTBIT_GOLANG_VERSION)" --build-arg "FLUENT_BIT_VERSION=$(FLUENT_BIT_VERSION)" --build-arg "PROMETHEUS_VERSION=$(PROMETHEUS_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/linux/metadata.json --push
+            sudo docker build . --file ./build/linux/Dockerfile -t $(LINUX_ARM64_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --build-arg "GOPROXY=${GOPROXY_DOCKER_DEFAULT_NETWORK:?Centralized Go proxy is not configured}" --build-arg GOPRIVATE --build-arg "FLUENTBIT_GOLANG_VERSION=$(FLUENTBIT_GOLANG_VERSION)" --build-arg "FLUENT_BIT_VERSION=$(FLUENT_BIT_VERSION)" --build-arg "PROMETHEUS_VERSION=$(PROMETHEUS_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/linux/metadata.json --push
             if [ $? -ne 0 ]; then
               echo "Error: Docker build failed."
               exit 1
@@ -873,7 +869,7 @@ extends:
   
             docker system prune --all -f
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            docker build . --file ./build/linux/Dockerfile -t $(LINUX_AMD64_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --build-arg "FLUENTBIT_GOLANG_VERSION=$(FLUENTBIT_GOLANG_VERSION)" --build-arg "FLUENT_BIT_VERSION=$(FLUENT_BIT_VERSION)" --build-arg "PROMETHEUS_VERSION=$(PROMETHEUS_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/linux/metadata.json --push
+            docker build . --file ./build/linux/Dockerfile -t $(LINUX_AMD64_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --build-arg "GOPROXY=${GOPROXY_DOCKER_DEFAULT_NETWORK:?Centralized Go proxy is not configured}" --build-arg GOPRIVATE --build-arg "FLUENTBIT_GOLANG_VERSION=$(FLUENTBIT_GOLANG_VERSION)" --build-arg "FLUENT_BIT_VERSION=$(FLUENT_BIT_VERSION)" --build-arg "PROMETHEUS_VERSION=$(PROMETHEUS_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/linux/metadata.json --push
             if [ $? -ne 0 ]; then
               echo "Error: Docker build failed."
               exit 1
@@ -1127,7 +1123,7 @@ extends:
             docker pull mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:buildx-stable-1
             docker buildx create --name dockerbuilder --driver docker-container --driver-opt image=mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:buildx-stable-1 --use 
             docker buildx inspect --bootstrap
-            docker buildx build . --platform=linux/amd64,linux/arm64 --file ./build/linux/ccp/Dockerfile -t $(LINUX_CCP_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/linuxccp/metadata.json --push # --cache-to type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:prometheuscollectorccp,mode=max --cache-from type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:prometheuscollectorccp
+            docker buildx build . --platform=linux/amd64,linux/arm64 --file ./build/linux/ccp/Dockerfile -t $(LINUX_CCP_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --build-arg "GOPROXY=${GOPROXY_DOCKER_DEFAULT_NETWORK:?Centralized Go proxy is not configured}" --build-arg GOPRIVATE --metadata-file $(Build.ArtifactStagingDirectory)/linuxccp/metadata.json --push # --cache-to type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:prometheuscollectorccp,mode=max --cache-from type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:prometheuscollectorccp
             if [ $? -ne 0 ]; then
               echo "Error: Docker build failed."
               exit 1
@@ -1291,7 +1287,7 @@ extends:
             sudo docker version
             echo "==========================================="
 
-            docker build . --file Dockerfile -t $(TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/targetallocator/metadata.json --push
+            docker build . --file Dockerfile -t $(TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --build-arg "GOPROXY=${GOPROXY_DOCKER_DEFAULT_NETWORK:?Centralized Go proxy is not configured}" --build-arg GOPRIVATE --metadata-file $(Build.ArtifactStagingDirectory)/targetallocator/metadata.json --push
             if [ $? -ne 0 ]; then
               echo "Error: Docker build failed."
               exit 1
@@ -1335,7 +1331,7 @@ extends:
 
             mkdir -p $(Build.ArtifactStagingDirectory)/targetallocator
             sudo docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            sudo docker build . --file Dockerfile -t $(TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/targetallocator/metadata.json --push
+            sudo docker build . --file Dockerfile -t $(TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --build-arg "GOPROXY=${GOPROXY_DOCKER_DEFAULT_NETWORK:?Centralized Go proxy is not configured}" --build-arg GOPRIVATE --metadata-file $(Build.ArtifactStagingDirectory)/targetallocator/metadata.json --push
             if [ $? -ne 0 ]; then
               echo "Error: Docker build failed."
               exit 1
@@ -1528,7 +1524,7 @@ extends:
             docker buildx create --name dockerbuilder --driver docker-container --driver-opt image=mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:buildx-stable-1 --use 
             docker buildx inspect --bootstrap
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            docker buildx build . --platform=linux/amd64,linux/arm64 --file ./build/linux/configuration-reader/Dockerfile -t $(LINUX_CONFIG_READER_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/linux/configuration-reader/metadata.json --push # --cache-to type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:cfg,mode=max --cache-from type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:cfg
+            docker buildx build . --platform=linux/amd64,linux/arm64 --file ./build/linux/configuration-reader/Dockerfile -t $(LINUX_CONFIG_READER_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --build-arg "GOPROXY=${GOPROXY_DOCKER_DEFAULT_NETWORK:?Centralized Go proxy is not configured}" --build-arg GOPRIVATE --metadata-file $(Build.ArtifactStagingDirectory)/linux/configuration-reader/metadata.json --push # --cache-to type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:cfg,mode=max --cache-from type=registry,ref=$(ACR_REGISTRY)$(ACR_REPOSITORY)/cache:cfg
             docker pull $(LINUX_CONFIG_READER_FULL_IMAGE_NAME)
             MEDIA_TYPE=$(docker manifest inspect -v $(LINUX_CONFIG_READER_FULL_IMAGE_NAME) | jq '.Descriptor.mediaType')
             DIGEST=$(docker manifest inspect -v $(LINUX_CONFIG_READER_FULL_IMAGE_NAME) | jq '.Descriptor.digest')
@@ -1635,27 +1631,27 @@ extends:
             .\build\windows\tests\Test-MicrosoftSignature.ps1
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/
           displayName: "Test: Microsoft signature verification guards"
+        - task: GoTool@0
+          displayName: "Build: install Microsoft Go $(GOLANG_VERSION)"
+          inputs:
+            version: $(GOLANG_VERSION)
+            goDownloadUrl: 'https://aka.ms/golang/release/latest'
         - powershell: |
-            $ErrorActionPreference = "Stop"
-            Invoke-WebRequest -Uri "https://go.dev/dl/go$(GOLANG_VERSION).windows-amd64.zip" -OutFile "go.zip"
-            Expand-Archive -Path "go.zip" -DestinationPath "C:\" -Force
-            Write-Host "##vso[task.prependpath]C:\go\bin"
-            & "C:\go\bin\go.exe" version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
-          retryCountOnTaskFailure: 3
-        - powershell: |
+            if ([string]::IsNullOrWhiteSpace($env:GOPROXY)) {
+              throw "Centralized Go proxy is not configured"
+            }
             ./makefile_windows.ps1 -PROMETHEUS_VERSION $(PROMETHEUS_VERSION)
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/opentelemetry-collector-builder/
           displayName: "Build: build otelcollector and promconfigvalidator"
+        - task: GoTool@0
+          displayName: "Build: install Microsoft Go $(FLUENTBIT_GOLANG_VERSION)"
+          inputs:
+            version: $(FLUENTBIT_GOLANG_VERSION)
+            goDownloadUrl: 'https://aka.ms/golang/release/latest'
         - powershell: |
-            $ErrorActionPreference = "Stop"
-            Invoke-WebRequest -Uri "https://go.dev/dl/go$(FLUENTBIT_GOLANG_VERSION).windows-amd64.zip" -OutFile "go-fluentbit.zip"
-            Expand-Archive -Path "go-fluentbit.zip" -DestinationPath "C:\go-fluentbit" -Force
-            Write-Host "##vso[task.prependpath]C:\go-fluentbit\go\bin"
-            & "C:\go-fluentbit\go\bin\go.exe" version
-          displayName: "Build: install fluent-bit golang $(FLUENTBIT_GOLANG_VERSION)"
-          retryCountOnTaskFailure: 3
-        - powershell: |
+            if ([string]::IsNullOrWhiteSpace($env:GOPROXY)) {
+              throw "Centralized Go proxy is not configured"
+            }
             ./makefile_windows.ps1
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/fluent-bit/src/
           displayName: "Build: build fluent-bit plugin"
@@ -1815,27 +1811,27 @@ extends:
             .\build\windows\tests\Test-MicrosoftSignature.ps1
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/
           displayName: "Test: Microsoft signature verification guards"
+        - task: GoTool@0
+          displayName: "Build: install Microsoft Go $(GOLANG_VERSION)"
+          inputs:
+            version: $(GOLANG_VERSION)
+            goDownloadUrl: 'https://aka.ms/golang/release/latest'
         - powershell: |
-            $ErrorActionPreference = "Stop"
-            Invoke-WebRequest -Uri "https://go.dev/dl/go$(GOLANG_VERSION).windows-amd64.zip" -OutFile "go.zip"
-            Expand-Archive -Path "go.zip" -DestinationPath "C:\" -Force
-            Write-Host "##vso[task.prependpath]C:\go\bin"
-            & "C:\go\bin\go.exe" version
-          displayName: "Build: install golang $(GOLANG_VERSION)"
-          retryCountOnTaskFailure: 3
-        - powershell: |
+            if ([string]::IsNullOrWhiteSpace($env:GOPROXY)) {
+              throw "Centralized Go proxy is not configured"
+            }
             ./makefile_windows.ps1 -PROMETHEUS_VERSION $(PROMETHEUS_VERSION)
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/opentelemetry-collector-builder/
           displayName: "Build: build otelcollector and promconfigvalidator"
+        - task: GoTool@0
+          displayName: "Build: install Microsoft Go $(FLUENTBIT_GOLANG_VERSION)"
+          inputs:
+            version: $(FLUENTBIT_GOLANG_VERSION)
+            goDownloadUrl: 'https://aka.ms/golang/release/latest'
         - powershell: |
-            $ErrorActionPreference = "Stop"
-            Invoke-WebRequest -Uri "https://go.dev/dl/go$(FLUENTBIT_GOLANG_VERSION).windows-amd64.zip" -OutFile "go-fluentbit.zip"
-            Expand-Archive -Path "go-fluentbit.zip" -DestinationPath "C:\go-fluentbit" -Force
-            Write-Host "##vso[task.prependpath]C:\go-fluentbit\go\bin"
-            & "C:\go-fluentbit\go\bin\go.exe" version
-          displayName: "Build: install fluent-bit golang $(FLUENTBIT_GOLANG_VERSION)"
-          retryCountOnTaskFailure: 3
-        - powershell: |
+            if ([string]::IsNullOrWhiteSpace($env:GOPROXY)) {
+              throw "Centralized Go proxy is not configured"
+            }
             ./makefile_windows.ps1
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/fluent-bit/src/
           displayName: "Build: build fluent-bit plugin"
@@ -1997,10 +1993,9 @@ extends:
         templateContext:
           outputs:
           - output: pipelineArtifact
-            displayName: 'Ev2: publish image artifacts'
-            condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
+            displayName: 'Build: pass Windows manifest metadata to signing job'
             targetPath: '$(Build.ArtifactStagingDirectory)/windows'
-            artifactName: windows-drop
+            artifactName: windows-manifest-drop
         steps:
         - bash: |
             set -euo pipefail
@@ -2049,23 +2044,59 @@ extends:
           inputs:
             BuildDropPath: '$(Build.ArtifactStagingDirectory)/windows'
             DockerImagesToScan: '$(WINDOWS_FULL_IMAGE_NAME)'
-        - powershell: |
-            $output = docker manifest inspect -v $(WINDOWS_FULL_IMAGE_NAME) | ConvertFrom-Json
-            $firstManifest = $output[0]
-            $MEDIA_TYPE = $firstManifest.Descriptor.mediaType
-            $DIGEST = $firstManifest.Descriptor.digest
-            $SIZE = $firstManifest.Descriptor.size
-            $payload = @{
-                targetArtifact = @{
-                    mediaType = $MEDIA_TYPE
-                    digest = $DIGEST
-                    size = $SIZE
-                }
-            } | ConvertTo-Json
-            $payload | Out-File -FilePath "$(Build.ArtifactStagingDirectory)/windows/payload.json"
+        - task: AntiMalware@4
+          displayName: 'Run MpCmdRun.exe'
+          inputs:
+            InputType: Basic
+            ScanType: CustomScan
+            FileDirPath: '$(Build.ArtifactStagingDirectory)'
+            DisableRemediation: false
+            AcceptableOutdatedSignatureInHours: 48
+            TreatAcceptableOutdatedSignatureAs: Warning
+      - job: Sign_WindowsMultiArch_Prometheus_Collector
+        displayName: "Sign and annotate Windows multi-arch image"
+        pool:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+        dependsOn:
+        - Image_Tags_and_Ev2_Artifacts
+        - WindowsMultiArch_Prometheus_Collector
+        variables:
+          WINDOWS_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_FULL_IMAGE_NAME'] ]
+          skipComponentGovernanceDetection: true
+        condition: and(succeeded(), eq(variables.BUILD_WINDOWS, true))
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: 'Ev2: publish signed Windows image artifacts'
+            condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
+            targetPath: '$(Build.ArtifactStagingDirectory)/windows'
+            artifactName: windows-drop
+        steps:
+        - task: DownloadPipelineArtifact@2
+          inputs:
+            buildType: current
+            artifactName: windows-manifest-drop
+            targetPath: '$(Build.ArtifactStagingDirectory)/windows'
+        - bash: |
+            set -euo pipefail
+            printf '%s' "$ACR_PASSWORD" | docker login containerinsightsprod.azurecr.io -u "$ACR_USERNAME" --password-stdin
+            oras_container=$(docker create --platform linux/amd64 "$(ORAS_IMAGE)")
+            trap 'docker rm "$oras_container" >/dev/null 2>&1 || true' EXIT
+            docker cp "$oras_container:/usr/bin/oras" ./oras
+            docker rm "$oras_container" >/dev/null
+            trap - EXIT
+            sudo install -m 0755 ./oras /usr/local/bin/oras
+            rm ./oras
+            oras version
+            target_artifact=$(oras manifest fetch "$(WINDOWS_FULL_IMAGE_NAME)" --descriptor)
+            printf '{"targetArtifact":%s}\n' "$target_artifact" > payload.json
           workingDirectory: $(Build.ArtifactStagingDirectory)/windows
-          displayName: "Build the payload json file"
-          condition: succeeded()
+          displayName: "Build: prepare Windows image signing payload"
+          env:
+            ACR_USERNAME: $(ACR_USERNAME)
+            ACR_PASSWORD: $(ACR_PASSWORD)
         - task: EsrpCodeSigning@6
           displayName: "ESRP CodeSigning for Windows Multi-Arch Prometheus"
           inputs:
@@ -2078,7 +2109,7 @@ extends:
             AuthCertName: 'ESRPContainerImageSignCert'
             AuthSignCertName: 'ESRPReqPrometheusProdCert'
             FolderPath: $(Build.ArtifactStagingDirectory)/windows/
-            Pattern: "*.json"
+            Pattern: "payload.json"
             signConfigType: inlineSignParams
             inlineOperation: |
               [
@@ -2099,27 +2130,21 @@ extends:
             MaxConcurrency: '50'
             MaxRetryAttempts: '5'
             PendingAnalysisWaitTimeoutMinutes: '5'
-        - powershell: |
-            curl.exe -sLO  "https://github.com/oras-project/oras/releases/download/v1.0.0/oras_1.0.0_windows_amd64.zip"
-            $currentDirectory = Get-Location
-            Expand-Archive -Path $currentDirectory\oras_1.0.0_windows_amd64.zip -DestinationPath . -Force
-            New-Item -ItemType Directory -Force -Path $env:USERPROFILE\bin
-            Copy-Item -Path $currentDirectory\oras.exe -Destination "$env:USERPROFILE\bin\"
-            $env:PATH = "$env:USERPROFILE\bin;$env:PATH"
-            oras attach $(WINDOWS_FULL_IMAGE_NAME) --artifact-type application/vnd.cncf.notary.signature ./payload.json:application/cose -a io.cncf.notary.x509chain.thumbprint#S256=[\""79E6A702361E1F60DAA84AEEC4CBF6F6420DE6BA\""]
-            oras attach $(WINDOWS_FULL_IMAGE_NAME) --artifact-type 'application/vnd.microsoft.artifact.lifecycle' --annotation "vnd.microsoft.artifact.lifecycle.end-of-life.date=$(powershell -Command "(Get-Date).AddHours(-1).ToString('yyyy-MM-ddTHH:mm:ssZ')")"          
+        - bash: |
+            set -euo pipefail
+            oras attach "$(WINDOWS_FULL_IMAGE_NAME)" \
+              --artifact-type 'application/vnd.cncf.notary.signature' \
+              ./payload.json:application/cose \
+              -a 'io.cncf.notary.x509chain.thumbprint#S256=["79E6A702361E1F60DAA84AEEC4CBF6F6420DE6BA"]'
           workingDirectory: $(Build.ArtifactStagingDirectory)/windows
-          displayName: "Download, install Oras and run oras attach"
-          condition: succeeded()
-        - task: AntiMalware@4
-          displayName: 'Run MpCmdRun.exe'
-          inputs:
-            InputType: Basic
-            ScanType: CustomScan
-            FileDirPath: '$(Build.ArtifactStagingDirectory)'
-            DisableRemediation: false
-            AcceptableOutdatedSignatureInHours: 48
-            TreatAcceptableOutdatedSignatureAs: Warning
+          displayName: "Attach Windows image signature"
+        - bash: |
+            set -euo pipefail
+            oras attach "$(WINDOWS_FULL_IMAGE_NAME)" \
+              --artifact-type 'application/vnd.microsoft.artifact.lifecycle' \
+              --annotation "vnd.microsoft.artifact.lifecycle.end-of-life.date=$(date -u -d '-1 hour' +'%Y-%m-%dT%H:%M:%SZ')"
+          workingDirectory: $(Build.ArtifactStagingDirectory)/windows
+          displayName: "Attach Windows image lifecycle annotation"
       - job: Aks_Arc_Helm_Chart
         displayName: "Package: Aks Arc helm chart"
         pool:
@@ -2144,10 +2169,7 @@ extends:
             targetPath: '$(Build.ArtifactStagingDirectory)/aks-arc-chart'
             artifactName: aks-arc-drop
         steps:
-        - task: HelmInstaller@1
-          displayName: 'Build: install Helm version'
-          inputs:
-            helmVersionToInstall: $(HELM_VERSION)
+        - template: /.pipelines/azure-template-install-helm.yml@self
         - bash: |
             export HELM_CHART_NAME=$AKS_ARC_HELM_CHART_NAME
             envsubst < $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/Chart-template.yaml > $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/Chart.yaml && envsubst < $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/values-template.yaml > $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/values.yaml
@@ -2345,10 +2367,7 @@ extends:
           runOnce:
             deploy:
               steps:
-              - task: HelmInstaller@1
-                displayName: Install Helm version
-                inputs:
-                  helmVersionToInstall: $(HELM_VERSION)
+              - template: /.pipelines/azure-template-install-helm.yml@self
               - bash: |
                   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
                       do
@@ -2440,10 +2459,7 @@ extends:
           runOnce:
             deploy:
               steps:
-              - task: HelmInstaller@1
-                displayName: Install Helm version
-                inputs:
-                  helmVersionToInstall: $(HELM_VERSION)
+              - template: /.pipelines/azure-template-install-helm.yml@self
               - bash: |
                   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
                       do
@@ -2522,10 +2538,7 @@ extends:
           runOnce:
             deploy:
               steps:
-              - task: HelmInstaller@1
-                displayName: Install Helm version
-                inputs:
-                  helmVersionToInstall: $(HELM_VERSION)
+              - template: /.pipelines/azure-template-install-helm.yml@self
               - bash: |
                   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
                       do
@@ -2617,10 +2630,7 @@ extends:
           runOnce:
             deploy:
               steps:
-              - task: HelmInstaller@1
-                displayName: Install Helm version
-                inputs:
-                  helmVersionToInstall: $(HELM_VERSION)
+              - template: /.pipelines/azure-template-install-helm.yml@self
               - bash: |
                   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
                       do

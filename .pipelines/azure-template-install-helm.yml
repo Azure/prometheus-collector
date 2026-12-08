@@ -1,0 +1,16 @@
+parameters:
+- name: condition
+  type: string
+  default: 'succeeded()'
+
+steps:
+- bash: |
+    set -euo pipefail
+    helm_container=$(docker create --platform linux/amd64 'mcr.microsoft.com/oss/v2/helm/helm:v3.15.2@sha256:da87c61cbf3d863b125e679df95c6b229dc5fc741db0d886a9027eebe074e5f4')
+    trap 'docker rm "$helm_container" >/dev/null 2>&1 || true' EXIT
+    docker cp "$helm_container:/usr/bin/helm" ./helm
+    sudo install -m 0755 ./helm /usr/local/bin/helm
+    rm ./helm
+    helm version
+  displayName: "Build: install Helm from pinned MCR image"
+  condition: ${{ parameters.condition }}
