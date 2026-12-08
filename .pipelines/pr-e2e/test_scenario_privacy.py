@@ -84,6 +84,17 @@ def test_staged_artifact_publishes_only_allowlisted_evidence(tmp_path):
     assert {path.relative_to(published).as_posix() for path in published.rglob("*") if path.is_file()} == kept
 
 
+def test_published_result_keeps_only_gate_fields_of_proofs():
+    outcome = {"status": "PASS", "runId": "r", "error": "token=abc",
+               "resources": {"retained": True, "subscriptionId": "sub", "resourceIds": ["/subscriptions/sub/x"]},
+               "ampls": {"status": "verified", "hosts": ["h.privatelink"], "dcrImmutableId": "dcr-1"},
+               "ingestion": {"status": "fresh", "marker": "r", "endpoint": "https://q"}}
+    public = load_runner()["public_result"](outcome)
+    assert public["resources"] == {"retained": True} and public["ampls"] == {"status": "verified"}
+    assert public["ingestion"] == {"status": "fresh", "marker": "r"} and public["runId"] == "r"
+    assert "abc" not in json.dumps(public)
+
+
 def test_sensitive_scenario_reads_are_private():
     tree = ast.parse(RUNNER.read_text(encoding="utf-8"))
     kinds = {"pod", "pods", "po", "deployment", "deployments", "deploy",

@@ -795,6 +795,15 @@ def redact_failure(message, secrets=()):
     return " ".join(message.replace("##", "#").split())[:2000]
 
 
+def public_result(outcome):
+    # result.json is published: proofs keep only the fields aggregate reads; full proofs stay in private evidence.
+    proofs = ("resources", "ampls", "proxy", "ingestion", "meConfiguration")
+    return {key: redact_failure(value) if key.endswith(("error", "Error"))
+            else {k: value[k] for k in ("status", "marker", "retained") if k in value}
+            if key in proofs and isinstance(value, dict) else value
+            for key, value in outcome.items()}
+
+
 def public_testkube_reports(private_artifacts, staged_artifacts, *, workflow=None, secrets=()):
     reports = [path for path in private_artifacts.rglob("ginkgo.json") if path.is_file()]
     if len(reports) != 1:
@@ -2715,9 +2724,7 @@ def execute(args, scenario, variants, lifecycle, image_config, suites, commands)
                     outcome.update(status="FAIL", retentionError=str(failure))
                     raise
                 finally:
-                    save(args.evidence / "result.json", {
-                        key: redact_failure(value) if key.endswith(("error", "Error")) else value
-                        for key, value in outcome.items()})
+                    save(args.evidence / "result.json", public_result(outcome))
     return outcome
 
 
