@@ -90,6 +90,14 @@ func (cp *ConfigProcessor) PopulateSettingValuesFromConfigMap(metricsConfigBySec
 		}
 	}
 
+	// Populate deny oauth2 through ServiceMonitors/PodMonitors (opt-in)
+	if settings, ok := metricsConfigBySection["prometheus-collector-settings"]; ok {
+		if value, ok := settings["deny_oauth2_through_sms"]; ok {
+			cp.DenyOAuth2ThroughSMs = strings.ToLower(strings.TrimSpace(value)) == "true"
+			log.Printf("Configmap setting deny_oauth2_through_sms: %t\n", cp.DenyOAuth2ThroughSMs)
+		}
+	}
+
 	if operatorHttpsEnabled := os.Getenv("OPERATOR_TARGETS_HTTPS_ENABLED"); operatorHttpsEnabled != "" && strings.ToLower(operatorHttpsEnabled) == "true" {
 		cp.TargetallocatorHttpsEnabledChartSetting = true
 		cp.TargetallocatorHttpsEnabled = true
@@ -130,6 +138,9 @@ func (fcw *FileConfigWriter) WriteConfigToFile(filename string, configParser *Co
 	}
 	if configParser.DenyFSAccessThroughSMs {
 		file.WriteString("AZMON_DENY_FS_ACCESS_THROUGH_SMS=true\n")
+	}
+	if configParser.DenyOAuth2ThroughSMs {
+		file.WriteString("AZMON_DENY_OAUTH2_THROUGH_SMS=true\n")
 	}
 	return nil
 }

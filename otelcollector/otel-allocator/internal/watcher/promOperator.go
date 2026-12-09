@@ -151,6 +151,7 @@ func NewPrometheusCRWatcher(
 		store:                           store,
 		prometheusCR:                    prom,
 		denyFSAccessThroughSMs:          cfg.PrometheusCR.DenyFSAccessThroughSMs,
+		denyOAuth2ThroughSMs:            cfg.PrometheusCR.DenyOAuth2ThroughSMs,
 	}, nil
 }
 
@@ -172,6 +173,7 @@ type PrometheusCRWatcher struct {
 	store                           *assets.StoreBuilder
 	prometheusCR                    *monitoringv1.Prometheus
 	denyFSAccessThroughSMs          bool
+	denyOAuth2ThroughSMs            bool
 }
 
 func getNamespaceInformer(ctx context.Context, allowList, denyList map[string]struct{}, promOperatorLogger *slog.Logger, clientset kubernetes.Interface, operatorMetrics *operator.Metrics) (cache.SharedIndexInformer, error) {
@@ -654,7 +656,10 @@ func (w *PrometheusCRWatcher) LoadConfig(ctx context.Context) (*promconfig.Confi
 		// If denyFSAccessThroughSMs is enabled, drop scrape configs that reference
 		// arbitrary files on the file system. This prevents tenants from stealing
 		// the Collector's service account token.
-		if w.denyFSAccessThroughSMs {
+		// If denyOAuth2ThroughSMs is enabled, drop scrape configs that carry an
+		// oauth2 block, so resource authors cannot choose the token endpoint the
+		// Collector obtains bearer tokens from.
+		if w.denyFSAccessThroughSMs || w.denyOAuth2ThroughSMs {
 			w.filterScrapeConfigs(promCfg)
 		}
 
@@ -683,13 +688,90 @@ func (w *PrometheusCRWatcher) LoadConfig(ctx context.Context) (*promconfig.Confi
 func (w *PrometheusCRWatcher) filterScrapeConfigs(promCfg *promconfig.Config) {
 	filtered := promCfg.ScrapeConfigs[:0]
 	for _, sc := range promCfg.ScrapeConfigs {
-		if reason := deniedFSAccessReason(sc); reason != "" {
-			w.logger.Warn("dropping scrape config that references arbitrary file path", "job", sc.JobName, "reason", reason)
-			continue
+		if w.denyFSAccessThroughSMs {
+			if reason := deniedFSAccessReason(sc); reason != "" {
+				w.logger.Warn("dropping scrape config that references arbitrary file path", "job", sc.JobName, "reason", reason)
+				continue
+			}
+		}
+		if w.denyOAuth2ThroughSMs {
+			if reason := deniedOAuth2Reason(sc); reason != "" {
+				w.logger.Warn("dropping scrape config that uses oauth2", "job", sc.JobName, "reason", reason)
+				continue
+			}
 		}
 		filtered = append(filtered, sc)
 	}
 	promCfg.ScrapeConfigs = filtered
+}
+
+// deniedOAuth2Reason returns a non-empty reason if the scrape config contains
+// an oauth2 block anywhere: in its own HTTP client config or nested inside a
+// service discovery config (for example http_sd_configs from a ScrapeConfig
+// resource). The oauth2 client fetches a token from the configured URL and
+// attaches it to scrape requests, so a resource-supplied token URL decides which
+// credential is sent to the target.
+// The check fails closed: if the config cannot be inspected it is denied.
+func deniedOAuth2Reason(sc *promconfig.ScrapeConfig) string {
+	if sc == nil {
+		return ""
+	}
+	if sc.HTTPClientConfig.OAuth2 != nil {
+		return "oauth2"
+	}
+	out, err := yaml.Marshal(sc)
+	if err != nil {
+		return fmt.Sprintf("unable to inspect scrape config for oauth2: %v", err)
+	}
+	var generic any
+	if err := yaml.Unmarshal(out, &generic); err != nil {
+		return fmt.Sprintf("unable to inspect scrape config for oauth2: %v", err)
+	}
+	if path := findOAuth2Key(generic, ""); path != "" {
+		return path
+	}
+	return ""
+}
+
+// findOAuth2Key walks a generic YAML value and returns the path of the first
+// non-empty "oauth2" key, or "" if there is none.
+func findOAuth2Key(v any, path string) string {
+	switch t := v.(type) {
+	case map[any]any:
+		for k, child := range t {
+			key := fmt.Sprint(k)
+			childPath := key
+			if path != "" {
+				childPath = path + "." + key
+			}
+			if key == "oauth2" && child != nil {
+				return childPath
+			}
+			if p := findOAuth2Key(child, childPath); p != "" {
+				return p
+			}
+		}
+	case map[string]any:
+		for key, child := range t {
+			childPath := key
+			if path != "" {
+				childPath = path + "." + key
+			}
+			if key == "oauth2" && child != nil {
+				return childPath
+			}
+			if p := findOAuth2Key(child, childPath); p != "" {
+				return p
+			}
+		}
+	case []any:
+		for i, child := range t {
+			if p := findOAuth2Key(child, fmt.Sprintf("%s[%d]", path, i)); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
 }
 
 // deniedFSAccessReason returns a non-empty reason if the scrape config
