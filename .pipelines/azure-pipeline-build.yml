@@ -435,11 +435,11 @@ extends:
             PendingAnalysisWaitTimeoutMinutes: '5'
         - bash: |
             set -euxo pipefail
-            curl -LO "https://github.com/oras-project/oras/releases/download/v1.0.0/oras_1.0.0_linux_amd64.tar.gz"
-            mkdir -p oras-install/
-            tar -zxf oras_1.0.0_*.tar.gz -C oras-install/
-            sudo mv oras-install/oras /usr/local/bin/
-            rm -rf oras_1.0.0_*.tar.gz oras-install/
+            oras_container=$(docker create --platform linux/amd64 "$(ORAS_IMAGE)")
+            docker cp "$oras_container:/usr/bin/oras" ./oras
+            docker rm "$oras_container" >/dev/null
+            sudo install -m 0755 ./oras /usr/local/bin/oras
+            rm ./oras
             oras attach $(LINUX_REF_APP_GOLANG_FULL_IMAGE_NAME) \
               --artifact-type 'application/vnd.cncf.notary.signature' \
               ./payload.json:application/cose \
@@ -548,6 +548,12 @@ extends:
           WINDOWS_REF_APP_GOLANG_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_REF_APP_GOLANG_FULL_IMAGE_NAME'] ]
           skipComponentGovernanceDetection: true
         condition: and(succeeded(), or(eq(variables.IS_PR, true), eq(variables.IS_MAIN_BRANCH, true)))
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: 'Publish signed Windows reference app payload'
+            targetPath: '$(Build.ArtifactStagingDirectory)/refappgolangwindows'
+            artifactName: refappgolangwindows-payload
         steps:
         - powershell: |
             New-Item -Path "$(Build.ArtifactStagingDirectory)" -Name "refappgolangwindows" -ItemType "directory"
@@ -607,18 +613,46 @@ extends:
             MaxConcurrency: '50'
             MaxRetryAttempts: '5'
             PendingAnalysisWaitTimeoutMinutes: '5'
-        - powershell: |
-            curl.exe -sLO  "https://github.com/oras-project/oras/releases/download/v1.0.0/oras_1.0.0_windows_amd64.zip"
-            $currentDirectory = Get-Location
-            Expand-Archive -Path $currentDirectory\oras_1.0.0_windows_amd64.zip -DestinationPath . -Force
-            New-Item -ItemType Directory -Force -Path $env:USERPROFILE\bin
-            Copy-Item -Path $currentDirectory\oras.exe -Destination "$env:USERPROFILE\bin\"
-            $env:PATH = "$env:USERPROFILE\bin;$env:PATH"
-            oras attach $(WINDOWS_REF_APP_GOLANG_FULL_IMAGE_NAME) --artifact-type application/vnd.cncf.notary.signature ./payload.json:application/cose -a io.cncf.notary.x509chain.thumbprint#S256=[\""79E6A702361E1F60DAA84AEEC4CBF6F6420DE6BA\""]
-            oras attach $(WINDOWS_REF_APP_GOLANG_FULL_IMAGE_NAME) --artifact-type 'application/vnd.microsoft.artifact.lifecycle' --annotation "vnd.microsoft.artifact.lifecycle.end-of-life.date=$(powershell -Command "(Get-Date).AddHours(-1).ToString('yyyy-MM-ddTHH:mm:ssZ')")"          
+      - job: Golang_Windows_Reference_App_Attach
+        displayName: "Attach windows golang reference app signature"
+        pool:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+        dependsOn:
+        - Image_Tags_and_Ev2_Artifacts
+        - Golang_Windows_Reference_App
+        variables:
+          WINDOWS_REF_APP_GOLANG_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_REF_APP_GOLANG_FULL_IMAGE_NAME'] ]
+          skipComponentGovernanceDetection: true
+        condition: succeeded()
+        steps:
+        - checkout: none
+        - task: DownloadPipelineArtifact@2
+          inputs:
+            buildType: current
+            artifactName: refappgolangwindows-payload
+            targetPath: '$(Build.ArtifactStagingDirectory)/refappgolangwindows'
+        - bash: |
+            set -euo pipefail
+            printf '%s' "$ACR_PASSWORD" | docker login containerinsightsprod.azurecr.io -u "$ACR_USERNAME" --password-stdin
+            oras_container=$(docker create --platform linux/amd64 "$(ORAS_IMAGE)")
+            docker cp "$oras_container:/usr/bin/oras" ./oras
+            docker rm "$oras_container" >/dev/null
+            sudo install -m 0755 ./oras /usr/local/bin/oras
+            rm ./oras
+            oras attach "$(WINDOWS_REF_APP_GOLANG_FULL_IMAGE_NAME)" \
+              --artifact-type 'application/vnd.cncf.notary.signature' \
+              ./payload.json:application/cose \
+              -a 'io.cncf.notary.x509chain.thumbprint#S256=["79E6A702361E1F60DAA84AEEC4CBF6F6420DE6BA"]'
+            oras attach "$(WINDOWS_REF_APP_GOLANG_FULL_IMAGE_NAME)" \
+              --artifact-type 'application/vnd.microsoft.artifact.lifecycle' \
+              --annotation "vnd.microsoft.artifact.lifecycle.end-of-life.date=$(date -u -d '-1 hour' +'%Y-%m-%dT%H:%M:%SZ')"
           workingDirectory: $(Build.ArtifactStagingDirectory)/refappgolangwindows/
-          displayName: "Download, install Oras and run oras attach"
-          condition: succeeded()
+          displayName: "Attach signature and lifecycle annotation"
+          env:
+            ACR_USERNAME: $(ACR_USERNAME)
+            ACR_PASSWORD: $(ACR_PASSWORD)
         # backlog: work item: 36496906
         # - job: Windows_Python_Reference_App
         #   displayName: "Build: windows python reference app image"
