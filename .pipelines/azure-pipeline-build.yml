@@ -32,7 +32,7 @@ variables:
   GOLANG_VERSION: '1.26.11'
   FLUENTBIT_GOLANG_VERSION: '1.26.10'
   TESTKUBE_GOLANG_VERSION: '1.26.10'
-  FLUENT_BIT_VERSION: '4.2.2'
+  FLUENT_BIT_VERSION: '4.2.3'
   PROMETHEUS_VERSION: '3.2.1'
   ORAS_IMAGE: 'mcr.microsoft.com/oss/v2/oras-project/oras:v1.4.0-3@sha256:f35cc587e46e623e1eb2b81b7d5c643acd264e229708db55b5575c57665d5c4c'
   TRIVY_IMAGE: 'mcr.microsoft.com/oss/v2/aquasecurity/trivy:v0.76.2-3@sha256:5fc77a14af53a2ece5f6ea6a139af07809081435657e3fc2bbefcef279a559a9'
@@ -53,7 +53,6 @@ extends:
       #   api.github.com - retina release lookup for dev-cluster chart
       #   github.com - Prometheus web UI tarball, Fluent Bit source, Windows ME/MA nupkg/zip, DevSkim
       #   packages.fluentbit.io - Fluent Bit Windows zip
-      #   dl.influxdata.com - Telegraf Windows zip
       networkIsolationPolicy: DefaultDeny, CFSClean, CFSClean3
     featureFlags:
       golang:

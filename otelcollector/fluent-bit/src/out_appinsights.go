@@ -13,7 +13,8 @@ import (
 
 //export FLBPluginRegister
 func FLBPluginRegister(ctx unsafe.Pointer) int {
-	return output.FLBPluginRegister(ctx, "appinsights", "AppInsights GO!")
+	// Needs Fluent Bit >= 4.2.3 (fluent/fluent-bit#11011); older versions lack event_type in the def struct.
+	return output.FLBPluginRegisterWithEventType(ctx, output.FLB_OUTPUT_LOGS|output.FLB_OUTPUT_METRICS, "appinsights", "AppInsights GO!")
 }
 
 // (fluentbit will call this)

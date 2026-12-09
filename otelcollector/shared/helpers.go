@@ -177,8 +177,7 @@ func SetEnvVariablesForWindows() {
 		aksRegion := os.Getenv("AKSREGION")
 		SetEnvAndSourceBashrcOrPowershell("customRegion", aksRegion, true)
 
-		// Set variables for Telegraf
-		SetTelegrafVariables(aksRegion, cluster)
+		SetClusterVariables(aksRegion, cluster)
 	}
 
 	// Set monitoring-related variables
@@ -193,7 +192,7 @@ func SetEnvVariablesForWindows() {
 	SetEnvAndSourceBashrcOrPowershell("MCS_GLOBAL_ENDPOINT", mcsGlobalEndpoint, true)
 }
 
-func SetTelegrafVariables(aksRegion, cluster string) {
+func SetClusterVariables(aksRegion, cluster string) {
 	SetEnvAndSourceBashrcOrPowershell("AKSREGION", aksRegion, true)
 	SetEnvAndSourceBashrcOrPowershell("CLUSTER", cluster, true)
 	azmonClusterAlias := os.Getenv("AZMON_CLUSTER_ALIAS")

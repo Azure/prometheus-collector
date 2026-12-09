@@ -5,7 +5,6 @@ New-Item -Type Directory -Path /installation/ME/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /installation/fluent-bit/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/metricextension/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/fluent-bit/ -ErrorAction SilentlyContinue
-New-Item -Type Directory -Path /opt/telegraf/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/otelcollector/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/certificate/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/state/ -ErrorAction SilentlyContinue
@@ -44,7 +43,7 @@ Write-Host ('Installing Fluent Bit');
 try {
     # Keep version in sync with linux in setup.sh file
     # $fluentBitUri = 'https://github.com/microsoft/OMS-docker/releases/download/winakslogagent/td-agent-bit-1.4.0-win64.zip'
-    $fluentBitUri = 'https://packages.fluentbit.io/windows/fluent-bit-3.0.7-win64.zip'
+    $fluentBitUri = 'https://packages.fluentbit.io/windows/fluent-bit-4.2.3-win64.zip'
     Invoke-WebRequest -Uri $fluentBitUri -OutFile /installation/fluent-bit.zip
     Expand-Archive -Path /installation/fluent-bit.zip -Destination /installation/fluent-bit
     Move-Item -Path /installation/fluent-bit/*/bin/* -Destination /opt/fluent-bit/bin/ -ErrorAction SilentlyContinue
@@ -88,21 +87,6 @@ catch {
     exit 1
 }
 Write-Host ('Finished Installing Visual C++ Redistributable Package')
-############################################################################################
-Write-Host ('Installing Telegraf');
-try {
-    $telegrafUri = 'https://dl.influxdata.com/telegraf/releases/telegraf-1.40.0_windows_amd64.zip'
-    Invoke-WebRequest -Uri $telegrafUri -OutFile /installation/telegraf.zip
-    Expand-Archive -Path /installation/telegraf.zip -Destination /installation/telegraf
-    Move-Item -Path /installation/telegraf/*/* -Destination /opt/telegraf/ -ErrorAction SilentlyContinue
-}
-catch {
-    $ex = $_.Exception
-    Write-Host "exception while downloading telegraf for windows"
-    Write-Host $ex
-    exit 1
-}
-Write-Host ('Finished downloading Telegraf')
 ############################################################################################
 Write-Host ('Installing GenevaMonitoringAgent');
 try {
