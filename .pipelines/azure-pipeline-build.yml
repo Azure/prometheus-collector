@@ -46,8 +46,21 @@ resources:
 extends:
   template: v1/1ES.Official.PipelineTemplate.yml@1ESPipelineTemplates
   parameters:
+    settings:
+      # 1ES accepts only base + add-on policies here; public hosts cannot be enumerated individually.
+      # Artifact jobs are DefaultDeny-compliant. Remaining public hosts to remediate before DefaultDeny:
+      #   repo.testkube.io, api.segment.io, www.google-analytics.com - Testkube CLI/telemetry in Test: jobs (DefaultDeny)
+      #   ghcr.io (fallback public.ecr.aws) - Trivy vulnerability DBs (CFSClean2); retina dev-cluster chart/images
+      #   api.github.com - retina release lookup for dev-cluster chart
+      #   github.com - Prometheus web UI tarball, Fluent Bit source, Windows ME/MA nupkg/zip, DevSkim
+      #   dist.nuget.org - nuget.exe for Windows ME nupkg signature check
+      #   packages.fluentbit.io - Fluent Bit Windows zip
+      #   dl.influxdata.com - Telegraf Windows zip
+      #   rubygems.org - config reader gems, Brakeman
+      #   dl.k8s.io - kubectl in Arc conformance image
+      # ponytail: Enforce mode with Permissive base until Testkube moves to validation jobs; then swap Permissive for DefaultDeny.
+      networkIsolationPolicy: Permissive, CFSClean, CFSClean3
     featureFlags:
-      disableNetworkIsolation: true
       golang:
         internalModuleProxy:
           enabled: true
