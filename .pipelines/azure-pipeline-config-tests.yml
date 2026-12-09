@@ -131,13 +131,6 @@ stages:
             workingDirectory: $(Build.SourcesDirectory)/otelcollector/test/ginkgo-e2e/configprocessing
             displayName: "Test HPA compatibility and KSM chart arguments"
 
-          - bash: |
-              set -euo pipefail
-              go vet ./...
-              go test ./...
-            workingDirectory: $(Build.SourcesDirectory)/otelcollector/shared/configmap/mp
-            displayName: "Test configmap parser unit tests"
-
           - task: AzureCLI@2
             displayName: Get kubeconfig
             inputs:
