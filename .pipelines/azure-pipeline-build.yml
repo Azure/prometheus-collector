@@ -48,14 +48,13 @@ extends:
   parameters:
     settings:
       # 1ES accepts only base + add-on policies here; public hosts cannot be enumerated individually.
-      # Testkube Test: jobs are validationJobs (exempt from DefaultDeny). Remaining public hosts to remediate:
-      #   ghcr.io (fallback public.ecr.aws) - Trivy vulnerability DBs (CFSClean2); retina dev-cluster chart/images
+      # Testkube and Trivy_Scan are validationJobs (exempt from DefaultDeny). Remaining public hosts to remediate:
+      #   ghcr.io - retina dev-cluster chart/images
       #   api.github.com - retina release lookup for dev-cluster chart
       #   github.com - Prometheus web UI tarball, Fluent Bit source, Windows ME/MA nupkg/zip, DevSkim
       #   dist.nuget.org - nuget.exe for Windows ME nupkg signature check
       #   packages.fluentbit.io - Fluent Bit Windows zip
       #   dl.influxdata.com - Telegraf Windows zip
-      #   rubygems.org - config reader gems
       #   dl.k8s.io - kubectl in Arc conformance image
       networkIsolationPolicy: DefaultDeny, CFSClean, CFSClean3
     featureFlags:
@@ -1034,33 +1033,6 @@ extends:
           workingDirectory: $(Build.ArtifactStagingDirectory)/linux/
           displayName: "ORAS Push Artifacts in $(Build.ArtifactStagingDirectory)/linux/"
           condition: succeeded()
-        - template: /.pipelines/azure-template-install-trivy.yml@self
-        - bash: |
-            export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
-            export TRIVY_JAVA_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-java-db,public.ecr.aws/aquasecurity/trivy-java-db"
-            for image in $(LINUX_FULL_IMAGE_NAME) $(KUBE_STATE_METRICS_IMAGE) $(NODE_EXPORTER_IMAGE); do
-              for i in {1..5}; do
-                trivy image --exit-code 0 --ignore-unfixed --no-progress --severity HIGH,CRITICAL,MEDIUM $image > trivy_output.log 2>&1
-                TRIVY_EXIT_CODE=$?
-                if [ $TRIVY_EXIT_CODE -eq 0 ]; then
-                  cat trivy_output.log
-                  break
-                fi
-                if grep -q "TOOMANYREQUESTS" trivy_output.log; then
-                  echo "Error: Too many requests to the Trivy server. Retrying ($i/5)"
-                  sleep 5
-                else
-                  cat trivy_output.log
-                  exit 1
-                fi
-              done
-              if [ $TRIVY_EXIT_CODE -ne 0 ]; then
-                echo "Error: Trivy scan failed after 5 retries."
-                exit 1
-              fi
-            done
-          workingDirectory: $(Build.SourcesDirectory)
-          displayName: "Build: run trivy scan"
         - task: CodeQL3000Finalize@0
           displayName: 'SDL: run codeql'
         - task: ComponentGovernanceComponentDetection@0
@@ -1202,31 +1174,6 @@ extends:
           workingDirectory: $(Build.ArtifactStagingDirectory)/linuxccp/
           displayName: "ORAS Push Artifacts in $(Build.ArtifactStagingDirectory)/linuxccp/"
           condition: succeeded()
-        - template: /.pipelines/azure-template-install-trivy.yml@self
-        - bash: |
-            export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
-            export TRIVY_JAVA_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-java-db,public.ecr.aws/aquasecurity/trivy-java-db"
-            for i in {1..5}; do
-              trivy image --exit-code 0 --ignore-unfixed --no-progress --severity HIGH,CRITICAL,MEDIUM $(LINUX_CCP_FULL_IMAGE_NAME) > trivy_output.log 2>&1
-              TRIVY_EXIT_CODE=$?
-              if [ $TRIVY_EXIT_CODE -eq 0 ]; then
-                cat trivy_output.log
-                break
-              fi
-              if grep -q "TOOMANYREQUESTS" trivy_output.log; then
-                echo "Error: Too many requests to the Trivy server. Retrying ($i/5)"
-                sleep 5
-              else
-                cat trivy_output.log
-                exit 1
-              fi
-            done
-            if [ $TRIVY_EXIT_CODE -ne 0 ]; then
-              echo "Error: Trivy scan failed after 5 retries."
-              exit 1
-            fi
-          workingDirectory: $(Build.SourcesDirectory)
-          displayName: "Build: run trivy scan"
         - task: CodeQL3000Finalize@0
           displayName: 'SDL: run codeql'
         - task: ComponentGovernanceComponentDetection@0
@@ -1436,31 +1383,6 @@ extends:
             echo "✓ Multi-arch manifest list verified successfully with amd64 and arm64 (total: $MANIFEST_COUNT architectures)"
           displayName: 'Build: verify multi-arch manifest list'
           condition: succeeded()
-        - template: /.pipelines/azure-template-install-trivy.yml@self
-        - bash: |
-            export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
-            export TRIVY_JAVA_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-java-db,public.ecr.aws/aquasecurity/trivy-java-db"
-            for i in {1..5}; do
-              trivy image --exit-code 0 --ignore-unfixed --no-progress --severity HIGH,CRITICAL,MEDIUM $(TARGET_ALLOCATOR_FULL_IMAGE_NAME) > trivy_output.log 2>&1
-              TRIVY_EXIT_CODE=$?
-              if [ $TRIVY_EXIT_CODE -eq 0 ]; then
-                cat trivy_output.log
-                break
-              fi
-              if grep -q "TOOMANYREQUESTS" trivy_output.log; then
-                echo "Error: Too many requests to the Trivy server. Retrying ($i/5)"
-                sleep 5
-              else
-                cat trivy_output.log
-                exit 1
-              fi
-            done
-            if [ $TRIVY_EXIT_CODE -ne 0 ]; then
-              echo "Error: Trivy scan failed after 5 retries."
-              exit 1
-            fi
-          workingDirectory: $(Build.SourcesDirectory)
-          displayName: "Build: run trivy scan"
         - task: EsrpCodeSigning@6
           displayName: "ESRP CodeSigning for TargetAllocator"
           inputs:
@@ -1544,31 +1466,6 @@ extends:
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/
           displayName: "Build: build and push configuration reader image to dev ACR"
           condition: succeeded()
-        - template: /.pipelines/azure-template-install-trivy.yml@self
-        - bash: |
-            export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
-            export TRIVY_JAVA_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-java-db,public.ecr.aws/aquasecurity/trivy-java-db"
-            for i in {1..5}; do
-              trivy image --exit-code 0 --ignore-unfixed --no-progress --severity HIGH,CRITICAL,MEDIUM $(LINUX_CONFIG_READER_FULL_IMAGE_NAME) > trivy_output.log 2>&1
-              TRIVY_EXIT_CODE=$?
-              if [ $TRIVY_EXIT_CODE -eq 0 ]; then
-                cat trivy_output.log
-                break
-              fi
-              if grep -q "TOOMANYREQUESTS" trivy_output.log; then
-                echo "Error: Too many requests to the Trivy server. Retrying ($i/5)"
-                sleep 5
-              else
-                cat trivy_output.log
-                exit 1
-              fi
-            done
-            if [ $TRIVY_EXIT_CODE -ne 0 ]; then
-              echo "Error: Trivy scan failed after 5 retries."
-              exit 1
-            fi
-          workingDirectory: $(Build.SourcesDirectory)
-          displayName: "Build: run trivy scan"
         - task: EsrpCodeSigning@6
           displayName: "ESRP CodeSigning for Config Reader"
           inputs:
@@ -1620,6 +1517,52 @@ extends:
           workingDirectory: $(Build.ArtifactStagingDirectory)/linuxcfgreader/
           displayName: "ORAS Push Artifacts in $(Build.ArtifactStagingDirectory)/linuxcfgreader/"
           condition: succeeded()
+      - job: Trivy_Scan
+        displayName: "Scan: trivy linux images"
+        # validationJob: exempt from DefaultDeny for the public Trivy DB pull; scans only, publishes nothing.
+        dependsOn:
+        - Image_Tags_and_Ev2_Artifacts
+        - Linux_Prometheus_Collector
+        - Linux_CCP_Prometheus_Collector
+        - Linux_Target_Allocator
+        - Linux_Config_Reader
+        variables:
+          LINUX_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_FULL_IMAGE_NAME'] ]
+          LINUX_CCP_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CCP_FULL_IMAGE_NAME'] ]
+          TARGET_ALLOCATOR_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_FULL_IMAGE_NAME'] ]
+          LINUX_CONFIG_READER_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_FULL_IMAGE_NAME'] ]
+          skipComponentGovernanceDetection: true
+        templateContext:
+          type: validationJob
+        steps:
+        - checkout: none
+        - template: /.pipelines/azure-template-install-trivy.yml@self
+        - bash: |
+            docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
+            export TRIVY_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-db,public.ecr.aws/aquasecurity/trivy-db"
+            export TRIVY_JAVA_DB_REPOSITORY="ghcr.io/aquasecurity/trivy-java-db,public.ecr.aws/aquasecurity/trivy-java-db"
+            for image in $(LINUX_FULL_IMAGE_NAME) $(LINUX_CCP_FULL_IMAGE_NAME) $(TARGET_ALLOCATOR_FULL_IMAGE_NAME) $(LINUX_CONFIG_READER_FULL_IMAGE_NAME) $(KUBE_STATE_METRICS_IMAGE) $(NODE_EXPORTER_IMAGE); do
+              for i in {1..5}; do
+                trivy image --exit-code 0 --ignore-unfixed --no-progress --severity HIGH,CRITICAL,MEDIUM $image > trivy_output.log 2>&1
+                TRIVY_EXIT_CODE=$?
+                if [ $TRIVY_EXIT_CODE -eq 0 ]; then
+                  cat trivy_output.log
+                  break
+                fi
+                if grep -q "TOOMANYREQUESTS" trivy_output.log; then
+                  echo "Error: Too many requests to the Trivy server. Retrying ($i/5)"
+                  sleep 5
+                else
+                  cat trivy_output.log
+                  exit 1
+                fi
+              done
+              if [ $TRIVY_EXIT_CODE -ne 0 ]; then
+                echo "Error: Trivy scan failed after 5 retries."
+                exit 1
+              fi
+            done
+          displayName: "Scan: run trivy"
       - job: Windows2019_Prometheus_Collector
         displayName: "Build: windows 2019 prometheus-collector image"
         pool:
@@ -2695,9 +2638,10 @@ extends:
                   waitForExecution: false
                   arguments: --install --values $(Pipeline.Workspace)/retina/values.yaml --skip-crds --version $(RETINA_VERSION) --set operator.enabled=true --set enabledPlugin_linux="\[dropreason\,packetforward\,linuxutil\,dns\,packetparser\]" --set logLevel=info --set operator.enableRetinaEndpoint=true --set image.tag=$(RETINA_VERSION) --set operator.tag=$(RETINA_VERSION) --set tolerations[0].key=CriticalAddonsOnly --set tolerations[0].operator=Exists --set tolerations[1].operator=Exists --set tolerations[1].effect=NoExecute --set tolerations[2].operator=Exists --set tolerations[2].effect=NoSchedule
 
-      - job: Testkube
+      - deployment: Testkube
         displayName: "Test: AKS testkube tests"
         timeoutInMinutes: 90
+        environment: Prometheus-Collector
         dependsOn: Deploy_AKS_Chart
         condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
         variables:
@@ -2709,67 +2653,70 @@ extends:
           skipComponentGovernanceDetection: true
         templateContext:
           type: validationJob
-        steps:
-        - checkout: none
-        - task: DownloadPipelineArtifact@2
-          inputs:
-            artifactName: testkube-test-files
-            targetPath: $(Pipeline.Workspace)
-        - task: AzureCLI@1
-          displayName: Get kubeconfig
-          inputs:
-            azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
-            scriptLocation: 'inlineScript'
-            inlineScript: 'az aks get-credentials -g ci-dev-aks-mac-eus-rg -n ci-dev-aks-mac-eus'
-        - bash: |
-            export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
-            export BUILD_BUILDID="$(Build.BuildId)"
-            export SYSTEM_JOBID="$(System.JobId)"
-            export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
-            chmod +x ./testkube/run-testkube-workflow.sh
-            ./testkube/run-testkube-workflow.sh \
-              "https://ci-dev-aks-eus-mac-mih6.eastus.prometheus.monitor.azure.com" \
-              "c7f895bb-c4f6-45af-be82-2273a424e237" \
-              "testkube-test-crs.yaml" \
-              "testkube-test-crs-ci-dev-aks-mac-eus.yaml" \
-              "" \
-              "" \
-              "AKS"
-          workingDirectory: $(Pipeline.Workspace)
-          displayName: "Run TestKube workflow"
-          continueOnError: true
-        - bash: |
-            if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" ]; then
-              # Read the JSON content and set it as a pipeline variable
-              TESTKUBE_RESULTS_AKS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" | jq -c . | tr -d '\n\r')
-              echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_AKS;isOutput=true]$TESTKUBE_RESULTS_AKS"
-              echo "TestKube AKS results set as pipeline variable"
-              echo $TESTKUBE_RESULTS_AKS
-            else
-              echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_AKS;isOutput=true]{\"environment\":\"AKS\",\"status\":\"failed\",\"message\":\"Results file not found\"}"
-              echo "TestKube AKS results file not found, setting default failure result"
-            fi
-          displayName: "Set TestKube AKS Results as Pipeline Variable"
-          continueOnError: true
-          name: testkube_results
-        - bash: |
-            if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" ]; then
-              TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" | jq -r '.status')
-              if [ "$TEST_STATUS" != "passed" ]; then
-                echo "##vso[task.logissue type=error]TestKube tests did not pass (status: $TEST_STATUS)"
-                echo "##vso[task.complete result=Failed;]TestKube tests did not pass"
-                exit 1
-              fi
-            else
-              echo "##vso[task.logissue type=error]TestKube results file not found"
-              echo "##vso[task.complete result=Failed;]TestKube results file not found"
-              exit 1
-            fi
-          displayName: "Fail job if TestKube tests failed"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+              - task: DownloadPipelineArtifact@2
+                inputs:
+                  artifactName: testkube-test-files
+                  targetPath: $(Pipeline.Workspace)
+              - task: AzureCLI@1
+                displayName: Get kubeconfig
+                inputs:
+                  azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
+                  scriptLocation: 'inlineScript'
+                  inlineScript: 'az aks get-credentials -g ci-dev-aks-mac-eus-rg -n ci-dev-aks-mac-eus'
+              - bash: |
+                  export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
+                  export BUILD_BUILDID="$(Build.BuildId)"
+                  export SYSTEM_JOBID="$(System.JobId)"
+                  export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
+                  chmod +x ./testkube/run-testkube-workflow.sh
+                  ./testkube/run-testkube-workflow.sh \
+                    "https://ci-dev-aks-eus-mac-mih6.eastus.prometheus.monitor.azure.com" \
+                    "c7f895bb-c4f6-45af-be82-2273a424e237" \
+                    "testkube-test-crs.yaml" \
+                    "testkube-test-crs-ci-dev-aks-mac-eus.yaml" \
+                    "" \
+                    "" \
+                    "AKS"
+                workingDirectory: $(Pipeline.Workspace)
+                displayName: "Run TestKube workflow"
+                continueOnError: true
+              - bash: |
+                  if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" ]; then
+                    # Read the JSON content and set it as a pipeline variable
+                    TESTKUBE_RESULTS_AKS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" | jq -c . | tr -d '\n\r')
+                    echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_AKS;isOutput=true]$TESTKUBE_RESULTS_AKS"
+                    echo "TestKube AKS results set as pipeline variable"
+                    echo $TESTKUBE_RESULTS_AKS
+                  else
+                    echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_AKS;isOutput=true]{\"environment\":\"AKS\",\"status\":\"failed\",\"message\":\"Results file not found\"}"
+                    echo "TestKube AKS results file not found, setting default failure result"
+                  fi
+                displayName: "Set TestKube AKS Results as Pipeline Variable"
+                continueOnError: true
+                name: testkube_results
+              - bash: |
+                  if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" ]; then
+                    TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" | jq -r '.status')
+                    if [ "$TEST_STATUS" != "passed" ]; then
+                      echo "##vso[task.logissue type=error]TestKube tests did not pass (status: $TEST_STATUS)"
+                      echo "##vso[task.complete result=Failed;]TestKube tests did not pass"
+                      exit 1
+                    fi
+                  else
+                    echo "##vso[task.logissue type=error]TestKube results file not found"
+                    echo "##vso[task.complete result=Failed;]TestKube results file not found"
+                    exit 1
+                  fi
+                displayName: "Fail job if TestKube tests failed"
 
-      - job: Testkube_OTel
+      - deployment: Testkube_OTel
         displayName: "Test: OTel AKS testkube tests"
         timeoutInMinutes: 90
+        environment: Prometheus-Collector
         dependsOn: Deploy_AKS_Chart_OTel_Cluster
         condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
         variables:
@@ -2781,67 +2728,70 @@ extends:
           skipComponentGovernanceDetection: true
         templateContext:
           type: validationJob
-        steps:
-        - checkout: none
-        - task: DownloadPipelineArtifact@2
-          inputs:
-            artifactName: testkube-test-files
-            targetPath: $(Pipeline.Workspace)
-        - task: AzureCLI@1
-          displayName: Get kubeconfig
-          inputs:
-            azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
-            scriptLocation: 'inlineScript'
-            inlineScript: 'az aks get-credentials --resource-group ciprom-dev-aks-otlp --name ciprom-dev-aks-otlp'
-        - bash: |
-            export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
-            export BUILD_BUILDID="$(Build.BuildId)"
-            export SYSTEM_JOBID="$(System.JobId)"
-            export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
-            chmod +x ./testkube/run-testkube-workflow.sh
-            ./testkube/run-testkube-workflow.sh \
-              "https://ci-prom-dev-aks-otlp-geaqdgeuapfeh8b2.westus3.prometheus.monitor.azure.com" \
-              "6b8f6333-ecd0-4579-b05d-afc98a103a59" \
-              "testkube-test-crs-otel.yaml" \
-              "testkube-test-crs-ciprom-dev-aks-otlp.yaml" \
-              "false" \
-              "" \
-              "OTel"
-          workingDirectory: $(Pipeline.Workspace)
-          displayName: "Run TestKube workflow"
-          continueOnError: true
-        - bash: |
-            if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-OTel.json" ]; then
-              # Read the JSON content and set it as a pipeline variable
-              TESTKUBE_RESULTS_OTEL=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-OTel.json" | jq -c . | tr -d '\n\r')
-              echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_OTEL;isOutput=true]$TESTKUBE_RESULTS_OTEL"
-              echo "TestKube OTel results set as pipeline variable"
-              echo $TESTKUBE_RESULTS_OTEL
-            else
-              echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_OTEL;isOutput=true]{\"environment\":\"OTel\",\"status\":\"failed\",\"message\":\"Results file not found\"}"
-              echo "TestKube OTel results file not found, setting default failure result"
-            fi
-          displayName: "Set TestKube OTel Results as Pipeline Variable"
-          continueOnError: true
-          name: testkube_results
-        - bash: |
-            if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-OTel.json" ]; then
-              TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-OTel.json" | jq -r '.status')
-              if [ "$TEST_STATUS" = "failed" ]; then
-                echo "##vso[task.logissue type=error]TestKube tests failed"
-                echo "##vso[task.complete result=Failed;]TestKube tests failed"
-                exit 1
-              fi
-            else
-              echo "##vso[task.logissue type=error]TestKube results file not found"
-              echo "##vso[task.complete result=Failed;]TestKube results file not found"
-              exit 1
-            fi
-          displayName: "Fail job if TestKube tests failed"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+              - task: DownloadPipelineArtifact@2
+                inputs:
+                  artifactName: testkube-test-files
+                  targetPath: $(Pipeline.Workspace)
+              - task: AzureCLI@1
+                displayName: Get kubeconfig
+                inputs:
+                  azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
+                  scriptLocation: 'inlineScript'
+                  inlineScript: 'az aks get-credentials --resource-group ciprom-dev-aks-otlp --name ciprom-dev-aks-otlp'
+              - bash: |
+                  export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
+                  export BUILD_BUILDID="$(Build.BuildId)"
+                  export SYSTEM_JOBID="$(System.JobId)"
+                  export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
+                  chmod +x ./testkube/run-testkube-workflow.sh
+                  ./testkube/run-testkube-workflow.sh \
+                    "https://ci-prom-dev-aks-otlp-geaqdgeuapfeh8b2.westus3.prometheus.monitor.azure.com" \
+                    "6b8f6333-ecd0-4579-b05d-afc98a103a59" \
+                    "testkube-test-crs-otel.yaml" \
+                    "testkube-test-crs-ciprom-dev-aks-otlp.yaml" \
+                    "false" \
+                    "" \
+                    "OTel"
+                workingDirectory: $(Pipeline.Workspace)
+                displayName: "Run TestKube workflow"
+                continueOnError: true
+              - bash: |
+                  if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-OTel.json" ]; then
+                    # Read the JSON content and set it as a pipeline variable
+                    TESTKUBE_RESULTS_OTEL=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-OTel.json" | jq -c . | tr -d '\n\r')
+                    echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_OTEL;isOutput=true]$TESTKUBE_RESULTS_OTEL"
+                    echo "TestKube OTel results set as pipeline variable"
+                    echo $TESTKUBE_RESULTS_OTEL
+                  else
+                    echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_OTEL;isOutput=true]{\"environment\":\"OTel\",\"status\":\"failed\",\"message\":\"Results file not found\"}"
+                    echo "TestKube OTel results file not found, setting default failure result"
+                  fi
+                displayName: "Set TestKube OTel Results as Pipeline Variable"
+                continueOnError: true
+                name: testkube_results
+              - bash: |
+                  if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-OTel.json" ]; then
+                    TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-OTel.json" | jq -r '.status')
+                    if [ "$TEST_STATUS" = "failed" ]; then
+                      echo "##vso[task.logissue type=error]TestKube tests failed"
+                      echo "##vso[task.complete result=Failed;]TestKube tests failed"
+                      exit 1
+                    fi
+                  else
+                    echo "##vso[task.logissue type=error]TestKube results file not found"
+                    echo "##vso[task.complete result=Failed;]TestKube results file not found"
+                    exit 1
+                  fi
+                displayName: "Fail job if TestKube tests failed"
     
-      - job: Testkube_ARC
+      - deployment: Testkube_ARC
         displayName: "Test: Arc testkube tests"
         timeoutInMinutes: 90
+        environment: Prometheus-Collector
         dependsOn: Deploy_Chart_ARC
         condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
         variables:
@@ -2853,67 +2803,70 @@ extends:
           skipComponentGovernanceDetection: true
         templateContext:
           type: validationJob
-        steps:
-        - checkout: none
-        - task: DownloadPipelineArtifact@2
-          inputs:
-            artifactName: testkube-test-files
-            targetPath: $(Pipeline.Workspace)
-        - task: AzureCLI@1
-          displayName: Get kubeconfig
-          inputs:
-            azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
-            scriptLocation: 'inlineScript'
-            inlineScript: 'az aks get-credentials -g ci-dev-arc-wcus -n ci-dev-arc-wcus'
-        - bash: |
-            export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
-            export BUILD_BUILDID="$(Build.BuildId)"
-            export SYSTEM_JOBID="$(System.JobId)"
-            export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
-            chmod +x ./testkube/run-testkube-workflow.sh
-            ./testkube/run-testkube-workflow.sh \
-            "https://ci-dev-arc-amw-p3eu.eastus.prometheus.monitor.azure.com" \
-            "5f13547e-a4e2-4efd-85fe-a2b03d5b8661" \
-            "testkube-test-crs-arc.yaml" \
-            "testkube-test-crs-ci-dev-arc-wcus.yaml" \
-            "" \
-            "" \
-            "ARC"
-          workingDirectory: $(Pipeline.Workspace)
-          displayName: "Run TestKube workflow"
-          continueOnError: true
-        - bash: |
-            if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-ARC.json" ]; then
-              # Read the JSON content and set it as a pipeline variable
-              TESTKUBE_RESULTS_ARC=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-ARC.json" | jq -c . | tr -d '\n\r')
-              echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_ARC;isOutput=true]$TESTKUBE_RESULTS_ARC"
-              echo "TestKube ARC results set as pipeline variable"
-              echo $TESTKUBE_RESULTS_ARC
-            else
-              echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_ARC;isOutput=true]{\"environment\":\"ARC\",\"status\":\"failed\",\"message\":\"Results file not found\"}"
-              echo "TestKube ARC results file not found, setting default failure result"
-            fi
-          displayName: "Set TestKube ARC Results as Pipeline Variable"
-          continueOnError: true
-          name: testkube_results
-        - bash: |
-            if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-ARC.json" ]; then
-              TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-ARC.json" | jq -r '.status')
-              if [ "$TEST_STATUS" = "failed" ]; then
-                echo "##vso[task.logissue type=error]TestKube tests failed"
-                echo "##vso[task.complete result=Failed;]TestKube tests failed"
-                exit 1
-              fi
-            else
-              echo "##vso[task.logissue type=error]TestKube results file not found"
-              echo "##vso[task.complete result=Failed;]TestKube results file not found"
-              exit 1
-            fi
-          displayName: "Fail job if TestKube tests failed"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+              - task: DownloadPipelineArtifact@2
+                inputs:
+                  artifactName: testkube-test-files
+                  targetPath: $(Pipeline.Workspace)
+              - task: AzureCLI@1
+                displayName: Get kubeconfig
+                inputs:
+                  azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
+                  scriptLocation: 'inlineScript'
+                  inlineScript: 'az aks get-credentials -g ci-dev-arc-wcus -n ci-dev-arc-wcus'
+              - bash: |
+                  export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
+                  export BUILD_BUILDID="$(Build.BuildId)"
+                  export SYSTEM_JOBID="$(System.JobId)"
+                  export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
+                  chmod +x ./testkube/run-testkube-workflow.sh
+                  ./testkube/run-testkube-workflow.sh \
+                  "https://ci-dev-arc-amw-p3eu.eastus.prometheus.monitor.azure.com" \
+                  "5f13547e-a4e2-4efd-85fe-a2b03d5b8661" \
+                  "testkube-test-crs-arc.yaml" \
+                  "testkube-test-crs-ci-dev-arc-wcus.yaml" \
+                  "" \
+                  "" \
+                  "ARC"
+                workingDirectory: $(Pipeline.Workspace)
+                displayName: "Run TestKube workflow"
+                continueOnError: true
+              - bash: |
+                  if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-ARC.json" ]; then
+                    # Read the JSON content and set it as a pipeline variable
+                    TESTKUBE_RESULTS_ARC=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-ARC.json" | jq -c . | tr -d '\n\r')
+                    echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_ARC;isOutput=true]$TESTKUBE_RESULTS_ARC"
+                    echo "TestKube ARC results set as pipeline variable"
+                    echo $TESTKUBE_RESULTS_ARC
+                  else
+                    echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_ARC;isOutput=true]{\"environment\":\"ARC\",\"status\":\"failed\",\"message\":\"Results file not found\"}"
+                    echo "TestKube ARC results file not found, setting default failure result"
+                  fi
+                displayName: "Set TestKube ARC Results as Pipeline Variable"
+                continueOnError: true
+                name: testkube_results
+              - bash: |
+                  if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-ARC.json" ]; then
+                    TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-ARC.json" | jq -r '.status')
+                    if [ "$TEST_STATUS" = "failed" ]; then
+                      echo "##vso[task.logissue type=error]TestKube tests failed"
+                      echo "##vso[task.complete result=Failed;]TestKube tests failed"
+                      exit 1
+                    fi
+                  else
+                    echo "##vso[task.logissue type=error]TestKube results file not found"
+                    echo "##vso[task.complete result=Failed;]TestKube results file not found"
+                    exit 1
+                  fi
+                displayName: "Fail job if TestKube tests failed"
 
-      - job: Testkube_OTel_Upgrade
+      - deployment: Testkube_OTel_Upgrade
         displayName: "Test: OTel Collector Upgrade testkube tests"
         timeoutInMinutes: 90
+        environment: Prometheus-Collector
         dependsOn:  Deploy_AKS_Chart_OTel_Upgrade_Cluster
         condition: eq(variables.IS_OTEL_UPGRADE_BRANCH, true)
         variables:
@@ -2925,65 +2878,67 @@ extends:
           skipComponentGovernanceDetection: true
         templateContext:
           type: validationJob
-        steps:
-        - checkout: none
-        - task: DownloadPipelineArtifact@2
-          inputs:
-            artifactName: testkube-test-files
-            targetPath: $(Pipeline.Workspace)
-        - task: AzureCLI@1
-          displayName: Get kubeconfig
-          inputs:
-            azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
-            scriptLocation: 'inlineScript'
-            inlineScript: 'az aks get-credentials --resource-group ciprom-upgrade-bot --name ciprom-upgrade-bot'
-        - bash: |
-            echo "bot/$(Build.SourceBranchName)"
-            export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
-            export BUILD_BUILDID="$(Build.BuildId)"
-            export SYSTEM_JOBID="$(System.JobId)"
-            export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
-            chmod +x ./testkube/run-testkube-workflow.sh
-            ./testkube/run-testkube-workflow.sh \
-              "https://ciprom-upgrade-bot-e4c4gvcgcqd7awhw.westus3.prometheus.monitor.azure.com" \
-              "3bf21bd6-3dd9-449d-8f17-5f3b1a61ecd6" \
-              "testkube-test-crs-otelcollector-upgrade.yaml" \
-              "testkube-test-crs-otel-upgrade.yaml" \
-              "" \
-              "" \
-              "OTelCollector-Upgrade" \
-              "bot/$(Build.SourceBranchName)"
-          workingDirectory: $(Pipeline.Workspace)
-          displayName: "Run TestKube workflow"
-          continueOnError: true
-        - bash: |
-            if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-OTelCollector-Upgrade.json" ]; then
-              # Read the JSON content and set it as a pipeline variable
-              TESTKUBE_RESULTS_UPGRADE=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-OTelCollector-Upgrade.json" | jq -c . | tr -d '\n\r')
-              echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_UPGRADE;isOutput=true]$TESTKUBE_RESULTS_UPGRADE"
-              echo "TestKube Upgrade results set as pipeline variable"
-              echo $TESTKUBE_RESULTS_UPGRADE
-            else
-              echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_UPGRADE;isOutput=true]{\"environment\":\"OTelCollector-Upgrade\",\"status\":\"failed\",\"message\":\"Results file not found\"}"
-              echo "TestKube Upgrade results file not found, setting default failure result"
-            fi
-          displayName: "Set TestKube Upgrade Results as Pipeline Variable"
-          continueOnError: true
-          name: testkube_results
-        - bash: |
-            if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-OTelCollector-Upgrade.json" ]; then
-              TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-OTelCollector-Upgrade.json" | jq -r '.status')
-              if [ "$TEST_STATUS" = "failed" ]; then
-                echo "##vso[task.logissue type=error]TestKube tests failed"
-                echo "##vso[task.complete result=Failed;]TestKube tests failed"
-                exit 1
-              fi
-            else
-              echo "##vso[task.logissue type=error]TestKube results file not found"
-              echo "##vso[task.complete result=Failed;]TestKube results file not found"
-              exit 1
-            fi
-          displayName: "Fail job if TestKube tests failed"
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+              - task: DownloadPipelineArtifact@2
+                inputs:
+                  artifactName: testkube-test-files
+                  targetPath: $(Pipeline.Workspace)
+              - task: AzureCLI@1
+                displayName: Get kubeconfig
+                inputs:
+                  azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
+                  scriptLocation: 'inlineScript'
+                  inlineScript: 'az aks get-credentials --resource-group ciprom-upgrade-bot --name ciprom-upgrade-bot'
+              - bash: |
+                  echo "bot/$(Build.SourceBranchName)"
+                  export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
+                  export BUILD_BUILDID="$(Build.BuildId)"
+                  export SYSTEM_JOBID="$(System.JobId)"
+                  export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
+                  chmod +x ./testkube/run-testkube-workflow.sh
+                  ./testkube/run-testkube-workflow.sh \
+                    "https://ciprom-upgrade-bot-e4c4gvcgcqd7awhw.westus3.prometheus.monitor.azure.com" \
+                    "3bf21bd6-3dd9-449d-8f17-5f3b1a61ecd6" \
+                    "testkube-test-crs-otelcollector-upgrade.yaml" \
+                    "testkube-test-crs-otel-upgrade.yaml" \
+                    "" \
+                    "" \
+                    "OTelCollector-Upgrade" \
+                    "bot/$(Build.SourceBranchName)"
+                workingDirectory: $(Pipeline.Workspace)
+                displayName: "Run TestKube workflow"
+                continueOnError: true
+              - bash: |
+                  if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-OTelCollector-Upgrade.json" ]; then
+                    # Read the JSON content and set it as a pipeline variable
+                    TESTKUBE_RESULTS_UPGRADE=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-OTelCollector-Upgrade.json" | jq -c . | tr -d '\n\r')
+                    echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_UPGRADE;isOutput=true]$TESTKUBE_RESULTS_UPGRADE"
+                    echo "TestKube Upgrade results set as pipeline variable"
+                    echo $TESTKUBE_RESULTS_UPGRADE
+                  else
+                    echo "##vso[task.setvariable variable=TESTKUBE_RESULTS_UPGRADE;isOutput=true]{\"environment\":\"OTelCollector-Upgrade\",\"status\":\"failed\",\"message\":\"Results file not found\"}"
+                    echo "TestKube Upgrade results file not found, setting default failure result"
+                  fi
+                displayName: "Set TestKube Upgrade Results as Pipeline Variable"
+                continueOnError: true
+                name: testkube_results
+              - bash: |
+                  if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-OTelCollector-Upgrade.json" ]; then
+                    TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-OTelCollector-Upgrade.json" | jq -r '.status')
+                    if [ "$TEST_STATUS" = "failed" ]; then
+                      echo "##vso[task.logissue type=error]TestKube tests failed"
+                      echo "##vso[task.complete result=Failed;]TestKube tests failed"
+                      exit 1
+                    fi
+                  else
+                    echo "##vso[task.logissue type=error]TestKube results file not found"
+                    echo "##vso[task.complete result=Failed;]TestKube results file not found"
+                    exit 1
+                  fi
+                displayName: "Fail job if TestKube tests failed"
 
       - job: TestKube_Summary
         displayName: "Send TestKube Summary Notification"
@@ -2998,9 +2953,9 @@ extends:
         condition: and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true))
         variables:
           skipComponentGovernanceDetection: true
-          TESTKUBE_RESULTS_ARC: $[ dependencies.Testkube_ARC.outputs['testkube_results.TESTKUBE_RESULTS_ARC'] ]
-          TESTKUBE_RESULTS_AKS: $[ dependencies.Testkube.outputs['testkube_results.TESTKUBE_RESULTS_AKS'] ]
-          TESTKUBE_RESULTS_OTEL: $[ dependencies.Testkube_OTel.outputs['testkube_results.TESTKUBE_RESULTS_OTEL'] ]
+          TESTKUBE_RESULTS_ARC: $[ dependencies.Testkube_ARC.outputs['Testkube_ARC.testkube_results.TESTKUBE_RESULTS_ARC'] ]
+          TESTKUBE_RESULTS_AKS: $[ dependencies.Testkube.outputs['Testkube.testkube_results.TESTKUBE_RESULTS_AKS'] ]
+          TESTKUBE_RESULTS_OTEL: $[ dependencies.Testkube_OTel.outputs['Testkube_OTel.testkube_results.TESTKUBE_RESULTS_OTEL'] ]
         templateContext:
           type: releaseJob
           isProduction: false
@@ -3084,7 +3039,7 @@ extends:
         condition: eq(variables.IS_OTEL_UPGRADE_BRANCH, true)
         variables:
           skipComponentGovernanceDetection: true
-          TESTKUBE_RESULTS_UPGRADE: $[ dependencies.Testkube_OTel_Upgrade.outputs['testkube_results.TESTKUBE_RESULTS_UPGRADE'] ]
+          TESTKUBE_RESULTS_UPGRADE: $[ dependencies.Testkube_OTel_Upgrade.outputs['Testkube_OTel_Upgrade.testkube_results.TESTKUBE_RESULTS_UPGRADE'] ]
         templateContext:
           type: releaseJob
           isProduction: false
