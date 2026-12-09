@@ -52,10 +52,8 @@ extends:
       #   ghcr.io - retina dev-cluster chart/images
       #   api.github.com - retina release lookup for dev-cluster chart
       #   github.com - Prometheus web UI tarball, Fluent Bit source, Windows ME/MA nupkg/zip, DevSkim
-      #   dist.nuget.org - nuget.exe for Windows ME nupkg signature check
       #   packages.fluentbit.io - Fluent Bit Windows zip
       #   dl.influxdata.com - Telegraf Windows zip
-      #   dl.k8s.io - kubectl in Arc conformance image
       networkIsolationPolicy: DefaultDeny, CFSClean, CFSClean3
     featureFlags:
       golang:

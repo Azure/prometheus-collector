@@ -1,5 +1,6 @@
 ARG GOLANG_VERSION
 FROM mcr.microsoft.com/oss/v2/helm/helm:v3.15.2@sha256:da87c61cbf3d863b125e679df95c6b229dc5fc741db0d886a9027eebe074e5f4 AS helm
+FROM mcr.microsoft.com/oss/v2/kubernetes/kubectl:v1.37.4-1@sha256:e9429009554f78f9c5ae393b5eb6d320c34563d6eb4c3440e4bc7529841eebf8 AS kubectl
 
 FROM mcr.microsoft.com/oss/go/microsoft/golang:${GOLANG_VERSION}
 ARG GOPROXY
@@ -21,8 +22,7 @@ RUN apt-get update && apt-get -y upgrade && \
     apt-get install -y azure-cli && \
     rm -rf /var/lib/apt/lists/*
 
-RUN curl -LO "https://dl.k8s.io/release/$(curl -L -s https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl"
-RUN install -o root -g root -m 0755 kubectl /usr/local/bin/kubectl
+COPY --from=kubectl /usr/bin/kubectl /usr/local/bin/kubectl
 
 COPY otelcollector/test/arc-conformance/e2e_tests.sh /
 COPY otelcollector/test/ginkgo-e2e ginkgo-e2e/
