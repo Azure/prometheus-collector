@@ -6,9 +6,10 @@ RUN go version > goversion.txt
 COPY ./opentelemetry-collector-builder/go.mod ./opentelemetry-collector-builder/go.sum ./opentelemetry-collector-builder/
 COPY ./prometheusreceiver/go.mod ./prometheusreceiver/go.sum ./prometheusreceiver/
 WORKDIR /src/prometheusreceiver
-RUN go mod download
+# ponytail: proxy.golang.org HTTP/2 resets aren't retried by go; 3 tries, then fail the build
+RUN for i in 1 2 3; do go mod download && exit 0; sleep 10; done; exit 1
 WORKDIR /src/opentelemetry-collector-builder
-RUN go mod download
+RUN for i in 1 2 3; do go mod download && exit 0; sleep 10; done; exit 1
 COPY ./opentelemetry-collector-builder /src/opentelemetry-collector-builder
 COPY ./prometheusreceiver /src/prometheusreceiver
 ARG TARGETOS TARGETARCH
@@ -23,11 +24,11 @@ COPY ./prometheusreceiver/go.mod ./prometheusreceiver/go.sum ./prometheusreceive
 COPY ./shared/go.mod ./shared/go.sum ./shared/
 WORKDIR /src/prometheusreceiver
 RUN go version
-RUN go mod download
+RUN for i in 1 2 3; do go mod download && exit 0; sleep 10; done; exit 1
 WORKDIR /src/shared
-RUN go mod download
+RUN for i in 1 2 3; do go mod download && exit 0; sleep 10; done; exit 1
 WORKDIR /src/prom-config-validator-builder
-RUN go mod download
+RUN for i in 1 2 3; do go mod download && exit 0; sleep 10; done; exit 1
 COPY ./prom-config-validator-builder /src/prom-config-validator-builder
 COPY ./prometheusreceiver /src/prometheusreceiver
 COPY ./shared /src/shared
@@ -56,7 +57,7 @@ COPY ./go.mod ./main/
 COPY ./go.sum ./main/
 WORKDIR /main
 RUN go version
-RUN go mod download
+RUN for i in 1 2 3; do go mod download && exit 0; sleep 10; done; exit 1
 RUN apt-get update && apt-get install gcc-aarch64-linux-gnu -y
 RUN go build -o ccpmain ./main.go
 
