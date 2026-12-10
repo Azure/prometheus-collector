@@ -587,11 +587,11 @@ var Cfg *rest.Config
 var settledContainers = []struct {
 	key, label, container string
 	reloads               bool // restarts on every settings change
-	optional              bool // absent on clusters without that node pool
+	optional              bool // absent on clusters without that node pool or with the operator disabled
 }{
 	{"rsName", "ama-metrics", "prometheus-collector", true, false},
-	{"rsName", "ama-metrics-operator-targets", "config-reader", true, false},
-	{"rsName", "ama-metrics-operator-targets", "targetallocator", false, false},
+	{"rsName", "ama-metrics-operator-targets", "config-reader", true, true},
+	{"rsName", "ama-metrics-operator-targets", "targetallocator", false, true},
 	// Windows collectors can reload after the ReplicaSet settles and kill a spec's exec.
 	{"dsName", "ama-metrics-win-node", "prometheus-collector", true, true},
 }
