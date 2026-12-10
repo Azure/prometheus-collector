@@ -2,7 +2,7 @@
 
 `run-scenario.py` deploys the Build-stage ama-metrics image tags to retained AKS
 clusters and runs the Ginkgo suites through TestKube. Pipeline 440 calls it once per
-selected scenario when queued with `runScenarios=true` through the [stages template](../../../.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml);
+selected scenario when queued with `runScenarios=true`, and for every scenario on `sre/*` pushes and same-repo PRs, through the [stages template](../../../.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml);
 the proxy scenarios run on private agent pools ([setup](../../../.pipelines/pr-e2e/private-pools.md)).
 
 | Path | Purpose |
