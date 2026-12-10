@@ -12,6 +12,7 @@ import (
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/version"
@@ -587,11 +588,11 @@ var Cfg *rest.Config
 var settledContainers = []struct {
 	key, label, container string
 	reloads               bool // restarts on every settings change
-	optional              bool // absent on clusters without that node pool
+	optional              bool // absent on clusters without that node pool or with the operator disabled
 }{
 	{"rsName", "ama-metrics", "prometheus-collector", true, false},
-	{"rsName", "ama-metrics-operator-targets", "config-reader", true, false},
-	{"rsName", "ama-metrics-operator-targets", "targetallocator", false, false},
+	{"rsName", "ama-metrics-operator-targets", "config-reader", true, true},
+	{"rsName", "ama-metrics-operator-targets", "targetallocator", false, true},
 	// Windows collectors can reload after the ReplicaSet settles and kill a spec's exec.
 	{"dsName", "ama-metrics-win-node", "prometheus-collector", true, true},
 }
@@ -646,6 +647,10 @@ var PendingReload = func(pod corev1.Pod, container string, windows bool) error {
 			}
 			secret, err := K8sClient.CoreV1().Secrets(pod.Namespace).Get(context.Background(),
 				"ama-metrics-operator-targets-client-tls-secret", metav1.GetOptions{})
+			// Only config-reader creates the secret; with the operator disabled there is nothing to rotate.
+			if apierrors.IsNotFound(err) {
+				continue
+			}
 			if err != nil {
 				return err
 			}
