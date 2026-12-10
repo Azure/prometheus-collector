@@ -2210,15 +2210,8 @@ def execute(args, scenario, variants, lifecycle, suites, commands):
         if ampls and not host.reused:
             initialize_ampls(host, outputs, handoff)
         elif handoff:
-            if managed_acns_cilium:
-                # CLI addon disable deletes the DCR/DCRAs still owned by this fixture.
-                update_resource(host, outputs["clusterId"], "2024-10-01", "azureMonitorProfile.metrics.enabled", False)
-            else:
-                host.az("aks", "update", "--resource-group", group, "--name", cluster,
-                        "--disable-azure-monitor-metrics", "--no-wait", timeout_seconds=600)
-                wait_for_aks(host, cluster, lambda row: (
-                    ((row.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled") is False),
-                    "AKS metrics addon disablement")
+            # CLI disable deletes the fixture's same-named MSProm DCR/DCE/DCRA; flip only the ARM flag.
+            update_resource(host, outputs["clusterId"], "2024-10-01", "azureMonitorProfile.metrics.enabled", False)
         if managed_acns_cilium:
             association_url = f"https://management.azure.com{outputs['ruleAssociationId']}?api-version=2023-03-11"
             host.az("rest", "--method", "put", "--url", association_url,
