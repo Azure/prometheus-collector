@@ -1,0 +1,88 @@
+# Linux scrape load for backdoor scale tests. Replace ${REF_APP_TAG} with an image tag that has a
+# <tag>-ref-app-golang image in MCR (for example 7.5.0-main-12-07-2026-de2cb36c), then apply:
+#   (Get-Content perf-load.yaml -Raw).Replace('${REF_APP_TAG}', $refAppTag) | kubectl apply -f -
+#
+# In perf mode each reference app pod exposes METRIC_COUNT x 8 series (plus about 48 runtime series), so the
+# defaults below produce about 320k series and 640k samples per minute at a 30s scrape interval. Keep the total
+# under the Azure Monitor workspace default limits (1M events per minute and 1M active series), or raise them first.
+#
+# The ama-metrics-prometheus-config ConfigMap replaces any custom scrape config in kube-system. Use a test cluster.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: perf-test
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: perf-refapp
+  namespace: perf-test
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: perf-refapp
+  template:
+    metadata:
+      labels:
+        app: perf-refapp
+    spec:
+      nodeSelector:
+        kubernetes.io/os: linux
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: perf-refapp
+      containers:
+        - name: refapp
+          image: mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:${REF_APP_TAG}-ref-app-golang
+          env:
+            - name: RUN_PERF_TEST
+              value: "true"
+            - name: SCRAPE_INTERVAL
+              value: "30"
+            - name: METRIC_COUNT
+              value: "10000"
+          ports:
+            - containerPort: 2112
+              name: metrics
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+---
+kind: ConfigMap
+apiVersion: v1
+metadata:
+  name: ama-metrics-prometheus-config
+  namespace: kube-system
+data:
+  prometheus-config: |-
+    global:
+      scrape_interval: 30s
+    scrape_configs:
+    - job_name: perf-refapp
+      scrape_interval: 30s
+      scrape_timeout: 20s
+      kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [perf-test]
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        action: keep
+        regex: perf-refapp
+      - source_labels: [__meta_kubernetes_pod_container_port_number]
+        action: keep
+        regex: "2112"
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node
