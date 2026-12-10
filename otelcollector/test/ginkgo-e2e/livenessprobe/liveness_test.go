@@ -142,7 +142,8 @@ var _ = Describe("When the windows prometheus-collector container liveness probe
 	Specify("the TokenConfig.json file has updated from mdsd, the container should restart", Label(utils.MDSDLabel), func() {
 		err := utils.GetAndUpdateTokenConfig(K8sClient, Cfg, "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector", []string{"powershell", "-Command", "echo ' ' >> C:\\opt\\genevamonitoringagent\\datadirectory\\mcs\\metricsextension\\TokenConfig.json"})
 		Expect(err).NotTo(HaveOccurred())
-		err = utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-win-node", 300, "prometheus-collector",
+		// The configmap spec just restarted the container, so probing restarts after initialDelaySeconds=300 plus 3x60s.
+		err = utils.WatchForPodRestart(K8sClient, "kube-system", "dsName", "ama-metrics-win-node", 600, "prometheus-collector",
 			"",
 		)
 		Expect(err).NotTo(HaveOccurred())
