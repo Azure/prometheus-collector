@@ -11,7 +11,7 @@ stages:
 - stage: VulnerabilityScan
   displayName: Compare build and baseline vulnerabilities
   dependsOn: Build
-  condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), eq('${{ parameters.runScenarios }}', 'True'))
+  condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), or(eq(variables.IS_SRE_BRANCH, true), eq('${{ parameters.runScenarios }}', 'True')))
   jobs:
   - job: Scan
     timeoutInMinutes: 240
