@@ -782,8 +782,10 @@ extends:
         - task: BinSkim@4
           displayName: 'SDL: run binskim'
           inputs:
-            InputType: 'CommandLine'
-            arguments: 'analyze --rich-return-code $(Build.SourcesDirectory)/otelcollector/opentelemetry-collector-builder/otelcollector $(Build.SourcesDirectory)/otelcollector/prom-config-validator-builder/promconfigvalidator $(Build.SourcesDirectory)/otelcollector/otel-allocator/targetallocator $(Build.SourcesDirectory)/otelcollector/fluent-bit/src/out_appinsights.so'
+            InputType: 'Basic'
+            Function: 'analyze'
+            TargetPattern: 'guardianGlob'
+            AnalyzeTargetGlob: '$(Build.SourcesDirectory)/otelcollector/opentelemetry-collector-builder/otelcollector;$(Build.SourcesDirectory)/otelcollector/prom-config-validator-builder/promconfigvalidator;$(Build.SourcesDirectory)/otelcollector/otel-allocator/targetallocator;$(Build.SourcesDirectory)/otelcollector/fluent-bit/src/out_appinsights.so'
           retryCountOnTaskFailure: 1
         - task: ESLint@1
           displayName: 'Run ESLint'
@@ -816,6 +818,29 @@ extends:
             brakeman $(Build.SourcesDirectory)/otelcollector/configmapparser --force
           displayName: 'SDL: run brakeman'
           retryCountOnTaskFailure: 1
+        - task: SdtReport@2
+          displayName: 'SDL: generate binary scan report'
+          condition: succeededOrFailed()
+          inputs:
+            GdnExportAllTools: true
+        - task: PublishSecurityAnalysisLogs@3
+          displayName: 'SDL: publish binary scan report'
+          condition: succeededOrFailed()
+          inputs:
+            ArtifactName: 'BinaryScanCodeAnalysisLogs'
+            ArtifactType: 'Container'
+            PublishProcessedResults: true
+            AllTools: true
+            ToolLogsNotFoundAction: 'Standard'
+        - task: PostAnalysis@2
+          displayName: 'SDL: enforce binary scan findings'
+          condition: succeededOrFailed()
+          inputs:
+            GdnBreakAllTools: true
+            GdnBreakGdnToolBinSkimSeverity: 'Warning'
+            GdnBreakGdnToolGosecSeverity: 'Warning'
+            GdnBreakGdnToolESLintSeverity: 'Warning'
+            GdnBreakGdnToolArmorySeverity: 'Warning'
       - job: Linux_Prometheus_Collector_ARM64
         displayName: 'Build: linux ARM64 prometheus-collector image'
         pool:
