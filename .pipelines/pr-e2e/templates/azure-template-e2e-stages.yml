@@ -101,7 +101,7 @@ stages:
     lockBehavior: sequential
     dependsOn:
     - Build
-    condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), eq('${{ parameters.runScenarios }}', 'True'))
+    condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), or(eq(variables.IS_SRE_BRANCH, true), eq('${{ parameters.runScenarios }}', 'True')))
     jobs:
     - deployment: LockScenarioEnvironment
       displayName: Acquire scenario environment lock
