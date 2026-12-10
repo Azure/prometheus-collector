@@ -2019,11 +2019,8 @@ def execute(args, scenario, variants, lifecycle, suites, commands):
         if ampls and not host.reused:
             initialize_ampls(host, outputs, handoff)
         elif handoff:
-            host.az("aks", "update", "--resource-group", group, "--name", cluster,
-                    "--disable-azure-monitor-metrics", "--no-wait", timeout_seconds=600)
-            wait_for_aks(host, cluster, lambda row: (
-                ((row.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled") is False),
-                "AKS metrics addon disablement")
+            # CLI disable deletes the fixture's same-named MSProm DCR/DCE/DCRA; flip only the ARM flag.
+            update_resource(host, outputs["clusterId"], "2024-10-01", "azureMonitorProfile.metrics.enabled", False)
 
         state = host.az("aks", "show", "--resource-group", group, "--name", cluster, json_output=True)
         if ((state.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled"):
