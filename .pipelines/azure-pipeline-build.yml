@@ -740,7 +740,6 @@ extends:
           workingDirectory: $(Build.ArtifactStagingDirectory)/refappgolangwindows/
           displayName: "Download, install Oras and run oras attach"
           condition: succeeded()
-        # Previous disabled job; the active job follows.
         # backlog: work item: 36496906
         # - job: Windows_Python_Reference_App
         #   displayName: "Build: windows python reference app image"
