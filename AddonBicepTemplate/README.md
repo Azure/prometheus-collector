@@ -19,6 +19,6 @@ In order to deploy recommended metric alerts through template, deploy using comm
 
 Grafana's managed identity receives **Monitoring Data Reader** only on the Azure Monitor workspace identified by `azureMonitorWorkspaceResourceId`, including when the workspace is in a different resource group or subscription.
 
-**Existing deployments:** an incremental redeployment does not remove a resource-group-scoped assignment created by an older template. After verifying the new workspace-scoped assignment and Grafana queries, review and remove only the legacy assignment for that Grafana identity if it is no longer needed. Do not remove assignments belonging to other principals or required for other workspaces.
+**Existing deployments:** an incremental redeployment does not remove a resource-group-scoped assignment created by an older template. Use a new role-assignment GUID when changing scope; Azure does not allow an existing assignment to be moved. After verifying the new workspace-scoped assignment and Grafana queries, review and remove only the legacy assignment for that Grafana identity if it is no longer needed. Do not remove assignments belonging to other principals or required for other workspaces.
 
-Run the offline RBAC regression checks from the repository root with PowerShell and Azure CLI/Bicep installed: `.\AddonBicepTemplate\tests\Test-GrafanaRoleScope.ps1`. These compile both RBAC modules and the AKS profile without deploying resources.
+Run the offline RBAC regression checks from the repository root with PowerShell and Azure CLI/Bicep installed: `.\AddonBicepTemplate\tests\Test-GrafanaRoleScope.ps1`. These compile both RBAC modules and both complete profiles without deploying resources.

@@ -26,6 +26,8 @@ var nodeRecordingRuleGroupDescription = 'Node Recording Rules RuleGroup'
 var kubernetesRecordingRuleGroup_var = 'KubernetesRecordingRulesRuleGroup-'
 var kubernetesRecordingRuleGroupName = concat(kubernetesRecordingRuleGroup_var, clusterName)
 var kubernetesRecordingRuleGroupDescription = 'Kubernetes Recording Rules RuleGroup'
+var uxRecordingRulesRuleGroupName = 'UXRecordingRulesRuleGroup - ${clusterName}'
+var uxRecordingRulesRuleGroupDescription = 'UX recording rules for Linux'
 var version = ' - 0.1'
 
 resource dce 'Microsoft.Insights/dataCollectionEndpoints@2021-09-01-preview' = {
@@ -296,7 +298,7 @@ resource kubernetesRecordingRuleGroup 'Microsoft.AlertsManagement/prometheusRule
 }
 
 resource uxRecordingRulesRuleGroup 'Microsoft.AlertsManagement/prometheusRuleGroups@2023-03-01' = {
-  name: uxRecordingRulesRuleGroup
+  name: uxRecordingRulesRuleGroupName
   location: azureMonitorWorkspaceLocation
   properties: {
     description: uxRecordingRulesRuleGroupDescription
