@@ -3,6 +3,8 @@ on:
   schedule:
   # At the end of every day
   - cron: "0 0 * * *"
+permissions: {}
+
 jobs:
   scan-image:
     runs-on: ubuntu-latest
