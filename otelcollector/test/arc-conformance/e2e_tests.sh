@@ -236,6 +236,7 @@ showArcAMAMetricsExtension
 
 waitForAMAMetricsExtensionInstalled
 
+# Fail the test instead of running Ginkgo without the reference app, and clean up the extension.
 applyCustomResourcesForTests || { deleteArcAMAMetricsExtension; exit 1; }
 
 getAMAMetricsAMWQueryEndpoint
