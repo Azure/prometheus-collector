@@ -1,12 +1,10 @@
 # Azure Monitor Metrics for AKS clusters
 
 ## Release 12-08-2026
-The images below are verified CI builds containing all changes listed for this release through main commit `4dbb8a7f` (12-10-2026). They are available in `cidev`, but are not yet published to `ciprod`.
-
-* Linux image - `mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:7.6.0-main-12-10-2026-4dbb8a7f`
-* Windows image - `mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:7.6.0-main-12-10-2026-4dbb8a7f-win`
-* TA image - `mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:7.6.0-main-12-10-2026-4dbb8a7f-targetallocator`
-* cfg sidecar image - `mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:7.6.0-main-12-10-2026-4dbb8a7f-cfg`
+* Linux image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.6.0-main-12-08-2026-<TBD>`
+* Windows image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.6.0-main-12-08-2026-<TBD>-win`
+* TA image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.6.0-main-12-08-2026-<TBD>-targetallocator`
+* cfg sidecar image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.6.0-main-12-08-2026-<TBD>-cfg`
 * AKS and Arc Container Images :
   + fix(windows): verify Microsoft downloads before use (https://github.com/Azure/prometheus-collector/pull/1815)
   + fix(windows): upgrade AMA to 47.14.2 for Brotli security fix (https://github.com/Azure/prometheus-collector/pull/1814)
