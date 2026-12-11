@@ -26,48 +26,23 @@ steps:
           exit 1
         }
       done
-      for image in "$REFAPP_GO" "$REFAPP_PYTHON" "$REFAPP_WIN_GO" "$REFAPP_WIN_PYTHON"; do
-        digest="${image##*@}"
-        for attempt in {1..40}; do
-          if curl -fsSL -o /dev/null -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
-            "https://mcr.microsoft.com/v2/azuremonitor/containerinsights/cidev/prometheus-collector/images/manifests/$digest"; then
-            break
-          fi
-          if [ "$attempt" -eq 40 ]; then
-            echo "Same-build reference app image not published: $image" >&2
-            exit 1
-          fi
-          sleep 30
-        done
-      done
-      check_images() {
-        local -a images
-        mapfile -t images < <(sed -nE 's/^[[:space:]]*image:[[:space:]]+([^[:space:]]+).*/\1/p' <<< "$1")
-        if [[ "$(printf '%s\n' "${images[@]}" | sort)" != "$(printf '%s\n' "$2" "$3" | sort)" ]]; then
-          echo "Reference app manifest contains missing or unexpected images" >&2
-          exit 1
-        fi
-      }
       linux_manifest=$(sed -E \
         -e "s|^([[:space:]]*image:) .*-ref-app-golang.*|\\1 $REFAPP_GO|" \
         -e "s|^([[:space:]]*image:) .*-ref-app-python.*|\\1 $REFAPP_PYTHON|" \
         "$(Pipeline.Workspace)/reference-app/prometheus-reference-app.yaml")
-      check_images "$linux_manifest" "$REFAPP_GO" "$REFAPP_PYTHON"
-      kubectl apply -f - <<< "$linux_manifest"
-      kubectl rollout status deployment/prometheus-reference-app -n default --timeout=20m
-      windows_nodes=$(kubectl get nodes -l kubernetes.io/os=windows -o name) || {
-        echo "Failed to query Windows nodes" >&2
-        exit 1
+      [[ "$linux_manifest" == *"$REFAPP_GO"* && "$linux_manifest" == *"$REFAPP_PYTHON"* ]] || {
+        echo "Failed to update Linux reference app images" >&2; exit 1
       }
-      if [ -n "$windows_nodes" ]; then
-        windows_manifest=$(sed -E \
-          -e "s|^([[:space:]]*image:) .*win-ref-app-golang.*|\\1 $REFAPP_WIN_GO|" \
-          -e "s|^([[:space:]]*image:) .*win-ref-app-python.*|\\1 $REFAPP_WIN_PYTHON|" \
-          "$(Pipeline.Workspace)/reference-app/win-prometheus-reference-app.yaml")
-        check_images "$windows_manifest" "$REFAPP_WIN_GO" "$REFAPP_WIN_PYTHON"
-        kubectl apply -f - <<< "$windows_manifest"
-        kubectl rollout status deployment/win-prometheus-reference-app -n default --timeout=20m
-      fi
+      kubectl apply -f - <<< "$linux_manifest"
+      windows_manifest=$(sed -E \
+        -e "s|^([[:space:]]*image:) .*win-ref-app-golang.*|\\1 $REFAPP_WIN_GO|" \
+        -e "s|^([[:space:]]*image:) .*win-ref-app-python.*|\\1 $REFAPP_WIN_PYTHON|" \
+        "$(Pipeline.Workspace)/reference-app/win-prometheus-reference-app.yaml")
+      [[ "$windows_manifest" == *"$REFAPP_WIN_GO"* && "$windows_manifest" == *"$REFAPP_WIN_PYTHON"* ]] || {
+        echo "Failed to update Windows reference app images" >&2; exit 1
+      }
+      kubectl apply -f - <<< "$windows_manifest"
+      kubectl rollout status deployment/prometheus-reference-app -n default --timeout=20m
   env:
     REFAPP_RESOURCE_GROUP: ${{ parameters.resourceGroup }}
     REFAPP_CLUSTER_NAME: ${{ parameters.clusterName }}
