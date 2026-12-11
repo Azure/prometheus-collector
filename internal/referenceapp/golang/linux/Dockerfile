@@ -1,14 +1,12 @@
 
 ARG GOLANG_VERSION=1.26.11
-FROM --platform=${BUILDPLATFORM} mcr.microsoft.com/oss/go/microsoft/golang:${GOLANG_VERSION} AS builder
+FROM mcr.microsoft.com/oss/go/microsoft/golang:${GOLANG_VERSION} as builder
 
-ARG TARGETARCH
 # Set necessary environmet variables needed for our image
 ENV GO111MODULE=on \
-    CGO_ENABLED=0 \
+    CGO_ENABLED=1 \
     GOOS=linux \
-    GOARCH=${TARGETARCH} \
-    GOEXPERIMENT=ms_nocgo_opensslcrypto
+    GOARCH=amd64
 
 # Move to working directory /build
 WORKDIR /build
@@ -17,8 +15,7 @@ WORKDIR /build
 COPY go.mod .
 COPY go.sum .
 #RUN tdnf install -y golang-${GOLANG_VERSION} ca-certificates
-RUN case "$TARGETARCH" in amd64|arm64) ;; *) echo "Unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; esac \
-    && go mod download
+RUN go mod download
 
 # COPY client-cert.pem /etc/prometheus/certs/
 # COPY client-key.pem /etc/prometheus/certs/
