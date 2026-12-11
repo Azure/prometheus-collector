@@ -2,6 +2,7 @@ package utils
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -37,6 +38,14 @@ func CheckContainerLogsForErrors(clientset *kubernetes.Clientset, namespace, lab
 	// Check the logs of each container in each pod for errors
 	for _, pod := range pods {
 		for _, container := range pod.Spec.Containers {
+			var status corev1.ContainerStatus
+			for _, containerStatus := range pod.Status.ContainerStatuses {
+				if containerStatus.Name == container.Name {
+					status = containerStatus
+					break
+				}
+			}
+
 			logs, err := getContainerLogs(clientset, pod.Namespace, pod.Name, container.Name)
 			if err != nil {
 				return err
@@ -47,6 +56,9 @@ func CheckContainerLogsForErrors(clientset *kubernetes.Clientset, namespace, lab
 				for _, line := range strings.Split(logs, "\n") {
 
 					if strings.Contains(line, "error") || strings.Contains(line, "Error") {
+						if isStartupTargetAllocatorError(line, status) {
+							continue
+						}
 
 						// Exclude known error lines that are transient
 						shouldExcludeLine := false
@@ -67,6 +79,37 @@ func CheckContainerLogsForErrors(clientset *kubernetes.Clientset, namespace, lab
 		}
 	}
 	return nil
+}
+
+func isStartupTargetAllocatorError(line string, status corev1.ContainerStatus) bool {
+	if status.Name != "prometheus-collector" || !status.Ready || status.State.Running == nil || status.State.Running.StartedAt.IsZero() {
+		return false
+	}
+
+	timestamp, payload, ok := strings.Cut(line, " ")
+	if !ok {
+		return false
+	}
+	logTime, err := time.Parse(time.RFC3339Nano, timestamp)
+	if err != nil {
+		return false
+	}
+	// Allocator restarts during rollout must not exempt later connection failures.
+	elapsed := logTime.Sub(status.State.Running.StartedAt.Time)
+	if elapsed < 0 || elapsed > 5*time.Minute {
+		return false
+	}
+
+	var entry struct {
+		Message string `json:"msg"`
+		Error   string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(payload), &entry); err != nil {
+		return false
+	}
+	return entry.Message == "Failed to retrieve job list" &&
+		strings.HasPrefix(entry.Error, `Get "https://ama-metrics-operator-targets.kube-system.svc.cluster.local:443/scrape_configs": dial tcp `) &&
+		strings.HasSuffix(entry.Error, ": connect: connection refused")
 }
 
 /*
