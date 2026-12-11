@@ -7,8 +7,8 @@ ARG PIP_INDEX_URL
 # Move to working directory /build
 WORKDIR /build
 
-COPY requirements.txt .
-RUN python3 -m pip install --no-cache-dir -r requirements.txt
+# The package feed is missing wheel metadata for this transport.
+RUN python3 -m pip install --no-cache-dir --no-binary=opentelemetry-exporter-http-transport prometheus-client opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp-proto-http
 
 # Copy the code into the container
 COPY . .
