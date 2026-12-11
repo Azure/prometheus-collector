@@ -108,11 +108,14 @@ resource grafanaResourceId_8 'Microsoft.Dashboard/grafana@2022-08-01' = {
   }
 }
 
-resource roleNameGuid_resource 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+module roleAssignmentGrafanaAMW './nested_grafana_amw_role_assignment.bicep' = {
   name: roleNameGuid
-  properties: {
-    roleDefinitionId: '/subscriptions/${azureMonitorWorkspaceSubscriptionId}/providers/Microsoft.Authorization/roleDefinitions/b0d8363b-8ddd-447d-831f-62ca05bff136'
-    principalId: reference(grafanaResourceId_8.id, '2022-08-01', 'Full').identity.principalId
+  scope: resourceGroup(split(azureMonitorWorkspaceResourceId, '/')[2], split(azureMonitorWorkspaceResourceId, '/')[4])
+  params: {
+    roleNameGuid: roleNameGuid
+    azureMonitorWorkspaceSubscriptionId: azureMonitorWorkspaceSubscriptionId
+    azureMonitorWorkspaceResourceId: azureMonitorWorkspaceResourceId
+    grafanaPrincipalId: reference(grafanaResourceId_8.id, '2022-08-01', 'Full').identity.principalId
   }
 }
 
