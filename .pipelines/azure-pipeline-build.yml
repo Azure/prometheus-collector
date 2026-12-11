@@ -753,6 +753,13 @@ extends:
             targetArgument: '$(Build.SourcesDirectory)'
       - job: SDL_Binary_Scan
         displayName: "SDL: linux binary scanning"
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: 'SDL: publish DevSkim SARIF'
+            targetPath: '$(Build.ArtifactStagingDirectory)/devskim'
+            artifactName: devskim-results
+            condition: succeededOrFailed()
         pool:
           name: Azure-Pipelines-CI-Test-EO
           image: ci-1es-managed-ubuntu-2204
@@ -773,6 +780,7 @@ extends:
             echo "##vso[task.prependpath]/usr/local/go/bin"
             go version
           displayName: "Build: install golang $(GOLANG_VERSION)"
+          workingDirectory: $(Agent.TempDirectory)
         - bash: |
             sudo apt-get install build-essential -y
             make
@@ -804,10 +812,18 @@ extends:
             targetGosecPattern: '$(Build.SourcesDirectory)/otelcollector'
           retryCountOnTaskFailure: 1
         - bash: |
-            wget https://github.com/microsoft/DevSkim/releases/download/v0.6.9/DevSkim_linux_0.6.9.zip
-            unzip DevSkim_linux_0.6.9.zip
-            chmod 775 DevSkim_linux_0.6.9/devskim
-            ./DevSkim_linux_0.6.9/devskim analyze $(Build.SourcesDirectory)/otelcollector --ignore-globs **/deploy/dashboard/**,**/react/static/** --severity critical,important
+            set -euo pipefail
+            tool_dir="$(Agent.TempDirectory)/devskim"
+            report_dir="$(Build.ArtifactStagingDirectory)/devskim"
+            mkdir -p "$tool_dir" "$report_dir"
+            curl --fail --show-error --silent --location \
+              https://github.com/microsoft/DevSkim/releases/download/v0.6.9/DevSkim_linux_0.6.9.zip \
+              --output "$tool_dir/devskim.zip"
+            echo "157E57320C28A1D9A43DC85BE18C81DD55770AB88FF628E7331DAC1D6930634C  $tool_dir/devskim.zip" | sha256sum --check
+            unzip -o "$tool_dir/devskim.zip" -d "$tool_dir"
+            chmod 755 "$tool_dir/DevSkim_linux_0.6.9/devskim"
+            "$tool_dir/DevSkim_linux_0.6.9/devskim" analyze "$(Build.SourcesDirectory)" "$report_dir/devskim.sarif" \
+              --file-format sarif --ignore-globs '**/.git/**,**/bin/**,**/deploy/dashboard/**,**/react/static/**' --severity critical,important
           displayName: 'SDL: run devskim'
           workingDirectory: $(Build.SourcesDirectory)
           retryCountOnTaskFailure: 1
