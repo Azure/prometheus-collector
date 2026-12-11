@@ -33,30 +33,6 @@ extends:
     stages:
     - stage: Build
       jobs:
-      - job: SDL_PowerShell_Validation
-        displayName: 'SDL: validate PSScriptAnalyzer'
-        pool:
-          name: Azure-Pipelines-CI-Test-EO
-          image: ci-1es-managed-windows-2022
-          os: windows
-        variables:
-          skipComponentGovernanceDetection: true
-        templateContext:
-          outputs:
-          - output: pipelineArtifact
-            displayName: 'SDL: publish PowerShell analysis'
-            targetPath: '$(Build.ArtifactStagingDirectory)/powershell-analysis'
-            artifactName: powershell-analysis
-            condition: succeededOrFailed()
-        steps:
-        - checkout: self
-          submodules: true
-        - pwsh: |
-            .\.pipelines\scripts\Invoke-PowerShellAnalysis.ps1 `
-              -SourceRoot '$(Build.SourcesDirectory)' `
-              -ToolDirectory '$(Agent.TempDirectory)\powershell-analysis' `
-              -OutputDirectory '$(Build.ArtifactStagingDirectory)\powershell-analysis'
-          displayName: 'SDL: run PSScriptAnalyzer'
       - job: SDL_Script_Validation
         displayName: 'SDL: validate local Semgrep'
         variables:

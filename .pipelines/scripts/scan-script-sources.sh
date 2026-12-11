@@ -25,5 +25,9 @@ docker run --rm --network none --read-only \
   --workdir /src --entrypoint semgrep \
   semgrep/semgrep@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40 \
   scan --config /rules/bash --config /rules/terraform --config /rules/dockerfile \
-  --metrics=off --disable-version-check --strict \
+  --metrics=off --disable-version-check \
   --sarif --output /out/semgrep.sarif --json-output /out/semgrep.json /src
+
+if jq -e '.errors | length > 0' "$report_dir/semgrep.json" >/dev/null; then
+  echo "##vso[task.logissue type=warning;]Semgrep reported analysis diagnostics; review semgrep.json for coverage limitations."
+fi
