@@ -505,7 +505,6 @@ extends:
           workingDirectory: $(Build.ArtifactStagingDirectory)/refappgolanglinux/
           displayName: "ORAS Push Artifacts in $(Build.ArtifactStagingDirectory)/refappgolanglinux/"
           condition: succeeded()
-        # Previous disabled job; the active job follows.
         # Disabled: pypi.org is unreachable from the 1ES CI agents, so 'pip install' in linux/Dockerfile fails with connect timeouts and breaks every build.
         # Mirrors PR #1390, which disabled the Windows python reference app for the same reason. Re-enable once egress to pypi.org (or an approved mirror) is restored.
         # - job: Linux_Python_Reference_App
