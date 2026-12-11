@@ -751,6 +751,25 @@ extends:
           inputs:
             targetType: 'F'
             targetArgument: '$(Build.SourcesDirectory)'
+      - job: SDL_Script_Scan
+        displayName: 'SDL: Bash, Terraform and Dockerfile analysis'
+        variables:
+          skipComponentGovernanceDetection: true
+        condition: and(succeeded(), or(eq(variables.IS_PR, true), eq(variables.IS_MAIN_BRANCH, true)))
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: 'SDL: publish Semgrep analysis'
+            targetPath: '$(Build.ArtifactStagingDirectory)/semgrep'
+            artifactName: semgrep-analysis
+            condition: succeededOrFailed()
+        steps:
+        - checkout: self
+          submodules: true
+        - bash: |
+            bash .pipelines/scripts/scan-script-sources.sh \
+              "$(Build.SourcesDirectory)" "$(Agent.TempDirectory)" "$(Build.ArtifactStagingDirectory)"
+          displayName: 'SDL: run local Semgrep rules'
       - job: SDL_Binary_Scan
         displayName: "SDL: linux binary scanning"
         pool:
