@@ -444,14 +444,10 @@ extends:
           name: refapp
         - bash: |
             set -euo pipefail
-            curl -fsSLO "https://github.com/oras-project/oras/releases/download/v1.0.0/oras_1.0.0_linux_amd64.tar.gz"
-            mkdir -p oras-install/
-            tar -zxf oras_1.0.0_linux_amd64.tar.gz -C oras-install/
-            sudo mv oras-install/oras /usr/local/bin/
             image="$(LINUX_REF_APP_GOLANG_FULL_IMAGE_NAME)"
             digest=$(jq -er '."containerimage.digest"' "$(Build.ArtifactStagingDirectory)/refappgolanglinux/metadata.json")
-            descriptor=$(oras manifest fetch --descriptor "${image%:*}@$digest")
-            jq -n --argjson target "$descriptor" '{targetArtifact:($target | {mediaType,digest,size})}' > "$(Build.ArtifactStagingDirectory)/refappgolanglinux/payload.json"
+            docker buildx imagetools inspect --format '{{json .Manifest}}' "${image%:*}@$digest" \
+              | jq -e --arg digest "$digest" 'select(.digest == $digest and (.mediaType | type == "string") and (.size | type == "number" and . > 0)) | {targetArtifact: {mediaType, digest, size}}' > "$(Build.ArtifactStagingDirectory)/refappgolanglinux/payload.json"
           workingDirectory: $(Build.SourcesDirectory)/internal/referenceapp/golang
           displayName: "Build: Set values in payload.json for signing"
           condition: succeeded()
@@ -490,6 +486,11 @@ extends:
             PendingAnalysisWaitTimeoutMinutes: '5'
         - bash: |
             set -euxo pipefail
+            curl -LO "https://github.com/oras-project/oras/releases/download/v1.0.0/oras_1.0.0_linux_amd64.tar.gz"
+            mkdir -p oras-install/
+            tar -zxf oras_1.0.0_*.tar.gz -C oras-install/
+            sudo mv oras-install/oras /usr/local/bin/
+            rm -rf oras_1.0.0_*.tar.gz oras-install/
             oras attach $(LINUX_REF_APP_GOLANG_FULL_IMAGE_NAME) \
               --artifact-type 'application/vnd.cncf.notary.signature' \
               ./payload.json:application/cose \
