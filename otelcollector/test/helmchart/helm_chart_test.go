@@ -3,6 +3,7 @@ package helmchart_test
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"text/template"
 
 	sprig "github.com/go-task/slim-sprig/v3"
+	corev1 "k8s.io/api/core/v1"
+	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 )
 
@@ -87,6 +90,139 @@ func TestHPALookupCompatibility(t *testing.T) {
 			}
 			if values.Min != tt.wantMin || values.Max != tt.wantMax {
 				t.Fatalf("HPA replicas = %d..%d, want %d..%d", values.Min, values.Max, tt.wantMin, tt.wantMax)
+			}
+		})
+	}
+}
+
+func TestLinuxPrivilegeEscalation(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		arc          bool
+		distribution string
+		automatic    bool
+	}{
+		{name: "AKS"},
+		{name: "AKS automatic", automatic: true},
+		{name: "Arc", arc: true},
+		{name: "Arc OpenShift", arc: true, distribution: "openshift"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chart := t.TempDir()
+			if err := os.Mkdir(filepath.Join(chart, "templates"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{
+				"_ama-metrics-helpers.tpl", "_arc-extension-helpers.tpl",
+				"ama-metrics-deployment.yaml", "ama-metrics-daemonset.yaml",
+				"ama-metrics-ksm-deployment.yaml", "ama-metrics-targetallocator.yaml",
+			} {
+				data, err := os.ReadFile(filepath.Join(chartDirectory(), "templates", name))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(chart, "templates", name), data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(chart, "Chart.yaml"), []byte("apiVersion: v2\nname: chart-security-tests\nversion: 0.1.0\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			defaults, err := os.ReadFile(filepath.Join(chartDirectory(), "values-template.yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var values map[string]interface{}
+			if err := yaml.Unmarshal(defaults, &values); err != nil {
+				t.Fatal(err)
+			}
+			metrics := values["AzureMonitorMetrics"].(map[string]interface{})
+			metrics["IncludeDependentCharts"] = false
+			common := values["global"].(map[string]interface{})["commonGlobals"].(map[string]interface{})
+			customer := common["Customer"].(map[string]interface{})
+			customer["AzureResourceID"] = "/subscriptions/test/resourceGroups/test/providers/Microsoft.ContainerService/managedClusters/test"
+			cluster := values["Azure"].(map[string]interface{})["Cluster"].(map[string]interface{})
+			cluster["ResourceId"] = "/subscriptions/test/resourceGroups/test/providers/Microsoft.Kubernetes/connectedClusters/test"
+			if tt.arc {
+				customer["AzureResourceID"] = ""
+				cluster["Distribution"] = tt.distribution
+			}
+			if tt.automatic {
+				cluster["Kind"] = "automatic"
+			}
+			data, err := yaml.Marshal(values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(chart, "values.yaml"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			rendered, err := exec.Command("helm", "template", "ama-metrics", chart).CombinedOutput()
+			if err != nil {
+				t.Fatalf("helm template: %v\n%s", err, rendered)
+			}
+			decoder := yamlutil.NewYAMLOrJSONDecoder(bytes.NewReader(rendered), 4096)
+			linuxWorkloads, windowsWorkloads := 0, 0
+			for {
+				var workload struct {
+					Metadata struct {
+						Name string `json:"name"`
+					} `json:"metadata"`
+					Spec struct {
+						Template struct {
+							Spec corev1.PodSpec `json:"spec"`
+						} `json:"template"`
+					} `json:"spec"`
+				}
+				if err := decoder.Decode(&workload); err == io.EOF {
+					break
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				pod := workload.Spec.Template.Spec
+				if workload.Metadata.Name == "ama-metrics-win-node" {
+					windowsWorkloads++
+					for _, container := range pod.Containers {
+						if sc := container.SecurityContext; sc != nil && sc.AllowPrivilegeEscalation != nil {
+							t.Errorf("Windows container %s has a Linux-only privilege-escalation setting", container.Name)
+						}
+					}
+					continue
+				}
+				linuxWorkloads++
+				for _, container := range pod.Containers {
+					sc := container.SecurityContext
+					if container.Name == "arc-msi-adapter" {
+						if tt.distribution == "openshift" && (sc == nil || sc.Privileged == nil || !*sc.Privileged) {
+							t.Error("OpenShift adapter's existing privileged mode must be preserved")
+						}
+						continue
+					}
+					if sc == nil || sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+						t.Errorf("%s/%s must explicitly prevent privilege escalation", workload.Metadata.Name, container.Name)
+					}
+					if sc == nil || sc.Capabilities == nil || !slices.Contains(sc.Capabilities.Drop, corev1.Capability("ALL")) {
+						t.Errorf("%s/%s must retain its dropped default capabilities", workload.Metadata.Name, container.Name)
+					}
+				}
+				if workload.Metadata.Name == "ama-metrics-ksm" {
+					sc := pod.SecurityContext
+					if sc == nil || sc.RunAsNonRoot == nil || !*sc.RunAsNonRoot || sc.RunAsUser == nil || *sc.RunAsUser != 65534 {
+						t.Error("KSM must retain UID 65534 and enforce non-root execution")
+					}
+				}
+			}
+			wantLinux := 4
+			if tt.automatic {
+				sizes := metrics["daemonSetSizingValues"].(map[string]interface{})["tShirtSizes"].([]interface{})
+				wantLinux += len(sizes)
+			}
+			wantWindows := 1
+			if tt.arc {
+				wantWindows = 0
+			}
+			if linuxWorkloads != wantLinux || windowsWorkloads != wantWindows {
+				t.Fatalf("rendered %d Linux / %d Windows workloads, want %d / %d", linuxWorkloads, windowsWorkloads, wantLinux, wantWindows)
 			}
 		})
 	}

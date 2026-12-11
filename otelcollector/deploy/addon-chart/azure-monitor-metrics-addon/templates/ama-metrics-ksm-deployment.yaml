@@ -36,6 +36,7 @@ spec:
         fsGroup: 65534
         runAsGroup: 65534
         runAsUser: 65534
+        runAsNonRoot: true
       dnsPolicy: ClusterFirst
       containers:
       - name: ama-metrics-ksm
@@ -89,6 +90,7 @@ spec:
             cpu: 5m
             memory: 50Mi
         securityContext:
+          allowPrivilegeEscalation: false
           capabilities:
             drop:
               - ALL
