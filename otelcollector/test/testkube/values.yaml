@@ -664,11 +664,15 @@ testkube-api:
       minAvailable: ""
       # -- (int/percentage) Number or percentage of pods that can be unavailable.
       maxUnavailable: ""
-    # -- Minio image from DockerHub
+    # -- Testkube-maintained MinIO mirrored in the CI test image registry.
+    # The upstream docker.io and quay.io minio/minio images are no longer published.
+    # Requires AcrPull on ciosstestimageacrmirror for the cluster's kubelet identity, and
+    # a chart that starts the container with `command: ["minio"]` (2.14+).
     image:
-      registry: docker.io
-      repository: minio/minio
-      tag: RELEASE.2025-06-13T11-33-47Z
+      registry: ciosstestimageacrmirror.azurecr.io
+      repository: thirdparty/testkube/minio
+      tag: "2025.10-1"
+      digest: sha256:a0a65125d2fca907e213ec2381f43d7ad792f166a2d44050571850f87f0f24fd
       pullSecrets: []
     # -- ServiceAccount name to use for Minio
     serviceAccountName: ""
@@ -696,7 +700,10 @@ testkube-api:
     podSecurityContext: {}
     # ref: https://kubernetes.io/docs/tasks/configure-pod-container/security-context/#set-the-security-context-for-a-container
     # -- Security Context for MinIO container
-    securityContext: {}
+    # The image defaults to uid 1001, but MinIO opens objects with O_NOATIME, which requires
+    # file ownership. Running as root keeps volumes written by earlier minio/minio installs usable.
+    securityContext:
+      runAsUser: 0
     ## Specify priorityClassName for Minio
     priorityClassName: ""
 

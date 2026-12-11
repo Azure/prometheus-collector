@@ -346,8 +346,9 @@ Some highlights are that:
 - Install the [helm chart](https://docs.testkube.io/articles/helm-chart/) on your cluster:
   ```bash
   helm repo add kubeshop https://kubeshop.github.io/helm-charts
-  helm upgrade testkube kubeshop/testkube --install --create-namespace -f values.yaml -n testkube
+  helm upgrade testkube kubeshop/testkube --version 2.15.2 --install --create-namespace -f values.yaml -n testkube
   ```
+- MinIO uses the Testkube-maintained image mirrored in `ciosstestimageacrmirror.azurecr.io`. Before installing, grant the cluster's kubelet identity `AcrPull` on that registry.
 - The helm chart will install in the namespace `testkube`.
 - Run `testkube dashboard` to port-forward the dashboard.
 - Create a test connected to the Github repository and branch. Tests are a custom resource behind the scenes and can be created with the UX, CLI, or applying a CR. Tests can be run through the UX or CLI.
