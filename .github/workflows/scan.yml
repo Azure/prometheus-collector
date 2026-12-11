@@ -5,6 +5,8 @@ on:
       imageToScan:
         description: 'Full image path in any public registry. ex;- mcr.microsoft.com/azuremonitor/containerinsights/cidev:cidevcfa804a1adeb3eb4e82d78f14569e3238e2f6dbd'
         required: true
+permissions: {}
+
 jobs:
   scan-image:
     runs-on: ubuntu-latest
