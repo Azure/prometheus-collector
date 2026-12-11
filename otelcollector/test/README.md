@@ -156,6 +156,8 @@ Ginkgo can be used for any tests written in golang, whether they are unit, integ
   - [Scraping configmaps](./test-cluster-yamls/configmaps)
   - [Pod and Service Monitor CRs](./test-cluster-yamls/customresources)
 
+Replace the reference-app image placeholders with full image references before applying either manifest.
+
 ### Setup
 - Get the query endpoint for your AMW by following [these instructions](https://learn.microsoft.com/en-us/azure/azure-monitor/essentials/prometheus-api-promql#query-endpoint).
 - Setup your devbox environment by ensuring the following:
@@ -372,6 +374,7 @@ Some highlights are that:
   - [Windows reference app](../../internal/referenceapp/win-prometheus-reference-app.yaml)
   - [Scraping configmaps](./test-cluster-yamls/configmaps)
   - [Pod and Service Monitor CRs](./test-cluster-yamls/customresources)
+- Replace the reference-app image placeholders with full image references before applying either manifest.
 - Follow the steps in the above `Getting Started` section to install TestKube on the cluster and give permissions to the Ginkgo executor to call the API server.
 - Run the following to add the existing tests to the cluster:
   ```

@@ -792,24 +792,40 @@ extends:
           name: Azure-Pipelines-CI-Test-EO
           image: ci-1es-managed-ubuntu-2204
           os: linux
-        dependsOn: Image_Tags_and_Ev2_Artifacts
+        dependsOn:
+        - Image_Tags_and_Ev2_Artifacts
+        - Linux_Golang_Reference_App
+        - Linux_Python_Reference_App
         variables:
           skipComponentGovernanceDetection: true
           ARC_CONFORMANCE_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.ARC_CONFORMANCE_FULL_IMAGE_NAME'] ]
+          REFAPP_GO: $[ dependencies.Linux_Golang_Reference_App.outputs['refapp.IMAGE'] ]
+          REFAPP_PYTHON: $[ dependencies.Linux_Python_Reference_App.outputs['refapp.IMAGE'] ]
           DOCKER_BUILDKIT: 1
         condition: and(succeeded(), or(eq(variables.IS_PR, true), eq(variables.IS_MAIN_BRANCH, true)))
         steps:
         - checkout: self
           persistCredentials: true
         - bash: |
+            set -euo pipefail
+            repository="mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images"
+            for value in "$REFAPP_GO" "$REFAPP_PYTHON"; do
+              [[ "$value" =~ ^${repository}@sha256:[0-9a-f]{64}$ ]] || {
+                echo "Missing or invalid same-build reference app image: $value" >&2
+                exit 1
+              }
+            done
             docker pull mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:buildx-stable-1
             docker buildx create --name dockerbuilder --driver docker-container --driver-opt image=mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:buildx-stable-1 --use 
             docker buildx inspect --bootstrap
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            docker buildx build . -f otelcollector/test/arc-conformance/Dockerfile -t $(ARC_CONFORMANCE_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(TESTKUBE_GOLANG_VERSION)" --push
+            docker buildx build . -f otelcollector/test/arc-conformance/Dockerfile -t $(ARC_CONFORMANCE_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(TESTKUBE_GOLANG_VERSION)" --build-arg "REFAPP_GO=$REFAPP_GO" --build-arg "REFAPP_PYTHON=$REFAPP_PYTHON" --push
             docker pull $(ARC_CONFORMANCE_FULL_IMAGE_NAME)  
           workingDirectory: $(Build.SourcesDirectory)/
           displayName: "Build: build and push Arc conformance test image to dev ACR"
+          env:
+            REFAPP_GO: $(REFAPP_GO)
+            REFAPP_PYTHON: $(REFAPP_PYTHON)
         - bash: |
             set -euo pipefail
             curl -fsSLO "https://github.com/oras-project/oras/releases/download/v1.0.0/oras_1.0.0_linux_amd64.tar.gz"

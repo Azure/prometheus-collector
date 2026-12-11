@@ -168,7 +168,13 @@ applyCustomResourcesForTests() {
   kubectl apply -f /yamls/configmaps/ama-metrics-prometheus-config-configmap.yaml
   kubectl apply -f /yamls/configmaps/ama-metrics-prometheus-config-node-configmap.yaml
   kubectl apply -f /yamls/configmaps/ama-metrics-settings-configmap.yaml
-  kubectl apply -f /yamls/referenceapp/prometheus-reference-app.yaml
+  reference_app=$(sed -e "s|[$]{REFAPP_GO}|$REFAPP_GO|g" \
+      -e "s|[$]{REFAPP_PYTHON}|$REFAPP_PYTHON|g" \
+      /yamls/referenceapp/prometheus-reference-app.yaml) || return 1
+  [[ "$reference_app" == *"$REFAPP_GO"* && "$reference_app" == *"$REFAPP_PYTHON"* ]] || {
+    echo "Failed to update Arc reference app images" >&2; return 1
+  }
+  kubectl apply -f - <<< "$reference_app" || return 1
   kubectl apply -f /yamls/customresources/prometheus-reference-app.yaml
 
   # sleep for 5 minutes to allow resources to be created
@@ -205,6 +211,13 @@ saveResults() {
 # Ensure that we tell the Sonobuoy worker we are done regardless of results.
 trap saveResults EXIT
 
+for image in "${REFAPP_GO:-}" "${REFAPP_PYTHON:-}"; do
+  if [[ ! "$image" =~ ^[a-zA-Z0-9._:/@-]+$ ]]; then
+    echo "ERROR: REFAPP_GO and REFAPP_PYTHON must be valid image references." > "${results_dir}/error"
+    exit 1
+  fi
+done
+
 validateArcConfTestParameters
 
 login_to_azure
@@ -223,7 +236,7 @@ showArcAMAMetricsExtension
 
 waitForAMAMetricsExtensionInstalled
 
-applyCustomResourcesForTests
+applyCustomResourcesForTests || { deleteArcAMAMetricsExtension; exit 1; }
 
 getAMAMetricsAMWQueryEndpoint
 

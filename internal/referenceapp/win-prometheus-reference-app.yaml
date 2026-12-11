@@ -14,7 +14,7 @@ spec:
     spec:
       containers:
         - name: win-prometheus-reference-app-golang
-          image: mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:7.5.0-grwehner-ref-app-sfi-cicd-deploy-11-30-2026-a52ee5c9-win-ref-app-golang
+          image: ${REFAPP_WIN_GO}
           resources:
             limits:
               cpu: 2
@@ -34,7 +34,7 @@ spec:
             - containerPort: 2113
               protocol: TCP
         - name: win-prometheus-reference-app-python
-          image: mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:7.5.0-grwehner-ref-app-sfi-cicd-deploy-11-30-2026-a52ee5c9-win-ref-app-python
+          image: ${REFAPP_WIN_PYTHON}
           resources:
             limits:
               cpu: 200m
