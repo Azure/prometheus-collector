@@ -1,0 +1,24 @@
+# measure-window.ps1 reads each collector pod's health endpoint (port 2234) from this pod. Apply it before you run
+# measure-window.ps1:
+#   kubectl apply -f probe.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: perf-test
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe
+  namespace: perf-test
+spec:
+  nodeSelector:
+    kubernetes.io/os: linux
+  containers:
+    - name: probe
+      image: mcr.microsoft.com/azurelinux/busybox:1.36.1-azl3.0.20261128
+      command: ["sleep", "infinity"]
+      resources:
+        requests:
+          cpu: 10m
+          memory: 16Mi
