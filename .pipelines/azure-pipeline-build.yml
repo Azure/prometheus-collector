@@ -98,6 +98,9 @@ extends:
             GdnPublishTsaOnboard: true
             GdnPublishTsaPolicy: MicrosoftCanary
             GdnPublishTsaPolicyMinimumSeverity: Warning
+            GdnPublishTsaGdnToolBinSkim: true
+            GdnPublishTsaGdnToolCredScan: true
+            GdnPublishTsaExportedResultsPublishable: true
         - task: SdtReport@2
           displayName: 'SDL: generate scan report'
           condition: succeededOrFailed()
