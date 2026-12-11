@@ -436,7 +436,7 @@ extends:
             docker buildx create --name dockerbuilder --driver docker-container --driver-opt image=mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:buildx-stable-1 --use 
             docker buildx inspect --bootstrap
             docker login containerinsightsprod.azurecr.io -u $(ACR_USERNAME) -p $(ACR_PASSWORD)
-            docker buildx build . --platform=linux/amd64 --file linux/Dockerfile -t $(LINUX_REF_APP_GOLANG_FULL_IMAGE_NAME) --metadata-file $(Build.ArtifactStagingDirectory)/refappgolanglinux/metadata.json --push
+            docker buildx build . --platform=linux/amd64 --file linux/Dockerfile -t $(LINUX_REF_APP_GOLANG_FULL_IMAGE_NAME) --build-arg "GOLANG_VERSION=$(GOLANG_VERSION)" --metadata-file $(Build.ArtifactStagingDirectory)/refappgolanglinux/metadata.json --push
             digest=$(jq -er '."containerimage.digest"' "$(Build.ArtifactStagingDirectory)/refappgolanglinux/metadata.json")
             echo "##vso[task.setvariable variable=IMAGE;isOutput=true]$(MCR_REGISTRY)$(MCR_REPOSITORY)@$digest"
           workingDirectory: $(Build.SourcesDirectory)/internal/referenceapp/golang

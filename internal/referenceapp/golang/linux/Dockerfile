@@ -1,5 +1,5 @@
 
-ARG GOLANG_VERSION=1.26.11
+ARG GOLANG_VERSION
 FROM mcr.microsoft.com/oss/go/microsoft/golang:${GOLANG_VERSION} as builder
 
 # Set necessary environmet variables needed for our image
