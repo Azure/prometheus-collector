@@ -119,6 +119,14 @@ class CalendarTests(unittest.TestCase):
         self.assertTrue(self.cal.in_nightly_blackout(utc(2027, 1, 9, 10, 29)))
         self.assertFalse(self.cal.in_nightly_blackout(utc(2027, 1, 9, 10, 30)))
 
+    def test_soak_hours_must_be_a_positive_whole_number(self):
+        with open(CONFIG, encoding="utf-8") as fh:
+            cfg = json.load(fh)["calendar"]
+        self.assertEqual(Calendar(dict(cfg, soakHours=36)).soak, timedelta(hours=36))
+        for bad in (1.5, 24.0, "24", True, 0):
+            with self.subTest(soakHours=bad), self.assertRaises(ValueError):
+                Calendar(dict(cfg, soakHours=bad))
+
     def test_current_cycle(self):
         self.assertIsNone(self.cal.current_cycle(utc(2027, 1, 5, 13, 59)))
         self.assertEqual(self.cal.current_cycle(utc(2027, 1, 5, 14, 0)).target, date(2027, 1, 12))
