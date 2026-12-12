@@ -5,7 +5,6 @@ New-Item -Type Directory -Path /installation/ME/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /installation/fluent-bit/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/metricextension/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/fluent-bit/ -ErrorAction SilentlyContinue
-New-Item -Type Directory -Path /opt/telegraf/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/otelcollector/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/certificate/ -ErrorAction SilentlyContinue
 New-Item -Type Directory -Path /opt/state/ -ErrorAction SilentlyContinue
@@ -20,7 +19,10 @@ Write-Host ('Installing Metrics Extension');
 try {
     $nugetPath = '\installation\nuget.exe'
     $nugetConfigPath = '\installation\NuGet.Config'
-    Invoke-WebRequest -Uri 'https://dist.nuget.org/win-x86-commandline/v6.14.3/nuget.exe' -OutFile $nugetPath -ErrorAction Stop
+    Invoke-WebRequest -Uri 'https://pkgs.dev.azure.com/dnceng/public/_packaging/dotnet-public/nuget/v3/flat2/nuget.commandline/6.14.3/nuget.commandline.6.14.3.nupkg' -OutFile '\installation\nuget.zip' -ErrorAction Stop
+    Expand-Archive -Path '\installation\nuget.zip' -DestinationPath '\installation\nuget' -ErrorAction Stop
+    Move-Item -LiteralPath '\installation\nuget\tools\NuGet.exe' -Destination $nugetPath -ErrorAction Stop
+    if ((Get-FileHash -LiteralPath $nugetPath -Algorithm SHA256).Hash -ne '8103C5666F63528D9FEC59B53C5AE4B6FEED7C8AEC2930E344E870375F408A90') { throw 'nuget.exe SHA256 mismatch' }
     Set-Content -LiteralPath $nugetConfigPath -Value '<configuration />' -Encoding UTF8 -ErrorAction Stop
     $metricsExtensionPackage = '\installation\ME\mdmmetricsextension.2.2026.1127.1615.nupkg'
     Invoke-WebRequest -Uri "https://github.com/Azure/prometheus-collector/releases/download/Prometheus-ME-Windows-2-2026-1127-1615/MdmMetricsExtension.2.2026.1127.1615.nupkg" -OutFile $metricsExtensionPackage -ErrorAction Stop
@@ -41,7 +43,7 @@ Write-Host ('Installing Fluent Bit');
 try {
     # Keep version in sync with linux in setup.sh file
     # $fluentBitUri = 'https://github.com/microsoft/OMS-docker/releases/download/winakslogagent/td-agent-bit-1.4.0-win64.zip'
-    $fluentBitUri = 'https://packages.fluentbit.io/windows/fluent-bit-3.0.7-win64.zip'
+    $fluentBitUri = 'https://packages.fluentbit.io/windows/fluent-bit-4.2.3-win64.zip'
     Invoke-WebRequest -Uri $fluentBitUri -OutFile /installation/fluent-bit.zip
     Expand-Archive -Path /installation/fluent-bit.zip -Destination /installation/fluent-bit
     Move-Item -Path /installation/fluent-bit/*/bin/* -Destination /opt/fluent-bit/bin/ -ErrorAction SilentlyContinue
@@ -85,27 +87,6 @@ catch {
     exit 1
 }
 Write-Host ('Finished Installing Visual C++ Redistributable Package')
-############################################################################################
-Write-Host ('Installing Telegraf');
-try {
-    $telegrafUri = 'https://dl.influxdata.com/telegraf/releases/telegraf-1.40.4_windows_amd64.zip'
-    # SHA256 published in the telegraf v1.40.4 release notes
-    $telegrafSha256 = '6d0432c641f68caae2b8af416accbcbc62497c85e534dffbca82652dd336e8be'
-    Invoke-WebRequest -Uri $telegrafUri -OutFile /installation/telegraf.zip
-    $telegrafHash = (Get-FileHash -Path /installation/telegraf.zip -Algorithm SHA256).Hash
-    if ($telegrafHash -ne $telegrafSha256) {
-        throw "telegraf.zip SHA256 mismatch: expected $telegrafSha256, got $telegrafHash"
-    }
-    Expand-Archive -Path /installation/telegraf.zip -Destination /installation/telegraf
-    Move-Item -Path /installation/telegraf/*/* -Destination /opt/telegraf/ -ErrorAction SilentlyContinue
-}
-catch {
-    $ex = $_.Exception
-    Write-Host "exception while downloading telegraf for windows"
-    Write-Host $ex
-    exit 1
-}
-Write-Host ('Finished downloading Telegraf')
 ############################################################################################
 Write-Host ('Installing GenevaMonitoringAgent');
 try {
