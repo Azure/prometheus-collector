@@ -94,9 +94,11 @@ stages:
             displayName: "Install kubectl CLI"
 
           - bash: |
+              set -euo pipefail
+              # unattended-upgrades can hold the dpkg lock at boot; wait for it instead of silently skipping the install.
+              echo 'DPkg::Lock::Timeout "600";' | sudo tee /etc/apt/apt.conf.d/99-dpkg-lock-timeout
               curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash
-
-              exit 0
+              az version
             workingDirectory: $(Build.SourcesDirectory)
             displayName: "Install Azure CLI"
 
