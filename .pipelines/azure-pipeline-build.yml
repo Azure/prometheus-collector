@@ -829,8 +829,16 @@ extends:
             version: $(GOLANG_VERSION)
             goDownloadUrl: 'https://aka.ms/golang/release/latest'
         - bash: |
+            set -euo pipefail
             : "${GOPROXY:?Centralized Go proxy is not configured}"
             sudo apt-get install build-essential -y
+            # Go 1.21+ is statically linked on Linux; the shell wrapper enables CodeQL tracing.
+            WORKAROUND_DIR="$AGENT_TEMPDIRECTORY/codeql-go-tracing"
+            mkdir -p "$WORKAROUND_DIR"
+            WHICH_GO="$(command -v go)"
+            printf '#!/bin/bash\nexec "%s" "$@"\n' "$WHICH_GO" > "$WORKAROUND_DIR/go"
+            chmod 755 "$WORKAROUND_DIR/go"
+            export PATH="$WORKAROUND_DIR:$PATH"
             make
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/opentelemetry-collector-builder/
           displayName: "SDL: build otelcollector, promconfigvalidator, targetallocator, and fluent-bit plugin for scanning"
