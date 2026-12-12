@@ -86,11 +86,9 @@ const (
 	prometheusCollectorHealthPort     = ":2234"
 )
 
-// Expose Prometheus metrics about the health of the agent
-func ExposePrometheusCollectorHealthMetrics(ctx context.Context) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
+// newPrometheusCollectorHealthMux serves only /metrics. A dedicated mux is used instead of
+// http.DefaultServeMux so debug handlers (expvar /debug/vars, pprof) are not exposed on the pod IP.
+func newPrometheusCollectorHealthMux() *http.ServeMux {
 	// A new registry excludes go_* and promhttp_* metrics for the endpoint
 	r := prometheus.NewRegistry()
 	r.MustRegister(timeseriesReceivedMetric)
@@ -99,8 +97,17 @@ func ExposePrometheusCollectorHealthMetrics(ctx context.Context) {
 	r.MustRegister(invalidCustomConfigMetric)
 	r.MustRegister(otelcolExportFailuresMetric)
 
-	handler := promhttp.HandlerFor(r, promhttp.HandlerOpts{})
-	http.Handle("/metrics", handler)
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.HandlerFor(r, promhttp.HandlerOpts{}))
+	return mux
+}
+
+// Expose Prometheus metrics about the health of the agent
+func ExposePrometheusCollectorHealthMetrics(ctx context.Context) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	mux := newPrometheusCollectorHealthMux()
 
 	volumeDone := make(chan struct{})
 	go func() {
@@ -144,7 +151,7 @@ func ExposePrometheusCollectorHealthMetrics(ctx context.Context) {
 		}
 	}()
 
-	server := &http.Server{Addr: prometheusCollectorHealthPort}
+	server := &http.Server{Addr: prometheusCollectorHealthPort, Handler: mux}
 	stopServer := context.AfterFunc(ctx, func() { server.Close() })
 	defer stopServer()
 	err := server.ListenAndServe()

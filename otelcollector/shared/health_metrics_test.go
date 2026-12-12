@@ -1,8 +1,10 @@
 package shared
 
 import (
+	_ "expvar"
 	"net/http"
 	"net/http/httptest"
+	_ "net/http/pprof"
 	"os"
 	"strings"
 	"testing"
@@ -443,5 +445,20 @@ func TestMetricsConstantsAreCorrect(t *testing.T) {
 
 	if prometheusCollectorHealthPort != expectedPort {
 		t.Errorf("Expected port=%s, got %s", expectedPort, prometheusCollectorHealthPort)
+	}
+}
+
+// TestHealthServeMuxDoesNotExposeDebugHandlers guards against the :8080 and :2234 listeners
+// serving http.DefaultServeMux, where expvar and net/http/pprof register /debug/* handlers.
+func TestHealthServeMuxDoesNotExposeDebugHandlers(t *testing.T) {
+	for _, path := range []string{"/debug/vars", "/debug/pprof/", "/debug/pprof/cmdline"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+
+		if _, pattern := http.DefaultServeMux.Handler(req); pattern == "" {
+			t.Fatalf("precondition: expected http.DefaultServeMux to register %s", path)
+		}
+		if _, pattern := HealthServeMux.Handler(req); pattern != "" {
+			t.Errorf("HealthServeMux must not serve %s, matched pattern %q", path, pattern)
+		}
 	}
 }
