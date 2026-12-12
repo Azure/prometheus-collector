@@ -2293,6 +2293,15 @@ extends:
           displayName: 'Build: install Helm version'
           inputs:
             helmVersionToInstall: $(HELM_VERSION)
+        - task: GoTool@0
+          displayName: 'Test: install Go for Helm regressions'
+          inputs:
+            version: $(GOLANG_VERSION)
+        - bash: |
+            set -euo pipefail
+            go test ./test/helmchart -count=1 -v
+          workingDirectory: $(Build.SourcesDirectory)/otelcollector
+          displayName: 'Test: Helm chart regressions including ACL'
         - bash: |
             export HELM_CHART_NAME=$AKS_ARC_HELM_CHART_NAME
             envsubst < $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/Chart-template.yaml > $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/Chart.yaml && envsubst < $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/values-template.yaml > $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/values.yaml

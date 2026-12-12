@@ -1,4 +1,6 @@
 {{- $arcExtensionSettings := include "arc-extension-settings" . | fromYaml }}
+{{- $aclSettings := .Values.global.commonGlobals.AzureContainerLinux | default dict }}
+{{- $useACL := and (not $arcExtensionSettings.isArcExtension) ($aclSettings.useForSystemAddons | default false) }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -211,6 +213,10 @@ spec:
                   fieldPath: metadata.uid
           securityContext:
             privileged: false
+            {{- if $useACL }}
+            seLinuxOptions:
+              type: spc_t
+            {{- end }}
             capabilities:
               drop:
                 - ALL
@@ -333,7 +339,15 @@ spec:
           {{- end }}
         {{- else }}
         - name: addon-token-adapter
+      {{- if $useACL }}
+      {{- $adapter := tpl .Values.Azure.Identity.AADMsiTokenAdapterLinuxYaml $ | fromYaml }}
+      {{- $security := $adapter.securityContext | default dict }}
+      {{- $_ := set $security "seLinuxOptions" (dict "type" "spc_t") }}
+      {{- $_ := set $adapter "securityContext" $security }}
+      {{ toYaml $adapter | nindent 10 }}
+      {{- else }}
 {{ tpl .Values.Azure.Identity.AADMsiTokenAdapterLinuxYaml $ | nindent 10 }}
+      {{- end }}
         {{- end }}
       affinity:
         nodeAffinity:
@@ -367,6 +381,12 @@ spec:
                   {{- if not $arcExtensionSettings.isArcExtension }}
                   - key: kubernetes.azure.com/cluster
                     operator: Exists
+                  {{- if $aclSettings }}
+                  - key: kubernetes.azure.com/os-sku
+                    operator: {{ ternary "In" "NotIn" $useACL }}
+                    values:
+                      - AzureContainerLinux
+                  {{- end }}
                   {{- end }}
       topologySpreadConstraints:
       - maxSkew: 1

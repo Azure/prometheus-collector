@@ -63,6 +63,36 @@ helm upgrade --install ama-metrics azure-monitor-metrics-addon/ --values azure-m
 helm uninstall ama-metrics
 ```
 
+# Azure Container Linux on AKS
+
+The AKS delivery adapter must supply `global.commonGlobals.AzureContainerLinux`
+when an Azure Container Linux pool exists. Leave it unset or null on clusters
+without ACL pools and on Arc. For example:
+
+```yaml
+global:
+	commonGlobals:
+		AzureContainerLinux:
+			useForSystemAddons: true
+```
+
+This emits separate native and ACL Linux node DaemonSets, including each sizing
+variant. Required OS-SKU affinity keeps them disjoint. Only the ACL variants
+request `spc_t` for `prometheus-collector` and `addon-token-adapter`; existing
+capabilities, privilege settings and discovery labels are preserved.
+
+Set `useForSystemAddons` to true only when the eligible running system pools
+are ACL. The shared `ama-metrics` Deployment then requests `spc_t` for both
+containers and requires ACL placement. When a non-ACL system pool is also
+eligible, use false to retain native shared-Deployment placement and security.
+The chart does not discover pool topology or enable host/containerd SELinux.
+
+Release validation must cover the supplying RP adapter as well as this chart.
+Run `go test ./test/helmchart` from `otelcollector`, then validate the exact
+candidate package on ACL with host SELinux Enforcing and CRI SELinux enabled,
+without manually patching the rendered workloads. A local render is not proof
+that the managed AKS release has adopted this chart.
+
 # Arc Extension Values
 There are a couple Arc-specific settings that customers can use when installing the ama-metrics extension.
 - `ClusterDistribution` and `CloudEnvironment` are by default the values that are provided by the Arc infrastructure. These values in our chart allow customers to override them if needed.
