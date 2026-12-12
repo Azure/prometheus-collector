@@ -240,11 +240,11 @@ Azure:
           periodSeconds: 60
         resources:
           limits:
-            cpu: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).cpuLimit) | default "500m" }}
-            memory: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).memoryLimit) | default "500Mi" }}
+            cpu: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).cpuLimit) | default "500m" | quote }}
+            memory: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).memoryLimit) | default "500Mi" | quote }}
           requests:
-            cpu: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).cpuRequest) | default "20m" }}
-            memory: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).memoryRequest) | default "30Mi" }}
+            cpu: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).cpuRequest) | default "20m" | quote }}
+            memory: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).memoryRequest) | default "30Mi" | quote }}
         securityContext:
           capabilities:
             drop:
@@ -271,11 +271,11 @@ Azure:
           periodSeconds: 60
         resources:
           limits:
-            cpu: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterWin | default dict).cpuLimit) | default "250m" }}
-            memory: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterWin | default dict).memoryLimit) | default "500Mi" }}
+            cpu: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterWin | default dict).cpuLimit) | default "250m" | quote }}
+            memory: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterWin | default dict).memoryLimit) | default "500Mi" | quote }}
           requests:
-            cpu: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterWin | default dict).cpuRequest) | default "100m" }}
-            memory: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterWin | default dict).memoryRequest) | default "100Mi" }}
+            cpu: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterWin | default dict).cpuRequest) | default "100m" | quote }}
+            memory: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterWin | default dict).memoryRequest) | default "100Mi" | quote }}
         securityContext:
           capabilities:
             drop:

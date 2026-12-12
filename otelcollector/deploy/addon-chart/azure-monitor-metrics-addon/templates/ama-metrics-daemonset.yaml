@@ -61,11 +61,11 @@ spec:
           resources:
             limits:
               {{- $containerResources := index $size.containers "prometheus-collector" }}
-              cpu: {{ $.Values.AzureMonitorMetrics.DsCPULimitLinux }}
-              memory: {{ $.Values.AzureMonitorMetrics.DsMemoryLimitLinux }}
+              cpu: {{ $.Values.AzureMonitorMetrics.DsCPULimitLinux | quote }}
+              memory: {{ $.Values.AzureMonitorMetrics.DsMemoryLimitLinux | quote }}
             requests:
-              cpu: {{ $containerResources.cpuRequest }}
-              memory: {{ $containerResources.memoryRequest }}
+              cpu: {{ $containerResources.cpuRequest | quote }}
+              memory: {{ $containerResources.memoryRequest | quote }}
           {{- if $arcExtensionSettings.isProxyEnabled }}
           envFrom:
             - secretRef:
@@ -449,8 +449,8 @@ spec:
           imagePullPolicy: IfNotPresent
           resources:
             limits:
-              cpu:  {{ $.Values.AzureMonitorMetrics.DsCPULimitWindows }}
-              memory: {{ $.Values.AzureMonitorMetrics.DsMemoryLimitWindows }}
+              cpu: {{ $.Values.AzureMonitorMetrics.DsCPULimitWindows | quote }}
+              memory: {{ $.Values.AzureMonitorMetrics.DsMemoryLimitWindows | quote }}
           env:
             - name: CLUSTER
               value: "{{ $.Values.global.commonGlobals.Customer.AzureResourceID }}"
