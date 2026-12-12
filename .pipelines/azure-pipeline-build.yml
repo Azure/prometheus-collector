@@ -1655,6 +1655,12 @@ extends:
             go version
           displayName: "Build: install golang $(GOLANG_VERSION)"
         - bash: |
+            set -euo pipefail
+            go vet ./...
+            go test ./...
+          workingDirectory: $(Build.SourcesDirectory)/otelcollector/shared/configmap/mp
+          displayName: "Test: configmap parser unit tests"
+        - bash: |
             mkdir -p $(Build.ArtifactStagingDirectory)/linuxcfgreader
             # Necessary due to necessary due to https://stackoverflow.com/questions/60080264/docker-cannot-build-multi-platform-images-with-docker-buildx
             sudo apt-get update && sudo apt-get -y install qemu binfmt-support qemu-user-static
