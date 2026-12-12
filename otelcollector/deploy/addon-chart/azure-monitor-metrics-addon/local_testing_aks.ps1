@@ -1,44 +1,75 @@
-# This script is only for AKS cluster testing. It reads the template files (Chart-template.yaml and values-template.yaml),
-# replaces placeholders with actual values, removes specific sections, 
-# and then writes the modified content back to new files (Chart.yaml and values.yaml).
-# The placeholders replaced include HELM_CHART_NAME, IMAGE_TAG, MCR_REPOSITORY, ARC_EXTENSION, 
-# AKS_REGION, and AKS_RESOURCE_ID. It also removes the dependencies section from the 
-# Chart-template.yaml file.
+<#
+.SYNOPSIS
+    Generates Chart.yaml and values.yaml from the templates for a backdoor (Helm) install of the
+    azure-monitor-metrics addon chart on an AKS cluster.
 
-# Define variables
-$ImageTag = "6.9.0-kaveesh-golang-windows-09-25-2024-5d45d385"
-$AKSRegion = "northeurope"
-$AKSResourceId = "/subscriptions/ce4d1293-71c0-4c72-bc55-133553ee9e50/resourceGroups/kaveeshwin/providers/Microsoft.ContainerService/managedClusters/kaveeshwin"
+.DESCRIPTION
+    Replaces every ${...} placeholder in Chart-template.yaml and values-template.yaml, removes the
+    Chart dependencies (the prometheus-node-exporter dependency is only bundled for the Arc extension),
+    and writes Chart.yaml and values.yaml next to the templates. Install the result with:
 
-# Read files
-$chartTemplatePath = ".\Chart-template.yaml"
-$valuesTemplatePath = ".\values-template.yaml"
+        helm upgrade --install ama-metrics <this folder> --values <this folder>/values.yaml
 
-$chartTemplateContent = Get-Content -Path $chartTemplatePath -Raw
-$valuesTemplateContent = Get-Content -Path $valuesTemplatePath -Raw
+    This script is only for AKS cluster testing. See ../Readme.md for the full backdoor flow.
 
-# Create copies of the files
-$chartOutputPath = ".\Chart.yaml"
-$valuesOutputPath = ".\values.yaml"
-$chartTemplateContent | Out-File -FilePath $chartOutputPath
-$valuesTemplateContent | Out-File -FilePath $valuesOutputPath
+.EXAMPLE
+    ./local_testing_aks.ps1 -ImageTag 7.5.0-main-12-07-2026-de2cb36c -AKSRegion eastus2 `
+        -AKSResourceId /subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.ContainerService/managedClusters/<cluster> `
+        -AddonTokenAdapterImageTag master.261118.3 -KubernetesVersion 1.36.5
+#>
+param(
+    [Parameter(Mandatory)] [string]$ImageTag,
+    [Parameter(Mandatory)] [string]$AKSRegion,
+    [Parameter(Mandatory)] [string]$AKSResourceId,
+    # Tag of the addon-token-adapter image that AKS RP currently deploys (read it from the managed addon before
+    # disabling it). Leave empty to keep the tag hard-coded in values-template.yaml.
+    [string]$AddonTokenAdapterImageTag = '',
+    # Cluster Kubernetes version (for example 1.36.5). It gates the HPA, PDB and ClusterRole templates.
+    # Leave empty to keep the default in values-template.yaml.
+    [string]$KubernetesVersion = '',
+    [string]$McrRepository = '/azuremonitor/containerinsights/cidev/prometheus-collector/images',
+    [string]$HelmSemver = '0.0.0-backdoor'
+)
+$ErrorActionPreference = 'Stop'
 
-# Replace placeholders in Chart-template.yaml
-$chartTemplateContent = $chartTemplateContent -replace '\$\{HELM_CHART_NAME\}', 'ama-metrics'
-$chartTemplateContent = $chartTemplateContent -replace '\$\{IMAGE_TAG\}', $ImageTag
-# Remove the dependencies section
-$chartTemplateContent = $chartTemplateContent -replace '(?s)dependencies:\s*-\s*name:\s*prometheus-node-exporter\s*version:\s*"4\.45\.2"\s*repository:\s*oci://\$\{MCR_REGISTRY\}\$\{MCR_REPOSITORY_HELM_DEPENDENCIES\}\s*condition:\s*AzureMonitorMetrics\.ArcExtension\s*', ''
+$chartContent = Get-Content -Path (Join-Path $PSScriptRoot 'Chart-template.yaml') -Raw
+$valuesContent = Get-Content -Path (Join-Path $PSScriptRoot 'values-template.yaml') -Raw
 
+# Chart-template.yaml
+$chartContent = $chartContent.Replace('${HELM_CHART_NAME}', 'ama-metrics').Replace('${IMAGE_TAG}', $ImageTag).Replace('${HELM_SEMVER}', $HelmSemver)
+$chartLines = New-Object System.Collections.Generic.List[string]
+$inDependencies = $false
+foreach ($line in ($chartContent -split '\r?\n')) {
+    if ($line -match '^dependencies:') { $inDependencies = $true; continue }
+    if ($inDependencies -and $line -match '^[^\s#-]') { $inDependencies = $false }
+    if (-not $inDependencies) { $chartLines.Add($line) }
+}
+$chartContent = $chartLines -join "`n"
 
-# Replace placeholders in values-template.yaml
-$valuesTemplateContent = $valuesTemplateContent -replace '\$\{IMAGE_TAG\}', $ImageTag
-$valuesTemplateContent = $valuesTemplateContent -replace '\$\{MCR_REPOSITORY\}', '/azuremonitor/containerinsights/cidev/prometheus-collector/images'
-$valuesTemplateContent = $valuesTemplateContent -replace '\$\{ARC_EXTENSION\}', 'false'
-$valuesTemplateContent = $valuesTemplateContent -replace '\$\{AKS_REGION\}', $AKSRegion
-$valuesTemplateContent = $valuesTemplateContent -replace '\$\{AKS_RESOURCE_ID\}', $AKSResourceId
+# values-template.yaml
+$replacements = [ordered]@{
+    '${IMAGE_TAG}'                = $ImageTag
+    '${MCR_REPOSITORY}'           = $McrRepository
+    '${ARC_EXTENSION}'            = 'false'
+    '${INCLUDE_DEPENDENT_CHARTS}' = 'false'
+    '${AKS_REGION}'               = $AKSRegion
+    '${AKS_RESOURCE_ID}'          = $AKSResourceId
+    '${ARC_RESOURCE_ID}'          = ''
+    '${ARC_REGION}'               = ''
+}
+foreach ($key in $replacements.Keys) { $valuesContent = $valuesContent.Replace($key, $replacements[$key]) }
+if ($AddonTokenAdapterImageTag) {
+    # The token-adapter images are hard-coded in the AADMsiTokenAdapter*Yaml blocks; AddonTokenAdapter.ImageTag is not used by the templates.
+    $valuesContent = [regex]::Replace($valuesContent, '(/aks/msi/addon-token-adapter:)[^"\s]+', "`${1}$AddonTokenAdapterImageTag")
+}
+if ($KubernetesVersion) {
+    $valuesContent = [regex]::Replace($valuesContent, '(?m)^(\s+Kubernetes:\s*)"[^"]*"', "`${1}`"$KubernetesVersion`"")
+}
 
-# Write the modified content back to the files
-$chartTemplateContent | Out-File -FilePath $chartOutputPath
-$valuesTemplateContent | Out-File -FilePath $valuesOutputPath
+$leftover = ($chartContent + "`n" + $valuesContent) -split '\r?\n' | Where-Object { $_ -match '\$\{[A-Z_]+\}' -and $_ -notmatch '^\s*#' }
+if ($leftover) { throw "Unreplaced placeholders:`n$($leftover -join "`n")" }
 
-Write-Host "Files have been processed and saved as Chart.yaml and values.yaml"
+$utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'Chart.yaml'), $chartContent, $utf8NoBom)
+[IO.File]::WriteAllText((Join-Path $PSScriptRoot 'values.yaml'), $valuesContent, $utf8NoBom)
+Write-Host "Generated Chart.yaml and values.yaml in $PSScriptRoot for image tag $ImageTag"

@@ -8,8 +8,13 @@ on:
       mixinName:
         description: 'Mixin name to build & release. Allowed mixins are "kubernetes", "node", "coredns" '
         required: true
+permissions:
+  contents: read
+
 jobs:
   build-and-release-mixin:
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Set-workflow-initiator

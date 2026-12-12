@@ -12,6 +12,8 @@ kubectl() {
         apply)
             if [[ "$3" == *api-server-permissions.yaml ]]; then
                 [[ "$MOCK_CASE" != permissions-failure ]]
+            elif [[ "$MOCK_CASE" == aks-* ]]; then
+                [[ "$MOCK_CASE" != aks-monitor-apply-failure || "$3" != *-monitors.yaml ]]
             else
                 [[ "$MOCK_CASE" != apply-failure ]] || return 1
                 if [[ "$MOCK_CASE" != new-workflows ]]; then
@@ -36,12 +38,27 @@ kubectl() {
             ;;
         testkube)
             case "$2" in
-                run|watch) return 0 ;;
+                run) [[ "$MOCK_CASE" != workflow-start-failure ]] ;;
+                watch) return 0 ;;
                 get)
-                    if [[ $# -eq 3 ]]; then
+                    if [[ "$3" == testworkflows ]]; then
+                        if [[ "$MOCK_CASE" == aks-missing-querymetrics ]]; then
+                            echo '[{"workflow":{"name":"operator"}}]'
+                        else
+                            echo '[{"workflow":{"name":"querymetrics"}}]'
+                        fi
+                    elif [[ $# -eq 3 && "$MOCK_CASE" == aks-* ]]; then
+                        echo 'query-execution querymetrics'
+                    elif [[ $# -eq 3 ]]; then
                         printf '%s\n' 'common-execution configprocessingcommon' 'error-execution customconfigmaperror'
                     else
-                        echo '{"result":{"status":"passed"}}'
+                        case "$MOCK_CASE" in
+                            workflow-failed|workflow-aborted|workflow-running)
+                                printf '{"result":{"status":"%s"}}\n' "${MOCK_CASE#workflow-}"
+                                ;;
+                            workflow-missing-status) echo '{"result":{}}' ;;
+                            *) echo '{"result":{"status":"passed"}}' ;;
+                        esac
                     fi
                     ;;
                 *) return 1 ;;
@@ -52,9 +69,11 @@ kubectl() {
 }
 
 sleep() { :; }
-export -f kubectl sleep
+wget() { :; }
+sudo() { :; }
+export -f kubectl sleep wget sudo
 
-for scenario in existing-workflows new-workflows permissions-failure list-failure annotation-failure apply-failure generation-failure; do
+for scenario in existing-workflows new-workflows permissions-failure list-failure annotation-failure apply-failure generation-failure workflow-start-failure workflow-failed workflow-aborted workflow-running workflow-missing-status; do
     export MOCK_CASE="$scenario"
     export MOCK_DIR="$test_dir/$scenario"
     export BUILD_ARTIFACTSTAGINGDIRECTORY="$MOCK_DIR/results"
@@ -93,7 +112,48 @@ for scenario in existing-workflows new-workflows permissions-failure list-failur
             echo "FAIL: $scenario was not reported as failed" >&2
             exit 1
         fi
-        if [[ -f "$MOCK_DIR/commands" ]] && grep -q 'testkube run' "$MOCK_DIR/commands"; then
+        if [[ "$scenario" != workflow-* && -f "$MOCK_DIR/commands" ]] && grep -q 'testkube run' "$MOCK_DIR/commands"; then
+            echo "FAIL: $scenario executed a stale workflow" >&2
+            exit 1
+        fi
+    fi
+    echo "PASS: $scenario"
+done
+
+for scenario in aks-success aks-monitor-apply-failure aks-missing-querymetrics; do
+    export MOCK_CASE="$scenario"
+    export MOCK_DIR="$test_dir/$scenario"
+    export BUILD_ARTIFACTSTAGINGDIRECTORY="$MOCK_DIR/results"
+    mkdir -p "$MOCK_DIR/testkube" "$MOCK_DIR/test-cluster-yamls/customresources"
+    cp "$script_dir/testkube-test-crs.yaml" "$MOCK_DIR/testkube/"
+    cp "$script_dir/../test-cluster-yamls/customresources/prometheus-reference-app.yaml" "$MOCK_DIR/test-cluster-yamls/customresources/"
+
+    status=0
+    (
+        cd "$MOCK_DIR"
+        bash "$workflow_script" https://example.invalid test-client \
+            testkube-test-crs.yaml generated.yaml false 0 AKS
+    ) > "$MOCK_DIR/output" 2>&1 || status=$?
+
+    if [[ "$scenario" == aks-success ]]; then
+        if [[ "$status" -ne 0 ]] || ! jq -e '.status == "passed"' "$MOCK_DIR/results/testkube-results-AKS.json" > /dev/null; then
+            cat "$MOCK_DIR/output"
+            echo "FAIL: AKS workflow did not complete successfully" >&2
+            exit 1
+        fi
+        run_id=$(grep -A1 'name: CRD_TEST_RUN_ID' "$MOCK_DIR/testkube/generated.yaml" | sed -n 's/.*value: "\(.*\)"/\1/p')
+        [[ -n "$run_id" && "$run_id" != *'${'* ]]
+        [[ $(grep -c "replacement: $run_id" "$MOCK_DIR/testkube/generated-monitors.yaml") -eq 2 ]]
+        grep -Fq 'replacement: $$1' "$MOCK_DIR/testkube/generated-monitors.yaml"
+        grep -Fq 'replacement: $1' "$MOCK_DIR/testkube/generated-monitors.yaml"
+        grep -q 'testkube run testworkflow querymetrics' "$MOCK_DIR/commands"
+    else
+        if [[ "$status" -eq 0 ]] || ! jq -e '.status == "failed"' "$MOCK_DIR/results/testkube-results-AKS.json" > /dev/null; then
+            cat "$MOCK_DIR/output"
+            echo "FAIL: $scenario was not reported as failed" >&2
+            exit 1
+        fi
+        if grep -q 'testkube run' "$MOCK_DIR/commands"; then
             echo "FAIL: $scenario executed a stale workflow" >&2
             exit 1
         fi

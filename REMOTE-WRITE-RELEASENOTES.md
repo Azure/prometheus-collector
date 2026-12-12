@@ -1,5 +1,33 @@
 # Azure Monitor managed service for Prometheus remote write
 
+## Release 12-08-2026
+* Image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-remote-write/images:prom-remotewrite-20261207.1`
+* Change log -
+  * Upgrade Go from 1.25.13 to 1.27.4.
+  * Update golang.org/x/crypto from v0.55.0 to v0.59.0 and golang.org/x/net from v0.58.0 to v0.63.0.
+  * Update golang.org/x/sys from v0.47.0 to v0.50.0 and golang.org/x/text from v0.41.0 to v0.44.0.
+  * Fail container builds when vulnerability scanning finds fixable medium-, high-, or critical-severity vulnerabilities.
+* Fixed CVEs:
+    - [CVE-2026-94448](https://avd.aquasec.com/nvd/cve-2026-94448) - Incorrect context tracking between consecutive expressions in `html/template`.
+    - [CVE-2026-97030](https://avd.aquasec.com/nvd/cve-2026-97030) - Incorrect handling of JavaScript regular expressions after `yield` in `html/template`.
+    - [CVE-2026-78659](https://avd.aquasec.com/nvd/cve-2026-78659) - HTTP/2 server memory exhaustion through Trailer headers in `net/http` and `golang.org/x/net/http2`.
+    - [CVE-2026-56857](https://avd.aquasec.com/nvd/cve-2026-56857) - `os.Root.Mkdir` and `os.Root.MkdirAll` can follow Windows junctions outside the root. Windows-only and not applicable to this Linux image.
+    - [CVE-2026-56866](https://avd.aquasec.com/nvd/cve-2026-56866) - HTTP/1 client connection desynchronization after a rejected CONNECT request in `net/http`.
+    - [CVE-2026-97031](https://avd.aquasec.com/nvd/cve-2026-97031) - Malformed ECH outer extension references are accepted in `crypto/tls`.
+    - [CVE-2026-94440](https://avd.aquasec.com/nvd/cve-2026-94440) - MIME header parsing can bypass memory limits in `mime/multipart` and `net/textproto`.
+    - [CVE-2026-78667](https://avd.aquasec.com/nvd/cve-2026-78667) - Missing size limits when parsing Range headers in `net/http`.
+    - [CVE-2026-78660](https://avd.aquasec.com/nvd/cve-2026-78660) - HTTP/2 clients accept malformed framing-related headers in `net/http` and `golang.org/x/net/http2`.
+    - [CVE-2026-78669](https://avd.aquasec.com/nvd/cve-2026-78669) - Repeated HTTP/2 initial-window changes can cause excessive CPU use in `net/http` and `golang.org/x/net/http2`.
+    - [CVE-2026-78663](https://avd.aquasec.com/nvd/cve-2026-78663) - Incorrect HTTP/2 server flow-control refunds in `net/http` and `golang.org/x/net/http2`.
+    - [CVE-2026-94439](https://avd.aquasec.com/nvd/cve-2026-94439) - HTTP/1 server connection desynchronization after a successful CONNECT response in `net/http`.
+    - [CVE-2026-97032](https://avd.aquasec.com/nvd/cve-2026-97032) - HTTP/2 servers can crash because of an HPACK encoder race in `net/http` and `golang.org/x/net/http2`.
+    - [CVE-2026-111943](https://avd.aquasec.com/nvd/cve-2026-111943) - Add distrust for compromised intermediate certificates in `crypto/x509`.
+    - [CVE-2026-97054](https://avd.aquasec.com/nvd/cve-2026-97054) - HTTP/1 servers can crash because of a MaxBytesReader header race in `net/http`.
+    - [CVE-2026-78661](https://avd.aquasec.com/nvd/cve-2026-78661) - Quadratic text-node coalescing in `golang.org/x/net/html`.
+    - [CVE-2026-97045](https://avd.aquasec.com/nvd/cve-2026-97045) - Incorrect namespace handling when rendering raw text in `golang.org/x/net/html`.
+    - [CVE-2026-78662](https://avd.aquasec.com/nvd/cve-2026-78662) - SSH undecided-channel deadlocks can cause denial of service in `golang.org/x/crypto/ssh`.
+    - [CVE-2026-56855](https://avd.aquasec.com/nvd/cve-2026-56855) - SSH established-channel deadlocks can cause denial of service in `golang.org/x/crypto/ssh`.
+
 ## Release 08-25-2026
 * Image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-remote-write/images:prom-remotewrite-20260825.2`
 * Change log -

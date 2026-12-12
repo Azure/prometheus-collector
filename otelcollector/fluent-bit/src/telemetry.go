@@ -425,7 +425,7 @@ func InitializeTelemetryClient(agentVersion string) (int, error) {
 }
 
 // Send count of cores/nodes attached to Application Insights periodically
-func SendCoreCountToAppInsightsMetrics() {
+func SendCoreCountToAppInsightsMetrics(ctx context.Context) {
 	Log("Starting core count telemetry every %d seconds\n", coresAttachedTelemetryIntervalSeconds)
 	config, err := rest.InClusterConfig()
 	if err != nil {
@@ -437,7 +437,8 @@ func SendCoreCountToAppInsightsMetrics() {
 	}
 
 	coreCountTelemetryTicker := time.NewTicker(time.Second * time.Duration(coresAttachedTelemetryIntervalSeconds))
-	for ; true; <-coreCountTelemetryTicker.C {
+	defer coreCountTelemetryTicker.Stop()
+	for running := ctx.Err() == nil; running; running = waitForTelemetryTick(ctx, coreCountTelemetryTicker.C) {
 		telemetryProperties := map[string]int64{
 			windowsCpuCapacityTelemetryName: 0,
 			windowsNodeCountTelemetryName:   0,
@@ -446,7 +447,7 @@ func SendCoreCountToAppInsightsMetrics() {
 			arm64NodeCountTelemetryName:     0,
 		}
 
-		nodeList, err := client.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
+		nodeList, err := client.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 		if err != nil {
 			SendException(fmt.Sprintf("Error while getting the nodes list for cores attached telemetry: %v\n", err))
 			continue
@@ -502,7 +503,7 @@ func SendCoreCountToAppInsightsMetrics() {
 				metricTelemetryItem.Properties[propertyName] = fmt.Sprintf("%d", propertyValue)
 			}
 		}
-		scrapeConfigProperties := addScrapeJobMetadataToTelemetryItem()
+		scrapeConfigProperties := addScrapeJobMetadataToTelemetryItem(ctx)
 		if scrapeConfigProperties != nil {
 			for propertyName, propertyValue := range scrapeConfigProperties {
 				metricTelemetryItem.Properties[propertyName] = propertyValue
@@ -533,11 +534,12 @@ type Container struct {
 }
 
 // Send Cpu and Memory Usage for our containers to Application Insights periodically
-func SendContainersCpuMemoryToAppInsightsMetrics() {
+func SendContainersCpuMemoryToAppInsightsMetrics(ctx context.Context) {
 	ksmTelemetryTicker := time.NewTicker(time.Second * time.Duration(ksmAttachedTelemetryIntervalSeconds))
-	for ; true; <-ksmTelemetryTicker.C {
+	defer ksmTelemetryTicker.Stop()
+	for running := ctx.Err() == nil; running; running = waitForTelemetryTick(ctx, ksmTelemetryTicker.C) {
 		var p CadvisorJson
-		data := retrieveKsmData()
+		data := retrieveKsmData(ctx)
 		if data == nil {
 			Log("No data returned from cadvisor, skipping this interval\n")
 			continue
@@ -602,14 +604,14 @@ func GetAndSendContainerCPUandMemoryFromCadvisorJSON(container Container, cpuMet
 	Log(fmt.Sprintf("Sent container CPU and Mem data for %s", cpuMetricName))
 }
 
-func addScrapeJobMetadataToTelemetryItem() map[string]string {
+func addScrapeJobMetadataToTelemetryItem(ctx context.Context) map[string]string {
 	taEndpoint := "http://ama-metrics-operator-targets.kube-system.svc.cluster.local/scrape_configs"
 
 	// Send metric to app insights for target allocator metrics
 	if os.Getenv("AZMON_OPERATOR_HTTPS_ENABLED") == "true" {
 		taEndpoint = "https://ama-metrics-operator-targets.kube-system.svc.cluster.local:443/scrape_configs"
 	}
-	scrapeJobs := getTargetAllocatorResponse(taEndpoint)
+	scrapeJobs := getTargetAllocatorResponse(ctx, taEndpoint)
 	if scrapeJobs == nil {
 		return scrapeJobMetadata(nil)
 	}
@@ -624,7 +626,7 @@ func addScrapeJobMetadataToTelemetryItem() map[string]string {
 }
 
 // Get scrape jobs for basic auth and bearer token telemetry
-func getTargetAllocatorResponse(taEndpoint string) []byte {
+func getTargetAllocatorResponse(ctx context.Context, taEndpoint string) []byte {
 	client := &http.Client{}
 	if os.Getenv("AZMON_OPERATOR_HTTPS_ENABLED") == "true" {
 		caCertPath := "/etc/operator-targets/client/certs/ca.crt"
@@ -659,7 +661,12 @@ func getTargetAllocatorResponse(taEndpoint string) []byte {
 		}
 	}
 
-	resp, err := client.Get(taEndpoint)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, taEndpoint, nil)
+	if err != nil {
+		SendException(err)
+		return nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		Log(fmt.Sprintf("Failed to reach Target Allocator endpoint - %s\n", taEndpoint))
 		SendException(err)
@@ -684,7 +691,7 @@ func getTargetAllocatorResponse(taEndpoint string) []byte {
 }
 
 // Retrieve the JSON payload of Kube state metrics from Cadvisor endpoint
-func retrieveKsmData() []byte {
+func retrieveKsmData(ctx context.Context) []byte {
 	caCert, err := ioutil.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/ca.crt")
 	if err != nil {
 		message := fmt.Sprintf("Error getting certificate - %v\n", err)
@@ -703,7 +710,7 @@ func retrieveKsmData() []byte {
 			},
 		},
 	}
-	req, err := http.NewRequest("GET", "https://"+CommonProperties["nodeip"]+":10250/stats/summary", nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://"+CommonProperties["nodeip"]+":10250/stats/summary", nil)
 	if err != nil {
 		message := fmt.Sprintf("Error creating the http request - %v\n", err)
 		Log(message)
@@ -753,7 +760,21 @@ func PushLogErrorsToAppInsightsTraces(records []map[interface{}]interface{}, sev
 			logEntry = ToString(record["log"])
 		}
 
+		if tag == fluentbitContainerLogsTag {
+			trace, handled := exportFailureTraces.track(logEntry, ToString(record["filepath"]), severityLevel, time.Now())
+			if handled {
+				if trace != nil {
+					TelemetryClient.Track(trace)
+				}
+				continue
+			}
+		}
+
 		logLines = append(logLines, logEntry)
+	}
+
+	if len(logLines) == 0 {
+		return output.FLB_OK
 	}
 
 	traceEntry := strings.Join(logLines, "\n")
@@ -837,10 +858,11 @@ func UpdateMEMetricsProcessedCount(records []map[interface{}]interface{}) int {
 
 // Get the account name, metrics/bytes processed count, and metrics/bytes sent count from metrics extension log line
 // that was filtered by fluent-bit
-func PushMEProcessedAndReceivedCountToAppInsightsMetrics() {
+func PushMEProcessedAndReceivedCountToAppInsightsMetrics(ctx context.Context) {
 
 	ticker := time.NewTicker(time.Second * time.Duration(meMetricsTelemetryIntervalSeconds))
-	for ; true; <-ticker.C {
+	defer ticker.Stop()
+	for running := ctx.Err() == nil; running; running = waitForTelemetryTick(ctx, ticker.C) {
 
 		meMetricsProcessedCountMapMutex.Lock()
 		for k, v := range meMetricsProcessedCountMap {

@@ -175,7 +175,9 @@ applyCustomResourcesForTests() {
     echo "Failed to update Arc reference app images" >&2; return 1
   }
   kubectl apply -f - <<< "$reference_app" || return 1
-  kubectl apply -f /yamls/customresources/prometheus-reference-app.yaml
+  export CRD_TEST_RUN_ID="conformance-$(date +%s)-${RANDOM}"
+  sed "s|[$]{CRD_TEST_RUN_ID}|$CRD_TEST_RUN_ID|g" /yamls/customresources/prometheus-reference-app.yaml |
+    kubectl apply -f - || return 1
 
   # sleep for 5 minutes to allow resources to be created
   sleep 5m

@@ -38,14 +38,14 @@ func FLBPluginInit(ctx unsafe.Pointer) int {
 	// Volume numbers are picked up from the ME logs in the fluent-bit pipeline
 	// Other metrics are from environment variables and otelcollector logs
 	if strings.ToLower(os.Getenv(envPrometheusCollectorHealth)) == "true" {
-		go ExposePrometheusCollectorHealthMetrics()
+		pluginTelemetry.start(ExposePrometheusCollectorHealthMetrics)
 	}
 	if strings.ToLower(os.Getenv(envControllerType)) == "replicaset" {
-		go SendCoreCountToAppInsightsMetrics()
+		pluginTelemetry.start(SendCoreCountToAppInsightsMetrics)
 	}
 
 	if strings.ToLower(os.Getenv(envControllerType)) == "daemonset" {
-		go SendContainersCpuMemoryToAppInsightsMetrics()
+		pluginTelemetry.start(SendContainersCpuMemoryToAppInsightsMetrics)
 	}
 
 	// Collect, aggregate, and send CPU and Memory usage telemetry for the processes below
@@ -55,15 +55,23 @@ func FLBPluginInit(ctx unsafe.Pointer) int {
 		processNames = []string{"otelcollector", "MetricsExtension.Native"}
 	}
 	processAggregations := InitProcessAggregations(processNames, osType)
-	processAggregations.Run()
+	pluginTelemetry.start(processAggregations.CollectStats)
+	pluginTelemetry.start(processAggregations.SendToAppInsights)
 
-	go PushMEProcessedAndReceivedCountToAppInsightsMetrics()
+	pluginTelemetry.start(PushMEProcessedAndReceivedCountToAppInsightsMetrics)
+	pluginTelemetry.start(pushExportFailureTraceSummaries)
 
 	return output.FLB_OK
 }
 
 //export FLBPluginFlush
 func FLBPluginFlush(data unsafe.Pointer, length C.int, tag *C.char) int {
+	pluginTelemetry.flushMu.RLock()
+	defer pluginTelemetry.flushMu.RUnlock()
+	if pluginTelemetry.stopped {
+		return output.FLB_OK
+	}
+
 	var ret int
 	var record map[interface{}]interface{}
 	var records []map[interface{}]interface{}
@@ -105,7 +113,12 @@ func FLBPluginFlush(data unsafe.Pointer, length C.int, tag *C.char) int {
 }
 
 // FLBPluginExit exits the plugin
+//
+//export FLBPluginExit
 func FLBPluginExit() int {
+	if !pluginTelemetry.shutdown(telemetryShutdownTimeout) {
+		Log("Timed out waiting for telemetry shutdown; pending telemetry may be lost.")
+	}
 	return output.FLB_OK
 }
 

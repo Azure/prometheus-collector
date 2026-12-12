@@ -2,6 +2,7 @@ trigger:
   branches:
     include:
     - main
+    - sre-agent/*
     - bot/otelcollector-upgrade-*
     - dependabot*
     
@@ -23,16 +24,17 @@ variables:
   MCR_REPOSITORY: '/azuremonitor/containerinsights/cidev/prometheus-collector/images'
   MCR_REPOSITORY_HELM: '/azuremonitor/containerinsights/cidev/prometheus-collector'
   MCR_REPOSITORY_HELM_DEPENDENCIES: '/azuremonitor/containerinsights/cidev'
-  KUBE_STATE_METRICS_IMAGE: 'mcr.microsoft.com/oss/v2/kubernetes/kube-state-metrics:v2.20.0-4'
+  KUBE_STATE_METRICS_IMAGE: 'mcr.microsoft.com/oss/v2/kubernetes/kube-state-metrics:v2.20.0-14'
   NODE_EXPORTER_IMAGE: 'mcr.microsoft.com/oss/v2/prometheus/node-exporter:v1.9.1'
   IS_PR: $[eq(variables['Build.Reason'], 'PullRequest')]
-  IS_MAIN_BRANCH: $[eq(variables['Build.SourceBranchName'], 'main')]
-  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranchName'], 'otelcollector-upgrade-')]
+  IS_MAIN_BRANCH: $[eq(variables['Build.SourceBranch'], 'refs/heads/main')]
+  IS_SRE_AGENT_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/sre-agent/')]
+  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]
   BUILD_WINDOWS: true
   Codeql.Enabled: true
-  GOLANG_VERSION: '1.26.10'
-  FLUENTBIT_GOLANG_VERSION: '1.26.10'
-  TESTKUBE_GOLANG_VERSION: '1.26.10'
+  GOLANG_VERSION: '1.26.11'
+  FLUENTBIT_GOLANG_VERSION: '1.26.11'
+  TESTKUBE_GOLANG_VERSION: '1.26.11'
   FLUENT_BIT_VERSION: '4.2.2'
   PROMETHEUS_VERSION: '3.2.1'
   HELM_VERSION: '3.12.3'
@@ -860,8 +862,34 @@ extends:
           inputs:
             targetType: 'F'
             targetArgument: '$(Build.SourcesDirectory)'
+      - job: SDL_Script_Scan
+        displayName: 'SDL: Bash, Terraform and Dockerfile analysis'
+        variables:
+          skipComponentGovernanceDetection: true
+        condition: and(succeeded(), or(eq(variables.IS_PR, true), eq(variables.IS_MAIN_BRANCH, true)))
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: 'SDL: publish Semgrep analysis'
+            targetPath: '$(Build.ArtifactStagingDirectory)/semgrep'
+            artifactName: semgrep-analysis
+            condition: succeededOrFailed()
+        steps:
+        - checkout: self
+          submodules: true
+        - bash: |
+            bash .pipelines/scripts/scan-script-sources.sh \
+              "$(Build.SourcesDirectory)" "$(Agent.TempDirectory)" "$(Build.ArtifactStagingDirectory)"
+          displayName: 'SDL: run local Semgrep rules'
       - job: SDL_Binary_Scan
         displayName: "SDL: linux binary scanning"
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: 'SDL: publish DevSkim SARIF'
+            targetPath: '$(Build.ArtifactStagingDirectory)/devskim'
+            artifactName: devskim-results
+            condition: succeededOrFailed()
         pool:
           name: Azure-Pipelines-CI-Test-EO
           image: ci-1es-managed-ubuntu-2204
@@ -882,8 +910,17 @@ extends:
             echo "##vso[task.prependpath]/usr/local/go/bin"
             go version
           displayName: "Build: install golang $(GOLANG_VERSION)"
+          workingDirectory: $(Agent.TempDirectory)
         - bash: |
+            set -euo pipefail
             sudo apt-get install build-essential -y
+            # Go 1.21+ is statically linked on Linux; the shell wrapper enables CodeQL tracing.
+            WORKAROUND_DIR="$AGENT_TEMPDIRECTORY/codeql-go-tracing"
+            mkdir -p "$WORKAROUND_DIR"
+            WHICH_GO="$(command -v go)"
+            printf '#!/bin/bash\nexec "%s" "$@"\n' "$WHICH_GO" > "$WORKAROUND_DIR/go"
+            chmod 755 "$WORKAROUND_DIR/go"
+            export PATH="$WORKAROUND_DIR:$PATH"
             make
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/opentelemetry-collector-builder/
           displayName: "SDL: build otelcollector, promconfigvalidator, targetallocator, and fluent-bit plugin for scanning"
@@ -913,10 +950,18 @@ extends:
             targetGosecPattern: '$(Build.SourcesDirectory)/otelcollector'
           retryCountOnTaskFailure: 1
         - bash: |
-            wget https://github.com/microsoft/DevSkim/releases/download/v0.6.9/DevSkim_linux_0.6.9.zip
-            unzip DevSkim_linux_0.6.9.zip
-            chmod 775 DevSkim_linux_0.6.9/devskim
-            ./DevSkim_linux_0.6.9/devskim analyze $(Build.SourcesDirectory)/otelcollector --ignore-globs **/deploy/dashboard/**,**/react/static/** --severity critical,important
+            set -euo pipefail
+            tool_dir="$(Agent.TempDirectory)/devskim"
+            report_dir="$(Build.ArtifactStagingDirectory)/devskim"
+            mkdir -p "$tool_dir" "$report_dir"
+            curl --fail --show-error --silent --location \
+              https://github.com/microsoft/DevSkim/releases/download/v0.6.9/DevSkim_linux_0.6.9.zip \
+              --output "$tool_dir/devskim.zip"
+            echo "157E57320C28A1D9A43DC85BE18C81DD55770AB88FF628E7331DAC1D6930634C  $tool_dir/devskim.zip" | sha256sum --check
+            unzip -o "$tool_dir/devskim.zip" -d "$tool_dir"
+            chmod 755 "$tool_dir/DevSkim_linux_0.6.9/devskim"
+            "$tool_dir/DevSkim_linux_0.6.9/devskim" analyze "$(Build.SourcesDirectory)" "$report_dir/devskim.sarif" \
+              --file-format sarif --ignore-globs '**/.git/**,**/bin/**,**/deploy/dashboard/**,**/react/static/**' --severity critical,important
           displayName: 'SDL: run devskim'
           workingDirectory: $(Build.SourcesDirectory)
           retryCountOnTaskFailure: 1
@@ -2567,7 +2612,7 @@ extends:
       - deployment: Deploy_AKS_Chart
         displayName: "Deploy/Validate: AKS dev cluster"
         environment: Prometheus-Collector
-        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart')), eq(variables['System.StageAttempt'], 1))))
+        condition: or(eq(variables.IS_PR, true), and(or(eq(variables.IS_MAIN_BRANCH, true), eq(variables.IS_SRE_AGENT_BRANCH, true)), or(not(succeeded('Deploy_AKS_Chart')), eq(variables['System.StageAttempt'], 1))))
         variables:
           REFAPP_GO: $[ stageDependencies.Build.Linux_Golang_Reference_App.outputs['refapp.IMAGE'] ]
           REFAPP_PYTHON: $[ stageDependencies.Build.Linux_Python_Reference_App.outputs['refapp.IMAGE'] ]
@@ -2631,7 +2676,7 @@ extends:
                     echo "PR mode: Will validate charts with --dry-run (no actual deployment)"
                   else
                     echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]"
-                    echo "Main branch: Will perform actual deployment"
+                    echo "CI branch: Will perform actual deployment"
                   fi
                 displayName: "Set dry-run flag based on PR status"
               - task: HelmDeploy@0
@@ -2957,7 +3002,7 @@ extends:
         timeoutInMinutes: 90
         environment: Prometheus-Collector
         dependsOn: Deploy_AKS_Chart
-        condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
+        condition: and(succeeded(), and(eq(variables.IS_PR, false), or(eq(variables.IS_MAIN_BRANCH, true), eq(variables.IS_SRE_AGENT_BRANCH, true))))
         variables:
           HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
           HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
@@ -3016,9 +3061,9 @@ extends:
               - bash: |
                   if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" ]; then
                     TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" | jq -r '.status')
-                    if [ "$TEST_STATUS" = "failed" ]; then
-                      echo "##vso[task.logissue type=error]TestKube tests failed"
-                      echo "##vso[task.complete result=Failed;]TestKube tests failed"
+                    if [ "$TEST_STATUS" != "passed" ]; then
+                      echo "##vso[task.logissue type=error]TestKube tests did not pass (status: $TEST_STATUS)"
+                      echo "##vso[task.complete result=Failed;]TestKube tests did not pass"
                       exit 1
                     fi
                   else

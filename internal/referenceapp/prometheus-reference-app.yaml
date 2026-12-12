@@ -14,6 +14,12 @@ spec:
         app: prometheus-reference-app
     spec:
       containers:
+        - name: prometheus-reference-app-python
+          image: ${REFAPP_PYTHON}
+          ports:
+          - containerPort: 2114
+            protocol: TCP
+            name: "python-client"
         - name: prometheus-reference-app-golang
           image: ${REFAPP_GO}
           env:
@@ -32,12 +38,6 @@ spec:
             - containerPort: 2113
               protocol: TCP
               name: "untyped-metrics"
-        - name: prometheus-reference-app-python
-          image: ${REFAPP_PYTHON}
-          ports:
-          - containerPort: 2114
-            protocol: TCP
-            name: "python-client"
       nodeSelector:
           kubernetes.io/os: linux
           kubernetes.io/arch: amd64

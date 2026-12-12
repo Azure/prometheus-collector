@@ -5,6 +5,9 @@ on:
       dependentHelmChartName:
         description: 'Dependent HELM chart name. This must be `kube-state-metrics` or `prometheus-node-exporter`'
         required: true
+permissions:
+  contents: read
+
 jobs:
   build-and-push-dependent-HELM-chart:
     runs-on: ubuntu-latest
