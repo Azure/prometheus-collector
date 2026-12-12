@@ -1,0 +1,128 @@
+{
+  "schemaVersion": 1,
+  "variants": [
+    {
+      "id": "default",
+      "workflow": "testkube-config-test-default-targets-on-crs.yaml",
+      "description": "Existing ConfigTests default targets enabled, schema v1.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-common-with-config-maps",
+        "config-processing-no-config-maps"
+      ]
+    },
+    {
+      "id": "mip-false",
+      "workflow": "testkube-config-test-mip-false-crs.yaml",
+      "description": "Existing ConfigTests minimal-ingestion-profile false scenario.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/controlplane/ama-metrics-settings-configmap-mipfalse-emptykeep.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-mip-false"
+      ]
+    },
+    {
+      "id": "windows",
+      "workflow": "testkube-config-test-custom-node-configmap-crs.yaml",
+      "description": "Existing custom-node ConfigTests including Windows node custom scrape configuration.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-defaults-targets-turned-on.yaml",
+        "../../../test-cluster-yamls/configmaps/custom-config-map/ama-metrics-prometheus-config-configmap-all-actions.yaml",
+        "../../../test-cluster-yamls/configmaps/ama-metrics-prometheus-config-node-configmap.yaml",
+        "../../../test-cluster-yamls/configmaps/ama-metrics-prometheus-config-node-windows-configmap.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-common-with-config-maps",
+        "config-processing-settings-node-config-map"
+      ]
+    },
+    {
+      "id": "deny-filesystem-access",
+      "workflow": "testkube-config-test-deny-fs-access-crs.yaml",
+      "description": "Existing ConfigTests deny-fs-access scenario.",
+      "platforms": [
+        "linux"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "operator"
+        ]
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-deny-fs-access.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-deny-fs-access"
+      ]
+    },
+    {
+      "id": "no-configmaps",
+      "workflow": "testkube-config-test-no-configmaps-crs.yaml",
+      "description": "Unconfigured baseline: reset all four customer ConfigMaps and reuse the existing no-configmaps workflow.",
+      "platforms": [
+        "linux",
+        "windows"
+      ],
+      "requires": {
+        "clusterFeatures": [
+          "windows"
+        ]
+      },
+      "configmaps": [],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-common",
+        "config-processing-common-no-config-maps",
+        "config-processing-no-config-maps"
+      ]
+    }
+  ],
+  "lifecycle": {
+    "resetConfigMaps": [
+      "ama-metrics-settings-configmap",
+      "ama-metrics-prometheus-config",
+      "ama-metrics-prometheus-config-node",
+      "ama-metrics-prometheus-config-node-windows"
+    ],
+    "settingsConfigMap": "ama-metrics-settings-configmap",
+    "namespace": "kube-system",
+    "notes": "Save original resources, remove only named ConfigMaps, apply the selected fixtures, wait for propagation, run the existing workflow, restore originals even on failure. Never apply incompatible variants concurrently."
+  }
+}

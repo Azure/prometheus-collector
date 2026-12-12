@@ -1,0 +1,104 @@
+parameters:
+- name: azureSubscription
+  type: string
+- name: scenario
+  type: string
+
+steps:
+- checkout: self
+  clean: true
+
+- task: UsePythonVersion@0
+  inputs:
+    versionSpec: '3.11'
+  displayName: "Select scenario harness Python"
+
+- task: HelmInstaller@1
+  inputs:
+    helmVersionToInstall: '3.19.0'
+  displayName: "Install pinned harness Helm"
+
+- task: PipAuthenticate@1
+  inputs:
+    artifactFeeds: github-private
+    onlyAddExtraIndex: false
+  displayName: "Authenticate scenario package feed"
+
+- bash: |
+    set -euo pipefail
+    python3 -m venv "$SCENARIO_PYTHON"
+    "$SCENARIO_PYTHON/bin/python" -m pip install \
+      -r "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/requirements.txt"
+    mkdir "$SCENARIO_TOOLS"
+    cd "$SCENARIO_TOOLS"
+    curl --fail --silent --show-error --location --retry 3 \
+      https://github.com/kubeshop/testkube/releases/download/2.15.0/testkube_2.15.0_Linux_x86_64.tar.gz -o testkube.tar.gz
+    echo "8ec7af98d2b7c21a6f3e9f55c5bba49a59ab7f104a737e68fa5729158e37ce32  testkube.tar.gz" | sha256sum --check
+    tar -xzf testkube.tar.gz kubectl-testkube
+    rm testkube.tar.gz
+    chmod +x kubectl-testkube
+    echo "##vso[task.prependpath]$SCENARIO_TOOLS"
+  workingDirectory: $(Build.SourcesDirectory)
+  displayName: "Prepare scoped pinned CLI and verify harness prerequisites"
+  env:
+    SCENARIO_PYTHON: $(scenarioPython)
+    SCENARIO_TOOLS: $(scenarioTools)
+
+- task: AzureCLI@2
+  displayName: "Run authenticated scenario through existing TestKube harness"
+  timeoutInMinutes: 1560
+  inputs:
+    azureSubscription: ${{ parameters.azureSubscription }}
+    scriptType: bash
+    scriptLocation: inlineScript
+    keepAzSessionActive: true
+    inlineScript: |
+      set -euo pipefail
+      stop_scenario() {
+        local status="$1"
+        trap - INT TERM
+        if [[ -n "${scenario_pid:-}" ]]; then
+          kill -TERM "$scenario_pid" 2>/dev/null || true
+          wait "$scenario_pid" 2>/dev/null || true
+        fi
+        exit "$status"
+      }
+      trap 'stop_scenario 130' INT
+      trap 'stop_scenario 143' TERM
+      subscription="$(az account show --query id -o tsv)"
+      [[ -n "$subscription" ]] || { echo "Azure service connection has no active subscription" >&2; exit 1; }
+      max_run_seconds=28800
+      if [[ "$SCENARIO" == default ]]; then max_run_seconds=86400; fi
+      SCENARIO_RUN_ID="$("$PYTHON" -c 'import uuid; print(uuid.uuid4())')"
+      "$PYTHON" -B "$BUILD_SOURCESDIRECTORY/otelcollector/test/scenarios/run-scenario.py" run \
+        --scenario "$SCENARIO" --run-id "$SCENARIO_RUN_ID" \
+        --subscription "$subscription" \
+        --testkube-version 2.15.0 \
+        --max-run-seconds "$max_run_seconds" \
+        --tools-bin "$SCENARIO_TOOLS" --evidence "$SCENARIO_EVIDENCE" &
+      scenario_pid=$!
+      wait "$scenario_pid"
+      scenario_pid=
+  env:
+    IMAGE_TAG: $(IMAGE_TAG)
+    IMAGE_TAG_WINDOWS: $(IMAGE_TAG_WINDOWS)
+    IMAGE_TAG_TARGET_ALLOCATOR: $(IMAGE_TAG_TARGET_ALLOCATOR)
+    IMAGE_TAG_CONFIG_READER: $(IMAGE_TAG_CONFIG_READER)
+    SCENARIO: ${{ parameters.scenario }}
+    SCENARIO_EVIDENCE: $(scenarioEvidence)
+    SCENARIO_TOOLS: $(scenarioTools)
+    TEST_RUNNER_IMAGE: $(testRunnerImage)
+    PYTHON: $(scenarioPython)/bin/python
+
+- task: PublishTestResults@2
+  displayName: "Always publish TestKube JUnit"
+  condition: always()
+  inputs:
+    testResultsFormat: JUnit
+    searchFolder: $(scenarioEvidence)
+    testResultsFiles: |
+      */configprocessing/testkube-executions/**/artifacts/**/junit.xml
+      health/**/artifacts/**/junit.xml
+    failTaskOnFailedTests: true
+    failTaskOnMissingResultsFile: true
+    testRunTitle: Scenario ${{ parameters.scenario }} build $(Build.BuildId) source $(Build.SourceVersion)
