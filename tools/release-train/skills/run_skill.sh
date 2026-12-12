@@ -150,7 +150,8 @@ reject() {
 
 # Any unexpected failure must still leave a fail-closed verdict behind.
 FINALIZED=false
-# shellcheck disable=SC2329 # invoked by the EXIT trap
+# Invoked by the EXIT trap. shellcheck 0.9 (ubuntu-24.04 runners) reports this as SC2317, newer versions as SC2329.
+# shellcheck disable=SC2317,SC2329
 on_exit() {
   local rc=$?
   if [[ "$FINALIZED" != "true" ]]; then
