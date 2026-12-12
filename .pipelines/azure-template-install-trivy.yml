@@ -1,7 +1,7 @@
 steps:
 - bash: |
     set -euo pipefail
-    trivy_container=$(docker create --platform linux/amd64 "$(TRIVY_IMAGE)")
+    trivy_container=$(docker create --pull always --platform linux/amd64 "$(TRIVY_IMAGE)")
     trap 'docker rm "$trivy_container" >/dev/null' EXIT
     install_dir="$(Agent.TempDirectory)/trivy-bin"
     mkdir -p "$install_dir"

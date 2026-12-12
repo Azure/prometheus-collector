@@ -37,7 +37,7 @@ variables:
   FLUENT_BIT_VERSION: '4.2.3'
   PROMETHEUS_VERSION: '3.2.1'
   ORAS_IMAGE: 'mcr.microsoft.com/oss/v2/oras-project/oras:v1.4.0-3'
-  TRIVY_IMAGE: 'mcr.microsoft.com/oss/v2/aquasecurity/trivy:v0.76.2-3'
+  TRIVY_IMAGE: 'mcr.microsoft.com/oss/v2/aquasecurity/trivy:v0.76.2'
   QEMU_BINFMT_IMAGE: 'mcr.microsoft.com/mirror/docker/tonistiigi/binfmt:qemu-v9.2.2-52'
 resources:
   repositories:
