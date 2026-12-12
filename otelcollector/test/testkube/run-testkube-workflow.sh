@@ -224,6 +224,9 @@ if [[ "$TARGET_ENV" == "ConfigTests" ]]; then
         testkube-config-test-deny-fs-access-crs.yaml)
             workflows=(denyfsaccess)
             ;;
+        testkube-config-test-deny-oauth2-crs.yaml)
+            workflows=(denyoauth2)
+            ;;
         *)
             echo "Unknown ConfigTests source template: $SOURCE_TEMPLATE"
             exit 1

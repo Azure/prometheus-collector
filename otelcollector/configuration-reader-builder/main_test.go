@@ -105,3 +105,33 @@ func TestUpdateTAConfigFileDenyFSAccess(t *testing.T) {
 		})
 	}
 }
+
+// TestUpdateTAConfigFileDenyOAuth2 verifies deny_oauth2_through_sms is only
+// written to targetallocator.yaml when the configmap setting exported it, and
+// that it is independent of deny_fs_access_through_sms.
+func TestUpdateTAConfigFileDenyOAuth2(t *testing.T) {
+	tests := []struct {
+		name         string
+		oauth2Env    string
+		denyFSEnv    string
+		httpsEnv     string
+		httpsEnabled bool
+		want         bool
+	}{
+		{"disabled by default, no https", "", "", "false", false, false},
+		{"disabled by default, https", "", "", "true", true, false},
+		{"explicit false, https", "false", "", "true", true, false},
+		{"enabled, no https", "true", "", "false", false, true},
+		{"enabled, https", "true", "", "true", true, true},
+		{"denyfs only does not enable it", "", "true", "true", true, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AZMON_DENY_OAUTH2_THROUGH_SMS", tc.oauth2Env)
+			out := runUpdateTAConfig(t, tc.denyFSEnv, tc.httpsEnv, tc.httpsEnabled)
+			if got := strings.Contains(out, "deny_oauth2_through_sms: true"); got != tc.want {
+				t.Fatalf("deny_oauth2_through_sms present = %t, want %t\n%s", got, tc.want, out)
+			}
+		})
+	}
+}
