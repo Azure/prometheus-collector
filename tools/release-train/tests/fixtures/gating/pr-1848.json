@@ -1,0 +1,77 @@
+{
+  "_note": "Real PR Azure/prometheus-collector#1848 (MERGED when fetched 2026-12-11) in the conductor's GraphQL node shape. Body trimmed (every CVE/GHSA/GO/QID mention kept) and scrubbed. Human logins replaced with octocat.",
+  "number": 1848,
+  "title": "fix(telemetry): reduce allocator diagnostics and repeated export traces",
+  "body": "\n[comment]: # (Note that your PR title should follow the conventional commit format: https://conventionalcommits.org/en/v1.0.0/#summary)\n# PR Description\n\nReduce internal Application Insights telemetry volume without changing process CPU/memory telemetry, customer metric collection, or dashboard schemas. Follow-up to #1764: the earlier reductions are working, but allocator diagnostics and repetitive exporter-error traces remain large sources of ingest…\n\n## What changes\n\n1. Sample target-allocator diagnostic metrics every **five minutes instead of one minute** in the replica-set Fluent Bit configuration. Names, labels, and metric selection remain unchanged. This affects diagnostic snapshots only, not allocator discovery/sharding, customer scrape intervals, or ingest…\n2. Aggregate recognized, structured `Exporting failed` messages only on `prometheus.log.prometheuscollectorcontainer`. Send the first occurrence immediately with its full original message; send subsequent occurrences as a representative trace with a repeat count every five minutes. Single occurrence…\n3. Document properties, counting queries, compatibility, and tradeoffs in [Telemetry.md](internal/docs/Telemetry.md). Add focused unit/integration tests for the Go telemetry forwarding path.\n\n<!-- trimmed for test fixture -->",
+  "url": "https://github.com/Azure/prometheus-collector/pull/1848",
+  "isDraft": false,
+  "createdAt": "2026-12-04T21:29:00Z",
+  "author": {
+    "login": "octocat",
+    "__typename": "User"
+  },
+  "headRefName": "fix/reduce-allocator-export-telemetry",
+  "baseRefName": "main",
+  "headRefOid": "3a24a54be6d933a93989ec83766af1908108bf28",
+  "labels": {
+    "nodes": [
+      {
+        "name": "size/XL"
+      }
+    ]
+  },
+  "assignees": {
+    "nodes": []
+  },
+  "reviewDecision": "APPROVED",
+  "mergeable": "UNKNOWN",
+  "autoMergeRequest": {
+    "enabledAt": "2026-12-07T23:44:53Z"
+  },
+  "files": {
+    "totalCount": 10,
+    "nodes": [
+      {
+        "path": "internal/docs/Telemetry.md"
+      },
+      {
+        "path": "otelcollector/fluent-bit/fluent-bit.yaml"
+      },
+      {
+        "path": "otelcollector/fluent-bit/src/export_failure_traces.go"
+      },
+      {
+        "path": "otelcollector/fluent-bit/src/export_failure_traces_test.go"
+      },
+      {
+        "path": "otelcollector/fluent-bit/src/out_appinsights.go"
+      },
+      {
+        "path": "otelcollector/fluent-bit/src/process_stats.go"
+      },
+      {
+        "path": "otelcollector/fluent-bit/src/prometheus_collector_health.go"
+      },
+      {
+        "path": "otelcollector/fluent-bit/src/telemetry.go"
+      },
+      {
+        "path": "otelcollector/fluent-bit/src/telemetry_lifecycle.go"
+      },
+      {
+        "path": "otelcollector/fluent-bit/src/telemetry_lifecycle_test.go"
+      }
+    ]
+  },
+  "commits": {
+    "nodes": [
+      {
+        "commit": {
+          "statusCheckRollup": {
+            "state": "SUCCESS"
+          }
+        }
+      }
+    ]
+  }
+}

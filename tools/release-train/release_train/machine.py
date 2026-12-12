@@ -1,0 +1,1498 @@
+"""The release train: loads every cycle from GitHub, applies commands and the stop state, advances the cycles.
+
+One `Train.tick()` per conductor run (every 15 minutes):
+  load issues -> runs queued outside the train -> commands -> stop/resume -> (while running) supersede, start
+  the current cycle, close missed cycles, advance each open cycle, approval emails -> issue open/closed sync ->
+  checkpoint every cycle -> save the control state.
+
+The control issue ("Release train control", label release-train) holds the train-wide state: the stop record,
+email dedup, approval waits, processed comments, runs queued outside the train and recurring errors. Each cycle's
+tracking issue holds that cycle's state (cycle.py). Both are public: no raw errors, secrets or ADO identities.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import traceback
+from datetime import date, datetime, timedelta
+
+from . import commands as commands_mod
+from . import net
+from . import state as state_mod
+from .cycle import _CONTROL, _OK, DAILY, SLOTS, CycleRunner, issue_title, new_state, version_key
+from .guard import DryRunStop, Stopped
+from .net import HttpError
+from .notifier import ApprovalTracker, Email, Link, Notifier, Table, approval_email, subject
+from .releasenotes import parse_image_tag
+from .schedule import Calendar
+from .tz import UTC, fmt_pt, iso, parse_iso
+
+ROLLOUT_SLOTS = ("release", "aksRollout", "arcRollout")
+FORCE_STEPS = ("PREP", "GATE", "RELEASE_HOLD", "SOAK", "CANARY_HOLD")
+FOREIGN_WINDOW = timedelta(days=21)
+FOREIGN_RETENTION = timedelta(days=30)
+FOREIGN_NOTE_DAYS = timedelta(days=14)
+CLOSED_WINDOW = timedelta(days=30)
+COMMENT_OVERLAP = timedelta(minutes=10)
+CURSOR_SAVE_STEP = timedelta(hours=1)
+QUIET_SAVE = timedelta(hours=1)
+ERROR_RETENTION = timedelta(days=1)
+ERROR_RESET = timedelta(hours=1)
+VOLATILE = ("lastTickAt", "lastCommentAt")
+_ENV_OFF = ("false", "0", "no", "off")
+_TERMINAL = state_mod.TERMINAL
+LABEL_INFO = {
+    "gating": ("d93f0b", "Must be merged, closed or waived before the release-train cutoff"),
+    "train": ("1d76db", "Release-train tracking and control issues"),
+    "stopped": ("b60205", "Stops the release train while present; remove it to resume"),
+}
+FOREIGN_TEXT = {
+    "noted": "not tracked by the train",
+    "paused": "queued outside the train; it paused the train",
+    "seen-while-stopped": "queued while the train was stopped",
+}
+ACTION_BY = "a release-train pipeline run (action={})"
+ENV_BY = "the RELEASE_TRAIN_ENABLED pipeline variable"
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+
+def _ts(value) -> datetime | None:
+    try:
+        return parse_iso(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _int(value) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _label_names(issue: dict | None) -> set:
+    return {(lb.get("name") if isinstance(lb, dict) else str(lb)) for lb in (issue or {}).get("labels") or []}
+
+
+def _neutralize(text: str) -> str:
+    """Quote user text without pinging anyone it mentions."""
+    return re.sub(r"@(?=[A-Za-z0-9])", "@\u200b", text)
+
+
+def scrub(text: str, limit: int = 500) -> str:
+    """Error text safe for email: no URL query strings (SAS signatures) and no bearer tokens."""
+    text = re.sub(r"(https?://[^\s?#\"'<>]+)\?[^\s\"'<>]*", r"\1?(query removed)", str(text or ""))
+    text = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer (removed)", text)
+    return text[:limit]
+
+
+def state_runs(st: dict, pipelines: dict) -> set:
+    """Keys "pipelineId:runId" of every run a cycle state knows about (retired runs and earlier slot runs too)."""
+    out = set()
+    for r in st.get("runs") or []:
+        try:
+            out.add(f"{int(r['pipelineId'])}:{int(r['runId'])}")
+        except (KeyError, TypeError, ValueError):
+            continue
+    for name, slot_name in SLOTS.items():
+        slot = st.get(slot_name) or {}
+        if not isinstance(slot, dict):
+            continue
+        for rid in [slot.get("runId")] + list(slot.get("previousRuns") or []):
+            try:
+                if rid:
+                    out.add(f"{int(pipelines[name])}:{int(rid)}")
+            except (KeyError, TypeError, ValueError):
+                continue
+    return out
+
+
+class Train:
+    def __init__(self, cfg: dict, gh, ado, guard, now: datetime, log, env: dict | None = None, skills=None,
+                 safefly=None, email_url: str | None = None, post=None, feed_headers=None,
+                 force_step: str | None = None, run_url: str | None = None):
+        self.cfg = cfg
+        self.gh = gh
+        self.ado = ado
+        self.guard = guard
+        self.now = now
+        self._log = log
+        self.env = dict(env or {})
+        self.skills = skills
+        self.safefly = safefly
+        self.email_url = email_url
+        self.post = post
+        self._feed_headers = feed_headers
+        self.force_step = (force_step or "").strip().upper() or None
+        self.run_url = run_url
+        self.cal = Calendar(cfg["calendar"])
+        self.labels = cfg["labels"]
+        self.limits = cfg.get("limits") or {}
+        self.bots = {b.lower() for b in cfg.get("botLogins") or []}
+        guard.stop_check = self._stop_check
+        self.runners: dict = {}
+        self.cycle_states: dict = {}
+        self.issues: dict = {}
+        self.control_issue: dict | None = None
+        self.gstate: dict = {}
+        self.notifier: Notifier | None = None
+        self.extra_runs: set = set()
+        self.duplicates: list = []
+        self.errors_this_tick = 0
+        self.foreign_notes: list = []
+        self._snapshot = None
+        self._loaded_rev = 0
+        self._pending_stop: dict | None = None
+        self._resume_by: str | None = None
+        self._label_override: bool | None = None
+        self._label_by: str | None = None
+        self._labelled: list | None = None
+        self._stopped_mid_tick = False
+        self._comment_cursor: str | None = None
+        self._requesters: dict = {}
+        self._error_keys: set = set()
+        self._cache: dict = {}
+
+    # --- services the cycles use --------------------------------------------------------
+    def log(self, msg: str):
+        self._log(msg)
+
+    def cached(self, key: str, fn):
+        """Memoize a read for the rest of this tick."""
+        if key not in self._cache:
+            self._cache[key] = fn()
+        return self._cache[key]
+
+    def fetch(self, url: str, headers: dict | None = None) -> bytes:
+        return net.request("GET", url, headers)[2]
+
+    def feed_headers(self) -> dict:
+        if callable(self._feed_headers):
+            return dict(self.cached("feed_headers", self._feed_headers) or {})
+        return dict(self._feed_headers or {})
+
+    def checkpoint(self, runner):
+        """Write a cycle's state and title to its tracking issue when they changed."""
+        issue = runner.issue
+        if not issue or not issue.get("number"):
+            return
+        body = state_mod.render(runner.markdown(), runner.st, int(self.limits.get("issueBodyMaxChars", 65000)))
+        fields = {}
+        if (issue.get("body") or "").replace("\r\n", "\n") != body:
+            fields["body"] = body
+        title = issue_title(runner.cyc, runner.version)
+        if issue.get("title") != title:
+            fields["title"] = title
+        if fields:
+            self.gh.update_issue(issue["number"], bypass=True, **fields)
+            issue.update(fields)
+
+    def env_disabled(self) -> bool:
+        return (self.env.get("RELEASE_TRAIN_ENABLED") or "").strip().lower() in _ENV_OFF
+
+    def pid(self, name: str) -> int:
+        return int(self.cfg["ado"]["pipelines"][name])
+
+    def open_runners(self) -> list:
+        return sorted((r for r in self.runners.values() if r.phase not in _TERMINAL), key=lambda r: r.cyc.id)
+
+    def runner_for_issue(self, number) -> CycleRunner | None:
+        for runner in self.runners.values():
+            if runner.issue_number == number:
+                return runner
+        return None
+
+    def _control_link(self) -> Link | None:
+        ci = self.control_issue
+        if ci and ci.get("html_url"):
+            return Link(f"Release train control #{ci['number']}", ci["html_url"])
+        return None
+
+    def _control_ref(self) -> str:
+        return f"control issue #{self.control_issue['number']}" if self.control_issue else "the control issue"
+
+    # --- errors -------------------------------------------------------------------------
+    def _error(self, where: str, exc: BaseException):
+        """Log an unexpected error; email when the same error recurs on consecutive ticks (then daily)."""
+        self.errors_this_tick += 1
+        first_line = (str(exc).strip().splitlines() or [""])[0]
+        if isinstance(exc, HttpError):
+            sig = f"{where}|{type(exc).__name__}|HTTP {exc.status}"
+        else:
+            sig = f"{where}|{type(exc).__name__}|{re.sub(r'[0-9]+', 'N', first_line)[:200]}"
+        key = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:12]
+        trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+        self.log(f"ERROR in {where}: {type(exc).__name__}: {exc}\n{trace}")
+        if key in self._error_keys:
+            return
+        self._error_keys.add(key)
+        errors = self.gstate.setdefault("errors", {})
+        rec = errors.get(key) or {}
+        last = _ts(rec.get("last"))
+        if last is None or self.now - last > ERROR_RESET:
+            rec = {"count": 0, "first": iso(self.now)}
+        rec.update(count=int(rec.get("count") or 0) + 1, last=iso(self.now), where=where[:100])
+        errors[key] = rec
+        if rec["count"] < 2 or self.notifier is None:
+            return
+        links = [Link("Conductor run (log and traceback)", self.run_url)] if self.run_url else []
+        mail = Email(
+            subject=subject(None, "ERROR", f"conductor error in {where}"[:150]),
+            title=f"Release train conductor error: {where}",
+            what=(f"The conductor hit the same error on consecutive ticks since {fmt_pt(_ts(rec['first']))}: "
+                  f"{type(exc).__name__}: {scrub(first_line)}"),
+            steps=["Open the conductor run log for the traceback.",
+                   "Fix the cause: missing permissions, an expired credential, an API change, or a hand-edited "
+                   "state block on a tracking issue.",
+                   "Other cycles and steps keep running; to halt everything meanwhile, comment `/release stop "
+                   "<reason>` on the control issue."],
+            links=links,
+            resume="The conductor retries on every tick (every 15 minutes); this email repeats daily while the "
+                   "error persists.")
+        try:
+            self.notifier.send(mail, key=f"error:{key}", repeat=DAILY)
+        except _CONTROL:
+            pass
+        except Exception as exc2:  # noqa: BLE001 - never let the error email hide the error
+            self.log(f"WARN: couldn't send the error email: {exc2}")
+
+    # --- load ---------------------------------------------------------------------------
+    def _max_chars(self) -> int:
+        return int(self.limits.get("issueBodyMaxChars", 65000))
+
+    def _control_title(self) -> str:
+        return self.cfg.get("controlIssueTitle") or "Release train control"
+
+    def _bot_login(self, login: str | None) -> bool:
+        login = (login or "").lower()
+        return login.endswith("[bot]") or login in self.bots or login.replace("[bot]", "") in self.bots
+
+    def load(self) -> list:
+        """Read the control issue and every cycle's tracking issue. Returns (where, error) problems to report."""
+        label = self.labels["train"]
+        found: dict = {}
+        for issue in self.gh.list_issues(label, state="open", max_pages=5):
+            found[int(issue["number"])] = issue
+        for issue in self.gh.list_issues(label, state="closed", max_pages=3, since=iso(self.now - CLOSED_WINDOW)):
+            found.setdefault(int(issue["number"]), issue)
+        controls, cycles, problems = [], {}, []
+        for number in sorted(found):
+            issue = found[number]
+            st = state_mod.extract(issue.get("body"))
+            if not isinstance(st, dict):
+                continue
+            if st.get("control"):
+                controls.append((issue, st))
+            elif isinstance(st.get("cycle"), str):
+                cycles.setdefault(st["cycle"], []).append((issue, st))
+            else:
+                self.log(f"WARN: #{number} has a release-train state block without a cycle; ignored")
+                continue
+            self.issues[number] = issue
+        self._load_control(controls)
+        pipelines = self.cfg["ado"]["pipelines"]
+        for cid, entries in sorted(cycles.items()):
+            (issue, st), dups = entries[0], entries[1:]
+            for dup, dup_st in dups:
+                self.duplicates.append((dup, issue))
+                self.extra_runs |= state_runs(dup_st, pipelines)
+            try:
+                cyc = self.cal.cycle(date.fromisoformat(cid))
+            except (TypeError, ValueError) as exc:
+                self.extra_runs |= state_runs(st, pipelines)
+                text = (f"tracking issue #{issue['number']} is for cycle {cid}, which isn't on the release grid "
+                        f"({exc}). Restore calendar.anchorTarget/cadenceDays in config.json, or close the issue.")
+                if issue.get("state") == "open":
+                    problems.append((f"load #{issue['number']}", ValueError(text)))
+                else:
+                    self.log(f"WARN: {text}")
+                continue
+            self.runners[cid] = CycleRunner(self, cyc, issue, st)
+            self.cycle_states[cid] = st
+        return problems
+
+    def _load_control(self, controls: list):
+        """The lowest-numbered open control issue wins; open duplicates hand over their stop record."""
+        controls.sort(key=lambda e: (e[0].get("state") != "open", int(e[0]["number"])))
+        if controls:
+            self.control_issue, self.gstate = controls[0]
+        self._snapshot = self._stable()
+        self.gstate.setdefault("schemaVersion", 1)
+        self.gstate["control"] = True
+        self.gstate.setdefault("since", iso(self.now))
+        self._loaded_rev = int(self.gstate.get("controlRev") or 0)
+        for dup, dup_st in controls[1:]:
+            self.duplicates.append((dup, self.control_issue))
+            if dup.get("state") == "open" and dup_st.get("stopped") and not self.gstate.get("stopped"):
+                self.gstate["stopped"] = dup_st["stopped"]
+                self.log(f"took the stop record of duplicate control issue #{dup['number']}")
+        if self.control_issue is None:
+            self.control_issue = self._create_control()
+        elif self.control_issue.get("state") != "open":
+            self.gh.update_issue(int(self.control_issue["number"]), bypass=True, state="open")
+            self.control_issue["state"] = "open"
+            self.log(f"reopened control issue #{self.control_issue['number']}")
+
+    def _create_control(self) -> dict | None:
+        for key, (color, desc) in LABEL_INFO.items():
+            try:
+                self.gh.ensure_label(self.labels[key], color, desc, bypass=True)
+            except _CONTROL:
+                pass
+            except HttpError as exc:
+                self.log(f"WARN: couldn't create label '{self.labels[key]}': {exc}")
+        body = state_mod.render(state_mod.control_markdown(self.gstate), self.gstate, self._max_chars())
+        try:
+            issue = self.gh.create_issue(self._control_title(), body, [self.labels["train"]], bypass=True)
+        except DryRunStop:
+            self.log("DRY-RUN: there is no control issue; the train state stays in memory for this run")
+            return None
+        if not issue:
+            return None
+        self.issues[int(issue["number"])] = issue
+        self.log(f"created control issue #{issue['number']}")
+        if issue.get("node_id"):
+            try:
+                self.gh.graphql("mutation($id:ID!){pinIssue(input:{issueId:$id}){issue{number}}}",
+                                {"id": issue["node_id"]}, desc=f"pin control issue #{issue['number']}", bypass=True)
+            except (HttpError, Stopped, DryRunStop) as exc:
+                self.log(f"WARN: couldn't pin control issue #{issue['number']}: {exc}")
+        return issue
+
+    def _stable(self) -> str:
+        """The control state without the fields every tick touches (decides whether a save is needed)."""
+        return json.dumps({k: v for k, v in self.gstate.items() if k not in VOLATILE}, sort_keys=True, default=str)
+
+    def _make_notifier(self):
+        footer = [self._control_link()] + ([Link("Conductor run", self.run_url)] if self.run_url else [])
+        self.notifier = Notifier(self.cfg, self.email_url, self.guard, self.gstate, self.now, self.log,
+                                 footer_links=[link for link in footer if link], post=self.post)
+
+    # --- stop and resume ----------------------------------------------------------------
+    def _labelled_issues(self) -> list:
+        """Open release-train issues carrying the stop label, each re-read to confirm (cached for the tick)."""
+        if self._labelled is not None:
+            return self._labelled
+        stop_label = self.labels["stopped"]
+        found = {int(i["number"]): i for i in
+                 self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1)}
+        ci = self.control_issue
+        if ci and stop_label in _label_names(ci):
+            found.setdefault(int(ci["number"]), ci)
+        out = []
+        for number in sorted(found):
+            fresh = self.gh.get_issue(number)
+            if fresh.get("state") == "open" and stop_label in _label_names(fresh):
+                out.append(fresh)
+        self._labelled = out
+        return out
+
+    def _label_actor(self, number, event: str, bot: str | None = None) -> str | None:
+        """`@login` of whoever last added (event="labeled") or removed ("unlabeled") the stop label on an issue;
+        `bot` when that was a bot (the train itself), None when unknown."""
+        stop_label = self.labels["stopped"]
+        try:
+            events = self.gh.issue_events(int(number))
+        except HttpError as exc:
+            self.log(f"WARN: can't read the events of #{number}: {exc}")
+            return None
+        for ev in reversed(events or []):
+            if ev.get("event") != event or (ev.get("label") or {}).get("name") != stop_label:
+                continue
+            actor = ev.get("actor") or {}
+            login = actor.get("login")
+            if not login:
+                return None
+            if actor.get("type") == "Bot" or self._bot_login(login):
+                return bot
+            return f"@{login}"
+        return None
+
+    def _normalize_labels(self, labelled: list) -> list:
+        """The stop label lives on the control issue only: move it there from cycle issues."""
+        ci = self.control_issue
+        if not ci:
+            return labelled
+        stop_label, cnum = self.labels["stopped"], int(ci["number"])
+        others = [i for i in labelled if int(i["number"]) != cnum]
+        if not others:
+            return labelled
+        if self._label_by is None:
+            self._label_by = self._label_actor(others[0]["number"], "labeled")
+        if len(others) == len(labelled):
+            self.gh.add_labels(cnum, [stop_label], bypass=True)
+        for issue in others:
+            number = int(issue["number"])
+            self.gh.remove_label(number, stop_label, bypass=True)
+            self.gh.comment(number, f"Moved the `{stop_label}` label to {self._control_ref()}: a stop applies to the "
+                                    "whole train and is managed there. Remove the label there, or comment "
+                                    "`/release resume` there, to resume.", bypass=True)
+        if stop_label not in _label_names(ci):
+            ci["labels"] = list(ci.get("labels") or []) + [{"name": stop_label}]
+        self._labelled = [ci]
+        return self._labelled
+
+    def evaluate_stop(self):
+        """Stop or resume the train from the env variable, the stop label, stop/resume commands and auto-pause."""
+        env_off = self.env_disabled()
+        label_on = self._label_override
+        if label_on is None and self._retry_stop_label():
+            label_on = True
+        if label_on is None:
+            try:
+                label_on = bool(self._normalize_labels(self._labelled_issues()))
+            except HttpError as exc:
+                self._error("stop label check", exc)
+        was = bool(self.gstate.get("stopped"))
+        # An unreadable label never resumes the train.
+        want = env_off or bool(label_on) or bool(self._pending_stop) or (label_on is None and was)
+        if want != was:
+            self._adopt_remote()
+            was = bool(self.gstate.get("stopped"))
+        if want == was:
+            if was:
+                self.guard.mark_stopped(self.gstate["stopped"].get("reason") or "stopped")
+            else:
+                self.guard.clear_stopped()
+        elif want:
+            self._do_stop(env_off)
+        else:
+            self._do_resume()
+        self._pending_stop = None
+
+    def _add_stop_label(self) -> bool:
+        if not self.control_issue or not self.control_issue.get("number"):
+            return False
+        try:
+            self.gh.add_labels(int(self.control_issue["number"]), [self.labels["stopped"]], bypass=True)
+        except HttpError as exc:
+            self.log(f"WARN: can't add the stop label to {self._control_ref()}: {exc}")
+            return False
+        return True
+
+    def _retry_stop_label(self) -> bool:
+        """A stop whose label couldn't be added stays in force (never fail open); retry adding the label."""
+        if not (self.gstate.get("stopped") or {}).get("labelPending"):
+            return False
+        self._adopt_remote()
+        rec = self.gstate.get("stopped") or {}
+        if not rec.get("labelPending"):
+            return False
+        if self._add_stop_label():
+            rec.pop("labelPending", None)
+        return True
+
+    def _stop_meta(self, env_off: bool) -> dict:
+        pending = self._pending_stop or {}
+        if pending.get("source") in ("command", "auto"):
+            return dict(pending)
+        stop_label = self.labels["stopped"]
+        if self._labelled or not env_off:
+            by = self._label_by
+            if by is None and self.control_issue:
+                by = self._label_actor(self.control_issue["number"], "labeled", bot=ACTION_BY.format("stop"))
+            return {"source": "label", "by": by or "a maintainer",
+                    "reason": f"the `{stop_label}` label was added to {self._control_ref()}"}
+        return {"source": "env", "by": ENV_BY, "reason": "RELEASE_TRAIN_ENABLED is set to false"}
+
+    def _adopt_remote(self) -> dict | None:
+        """Re-read the control issue: take a newer stop record (written by an action=stop run) and merge its email
+        dedup records, so a concurrent control run is neither undone nor emailed twice."""
+        ci = self.control_issue
+        if not ci or not ci.get("number"):
+            return None
+        try:
+            fresh = self.gh.get_issue(int(ci["number"]))
+        except HttpError as exc:
+            self.log(f"WARN: can't re-read {self._control_ref()}: {exc}")
+            return None
+        rst = state_mod.extract(fresh.get("body")) or {}
+        ci.update(body=fresh.get("body"), title=fresh.get("title"), labels=fresh.get("labels") or [])
+        rev = int(rst.get("controlRev") or 0)
+        if rev > self._loaded_rev:
+            if rst.get("stopped"):
+                self.gstate["stopped"] = rst["stopped"]
+            else:
+                self.gstate.pop("stopped", None)
+            self.gstate["controlRev"] = rev
+            self._loaded_rev = rev
+            self.log(f"took the stop state of a newer control-issue write (rev {rev})")
+        emails = self.gstate.setdefault("emails", {})
+        for key, rec in (rst.get("emails") or {}).items():
+            mine = emails.get(key)
+            if isinstance(rec, dict) and (mine is None or (_ts(rec.get("lastSent")) or _EPOCH)
+                                          > (_ts(mine.get("lastSent")) or _EPOCH)):
+                emails[key] = rec
+        return rst
+
+    def _do_stop(self, env_off: bool):
+        meta = self._stop_meta(env_off)
+        rec = {"since": iso(self.now), "by": meta.get("by") or "a maintainer",
+               "reason": str(meta.get("reason") or "no reason given")[:500], "source": meta.get("source") or "label"}
+        if meta.get("url"):
+            rec["url"] = meta["url"]
+        for flag in ("cancelPending", "labelPending"):
+            if meta.get(flag):
+                rec[flag] = True
+        self.gstate["stopped"] = rec
+        self.guard.mark_stopped(rec["reason"])
+        self.log(f"train STOPPED by {rec['by']}: {rec['reason']}")
+        cancel = self.cancel_pending() if rec.get("cancelPending") else None
+        self._stop_notice(rec, cancel, meta.get("requester"), meta.get("note"))
+
+    def _resume_how(self) -> str:
+        how = (f"Resume with `/release resume` on {self._control_ref()}, by removing the `{self.labels['stopped']}` "
+               "label from it, or by queuing the release-train pipeline with action=resume.")
+        if self.env_disabled():
+            how += " RELEASE_TRAIN_ENABLED is false: set the pipeline variable back to true as well."
+        return how
+
+    def _stop_notice(self, rec: dict, cancel: dict | None, requester: str | None = None, note: str | None = None):
+        """The stop confirmation: one email listing everything in flight, and a control-issue comment.
+        `requester` and `note` go to the email only (they may name people)."""
+        when, by, reason = fmt_pt(_ts(rec.get("since"))), rec.get("by") or "a maintainer", rec.get("reason") or ""
+        inflight, prs = [], []
+        for runner in self.open_runners():
+            try:
+                inflight += [r for r in runner.inflight_runs() if not r.get("retired")]
+                prs += runner.open_bot_prs()
+            except HttpError as exc:
+                self.log(f"WARN: [{runner.cyc.id}] can't list what is in flight: {exc}")
+        approvals = sorted((self.gstate.get("approvals") or {}).values(),
+                           key=lambda e: (e.get("cycle") or "", e.get("since") or ""))
+        sections = [("Why the train paused", note)] if note else []
+        if inflight:
+            sections.append(("Runs still in flight", Table(
+                ["Cycle", "Pipeline", "Run", "Status"],
+                [[r["cycle"], r["label"], Link(str(r["runId"]), r["url"]), r.get("status") or ""] for r in inflight])))
+        if approvals:
+            sections.append(("Approvals still pending (no reminders while the train is stopped)", Table(
+                ["Cycle", "Pipeline", "Run", "Stage", "Waiting since", "Link"],
+                [[e.get("cycle") or "", e.get("pipelineName") or "", Link(str(e.get("run")), e.get("runUrl") or ""),
+                  e.get("stageName") or e.get("stage") or "", fmt_pt(_ts(e.get("since")), with_utc=False),
+                  Link("open", e.get("link") or "")] for e in approvals])))
+        if prs:
+            sections.append(("Open release-train PRs", Table(
+                ["Cycle", "PR", "Kind"], [[p["cycle"], Link(f"#{p['number']}", p["url"]), p["kind"]] for p in prs])))
+        if cancel is not None:
+            rows = ([[c["cycle"], c["label"], Link(str(c["runId"]), c["url"]), "cancelled"]
+                     for c in cancel["cancelled"]]
+                    + [[s["cycle"], s["label"], Link(str(s["runId"]), s["url"]), f"not cancelled: {s['why']}"]
+                       for s in cancel["skipped"]])
+            sections.append(("--cancel-pending", Table(["Cycle", "Pipeline", "Run", "Result"], rows) if rows else
+                             "No train-queued run was waiting for an approval; nothing was cancelled."))
+        steps = ["Ship the emergency release by hand as usual (release 978, then the AKS and Arc rollouts). A 978 run "
+                 "queued while the train is stopped is recorded; on resume, any cycle it supersedes is closed.",
+                 "To cancel an EV2 rollout that is already deploying: open the run's 'Ev2 RA - Deploy' log for the EV2 "
+                 "portal link, cancel the rollout in the portal, then cancel the ADO run."]
+        if not rec.get("cancelPending"):
+            steps.append(f"To also cancel the train's runs that are only waiting for an approval, comment `/release "
+                         f"stop --cancel-pending <reason>` on {self._control_ref()}. Runs that are already deploying "
+                         "are never cancelled automatically.")
+        steps.append(self._resume_how())
+        auto = rec.get("source") == "auto"
+        links = [Link("Release run queued outside the train" if auto else "Stop request", rec["url"])] \
+            if rec.get("url") else []
+        who = f"{by} (requested by {requester})" if requester else by
+        mail = Email(
+            subject=subject(None, "STOPPED", f"release train stopped by {by}"[:150]),
+            title="Release train stopped",
+            what=(f"The release train was stopped at {when} by {who}: {reason}. Every automated action is halted for "
+                  "all open cycles, including approval emails and hourly reminders. The conductor keeps reading state, "
+                  "so the tracking issues stay current."),
+            steps=steps, sections=sections, links=links, importance="High",
+            resume=("Nothing runs until the train is resumed. On resume the conductor re-syncs from main and the ADO "
+                    "run history: cycles an emergency release superseded are closed; the others continue."))
+        try:
+            self.notifier.send(mail, key=f"control:stopped:{rec.get('since')}", bypass=True)
+        except Exception as exc:  # noqa: BLE001 - the stop itself already happened
+            self._error("stop email", exc)
+        lines = [f"**Release train stopped** at {when} by {_neutralize(by)}: {_neutralize(reason)}", "",
+                 "Every automated action is halted for all open cycles, including approval emails and reminders. "
+                 "The tracking issues keep updating."]
+        if cancel is not None:
+            lines += ["", self._cancel_text(cancel)]
+        lines += ["", self._resume_how()]
+        self._control_comment("\n".join(lines))
+
+    def _control_comment(self, body: str):
+        if not self.control_issue:
+            return
+        try:
+            self.gh.comment(int(self.control_issue["number"]), body, bypass=True)
+        except HttpError as exc:
+            self.log(f"WARN: can't comment on {self._control_ref()}: {exc}")
+
+    def _do_resume(self):
+        rec = self.gstate.pop("stopped", None) or {}
+        self.guard.clear_stopped()
+        by = self._resume_by
+        if by is None and self.control_issue:
+            by = self._label_actor(self.control_issue["number"], "unlabeled", bot=ACTION_BY.format("resume"))
+        if by is None:
+            by = ENV_BY if rec.get("source") == "env" else "a maintainer"
+        self.log(f"train RESUMED by {by}")
+        superseded = []
+        try:
+            superseded = self.supersede()
+        except Stopped as exc:
+            self._stopped_mid_tick = True
+            self.log(f"stopped again while re-syncing: {exc}")
+        except DryRunStop as exc:
+            self.log(f"DRY-RUN: re-sync stopped at: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            self._error("re-sync on resume", exc)
+        self._resume_notice(rec, by, superseded)
+        for runner in self.open_runners():
+            runner.event(f"train resumed by {by}")
+            runner.st.pop("stopNoted", None)
+
+    def _resume_notice(self, rec: dict, by: str, superseded: list, requester: str | None = None):
+        open_runners = self.open_runners()
+        sections = []
+        if superseded:
+            sections.append(("Closed as superseded by a release made while the train was stopped", Table(
+                ["Cycle", "Version", "Superseded by", "Tracking issue"],
+                [[r.cyc.id, f"v{r.version}", f"v{f.get('version')} (release run {f.get('runId')})", self._issue_cell(r)]
+                 for r, f in superseded])))
+        if open_runners:
+            sections.append(("Continuing", Table(
+                ["Cycle", "Version", "Step", "Tracking issue"],
+                [[r.cyc.id, f"v{r.version}" if r.version else "-", r.phase, self._issue_cell(r)]
+                 for r in open_runners])))
+        steps = []
+        if superseded:
+            steps.append("To ship a superseded cycle anyway, comment `/release restart` on its tracking issue: it "
+                         "re-runs the cycle from the version bump. Otherwise the next cycle starts on schedule.")
+        rollouts = [r for r in open_runners if r.phase in ("ROLLOUT_AKS", "ROLLOUT_ARC")]
+        if rollouts:
+            refs = ", ".join(r.issue_ref() for r in rollouts)
+            steps.append(f"If a rollout run was cancelled during the stop, comment `/release skip` on that cycle's "
+                         f"tracking issue ({refs}) to close the cycle; otherwise the train keeps following the run.")
+        steps.append("Nothing else is needed: approval emails and reminders restart on the next tick.")
+        since = rec.get("since") or iso(self.now)
+        who = f"{by} (requested by {requester})" if requester else by
+        mail = Email(
+            subject=subject(None, "RESUMED", f"release train resumed by {by}"[:150]),
+            title="Release train resumed",
+            what=f"The release train was resumed at {fmt_pt(self.now)} by {who}; it was stopped since "
+                 f"{fmt_pt(_ts(rec.get('since')))} ({rec.get('reason') or 'no reason recorded'}).",
+            steps=steps, sections=sections, importance="Normal", resume="")
+        try:
+            self.notifier.send(mail, key=f"control:resumed:{since}", bypass=True)
+        except Exception as exc:  # noqa: BLE001
+            self._error("resume email", exc)
+        lines = [f"**Release train resumed** by {_neutralize(by)} (stopped since {fmt_pt(_ts(rec.get('since')))})."]
+        if superseded:
+            lines += ["", "Closed as superseded: " + ", ".join(
+                f"{r.issue_ref()} (v{r.version}, superseded by v{f.get('version')})" for r, f in superseded)
+                + ". Comment `/release restart` on a superseded cycle's issue to ship it anyway."]
+        self._control_comment("\n".join(lines))
+
+    @staticmethod
+    def _issue_cell(runner):
+        return Link(f"#{runner.issue_number}", runner.issue_url) if runner.issue_url else ""
+
+    def _cursor_base(self) -> str:
+        base = _ts(self.gstate.get("lastCommentAt")) or _ts(self.gstate.get("since")) or self.now
+        return iso(base - COMMENT_OVERLAP)
+
+    def _processed(self) -> set:
+        return {int(c) for c in self.gstate.get("processedComments") or [] if str(c).isdigit()}
+
+    def _command_from(self, comment: dict, processed: set):
+        """The `/release` command in a comment on a loaded issue that still needs handling, or None."""
+        if commands_mod.issue_number(comment) not in self.issues or int(comment.get("id") or 0) in processed:
+            return None
+        if commands_mod.is_bot(comment) or self._bot_login((comment.get("user") or {}).get("login")):
+            return None
+        return commands_mod.parse(comment)
+
+    def _stop_check(self) -> str | None:
+        """Guard hook run before mutations (throttled): the reason the train must stop right now, else None."""
+        try:
+            if self.env_disabled():
+                return "RELEASE_TRAIN_ENABLED is false"
+            stop_label = self.labels["stopped"]
+            if self._label_override is not False:
+                hits = self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1)
+                if hits:
+                    return f"the `{stop_label}` label is on #{hits[0]['number']}"
+            processed, latest = self._processed(), None
+            for comment in self.gh.comments_since(self._comment_cursor or self._cursor_base()):
+                cmd = self._command_from(comment, processed)
+                if cmd is None or cmd.name not in commands_mod.CONTROL_COMMANDS:
+                    continue
+                if not commands_mod.authorized(self.gh.permission(cmd.author)):
+                    continue
+                if latest is None or (cmd.created_at, cmd.comment_id) > (latest.created_at, latest.comment_id):
+                    latest = cmd
+            if latest is not None and latest.name == "stop":
+                return f"/release stop by @{latest.author}: {latest.reason or 'no reason given'}"
+        except HttpError as exc:
+            self.log(f"WARN: stop check failed: {exc}")
+        return None
+
+    def cancel_pending(self) -> dict:
+        """Cancel the train's release and rollout runs that are only waiting for an approval. A run with any job
+        running other than an EV2 approval job (it is deploying) is never cancelled."""
+        out = {"cancelled": [], "skipped": []}
+        wanted = {self.pid(name) for name in ROLLOUT_SLOTS}
+        for runner in self.open_runners():
+            for r in runner.st.get("runs") or []:
+                pid, rid = int(r["pipelineId"]), int(r["runId"])
+                if pid not in wanted or r.get("retired"):
+                    continue
+                label = r.get("label") or self.ado.pipeline_name(pid)
+                item = {"cycle": runner.cyc.id, "label": label, "runId": rid, "url": self.ado.results_url(rid)}
+                try:
+                    if self.ado.build(rid).get("status") == "completed":
+                        continue
+                    tl = self.ado.timeline(pid, rid, cache=False)
+                except HttpError as exc:
+                    self.log(f"WARN: can't read {label} run {rid}: {exc}")
+                    out["skipped"].append(dict(item, why="couldn't be read"))
+                    continue
+                busy = [x for x in tl.records if (x.get("type") or "").lower() == "job"
+                        and x.get("state") == "inProgress"
+                        and not (x.get("identifier") or "").endswith(".approval.__default")]
+                if busy:
+                    out["skipped"].append(dict(item, why="already deploying"))
+                    continue
+                if not tl.waits():
+                    out["skipped"].append(dict(item, why="isn't waiting for an approval"))
+                    continue
+                try:
+                    self.ado.cancel(rid, f"cancel {label} run {rid} (/release stop --cancel-pending)", bypass=True)
+                except HttpError as exc:
+                    self.log(f"WARN: can't cancel {label} run {rid}: {exc}")
+                    out["skipped"].append(dict(item, why=f"the cancel failed (HTTP {exc.status})"))
+                    continue
+                out["cancelled"].append(item)
+                runner.event(f"cancelled {label} run {rid}: the train was stopped with --cancel-pending")
+        return out
+
+    @staticmethod
+    def _cancel_text(cancel: dict) -> str:
+        parts = []
+        if cancel["cancelled"]:
+            parts.append("Cancelled (they were only waiting for an approval): " + ", ".join(
+                f"[{c['label']} run {c['runId']}]({c['url']})" for c in cancel["cancelled"]) + ".")
+        if cancel["skipped"]:
+            parts.append("Not cancelled: " + "; ".join(
+                f"[{s['label']} run {s['runId']}]({s['url']}) {s['why']}" for s in cancel["skipped"]) + ".")
+        return " ".join(parts) or "No train-queued run was waiting for an approval; nothing was cancelled."
+
+    # --- commands -----------------------------------------------------------------------
+    def process_commands(self):
+        """Handle new `/release` comments on the train's issues, oldest first. Every command gets a reply."""
+        base = self._cursor_base()
+        comments = self.gh.comments_since(base)
+        stamps = [t for t in (_ts(c.get("updated_at")) for c in comments) if t]
+        cursor = max(stamps) if stamps else self.now - COMMENT_OVERLAP
+        prev = _ts(self.gstate.get("lastCommentAt"))
+        self._comment_cursor = iso(max(cursor, prev) if prev else cursor)
+        # An edit bumps updated_at: an old command comment edited later is not a new command.
+        oldest = (_ts(base) or self.now) - timedelta(days=7)
+        processed, found = self._processed(), {}
+        for comment in comments:
+            created = _ts(comment.get("created_at"))
+            if created is None or created < oldest:
+                continue
+            cmd = self._command_from(comment, processed)
+            if cmd is not None:
+                found[cmd.comment_id] = cmd
+        for cmd in sorted(found.values(), key=lambda c: (c.created_at, c.comment_id)):
+            self._handle(cmd, processed)
+
+    def _handle(self, cmd, processed: set):
+        self.log(f"command `/release {cmd.name}` by @{cmd.author} on #{cmd.issue_number}")
+        try:
+            allowed = commands_mod.authorized(self.gh.permission(cmd.author))
+        except HttpError as exc:
+            self._error("command permission check", exc)
+            return
+        try:
+            if not allowed:
+                self._reply(cmd, "Only maintainers (write access or above) can run release-train commands, so this "
+                                 "one was ignored.", "confused")
+            elif cmd.name == "stop":
+                self.cmd_stop(cmd)
+            elif cmd.name == "resume":
+                self.cmd_resume(cmd)
+            else:
+                self._cycle_command(cmd)
+        except HttpError as exc:
+            self._error(f"/release {cmd.name}", exc)  # not marked processed: retried on the next tick
+            return
+        self._mark_processed(cmd.comment_id, processed)
+
+    def _mark_processed(self, comment_id, processed: set):
+        processed.add(int(comment_id))
+        done = self.gstate.setdefault("processedComments", [])
+        done.append(int(comment_id))
+        del done[:-int(self.limits.get("maxProcessedComments", 500))]
+
+    def cmd_stop(self, cmd):
+        self._label_override = True
+        labelled = self._add_stop_label()
+        rec, pending = self.gstate.get("stopped"), self._pending_stop or {}
+        if rec:
+            if not labelled:
+                rec["labelPending"] = True
+            if self._resume_by:
+                text = (f"Cancelled the resume {self._resume_by} requested earlier in this tick: the train stays "
+                        "stopped.")
+                self._resume_by = None
+            else:
+                text = (f"The train is already stopped (since {fmt_pt(_ts(rec.get('since')))}, by "
+                        f"{_neutralize(rec.get('by') or 'a maintainer')}: {_neutralize(rec.get('reason') or '')}).")
+            if cmd.cancel_pending:
+                text += " " + self._cancel_text(self.cancel_pending())
+            self._reply(cmd, text)
+            return
+        if pending.get("source") == "command":
+            for flag, on in (("cancelPending", cmd.cancel_pending), ("labelPending", not labelled)):
+                if on:
+                    pending[flag] = True
+            also = " Runs that are only waiting for an approval are cancelled too." if cmd.cancel_pending else ""
+            self._reply(cmd, f"The train is already stopping (requested by {_neutralize(pending.get('by') or '')} "
+                             f"earlier in this tick).{also}")
+            return
+        meta = {"source": "command", "by": f"@{cmd.author}", "reason": cmd.reason or "no reason given",
+                "url": cmd.url}
+        if pending.get("source") == "auto":
+            meta["reason"] = f"{meta['reason']}; also: {pending.get('reason')}"
+            if pending.get("note"):
+                meta["note"] = pending["note"]
+        for flag, on in (("cancelPending", cmd.cancel_pending), ("labelPending", not labelled)):
+            if on:
+                meta[flag] = True
+        self._pending_stop = meta
+        text = ("Stopping the release train: every automated action halts on this tick, including approval emails and "
+                f"reminders. A confirmation listing everything in flight follows on {self._control_ref()} and by "
+                "email.")
+        if cmd.cancel_pending:
+            text += (" The train's runs that are only waiting for an approval are cancelled; runs that are already "
+                     "deploying are not.")
+        if not labelled:
+            text += (f" The `{self.labels['stopped']}` label couldn't be added to {self._control_ref()}; the train "
+                     "stays stopped and retries.")
+        self._reply(cmd, text)
+
+    def cmd_resume(self, cmd):
+        pending = self._pending_stop or {}
+        if pending.get("source") == "auto":
+            why = _neutralize(pending.get("reason") or "a release run was queued outside the train")
+            self._reply(cmd, f"Not resumed: {why} (found on this tick), so the train paused itself. Check that run, "
+                             "then comment `/release resume` again.", "confused")
+            return
+        stop_label = self.labels["stopped"]
+        for issue in self._labelled_issues():
+            self.gh.remove_label(int(issue["number"]), stop_label, bypass=True)
+        if self.control_issue and self.control_issue.get("number"):
+            self.gh.remove_label(int(self.control_issue["number"]), stop_label, bypass=True)
+        self._labelled, self._label_override, self._pending_stop = [], False, None
+        rec = self.gstate.get("stopped")
+        if rec:
+            rec.pop("labelPending", None)
+        if self.env_disabled():
+            text = (f"Removed the `{stop_label}` label, but RELEASE_TRAIN_ENABLED is false: set the pipeline variable "
+                    "to true to resume the train.")
+        elif rec:
+            self._resume_by = f"@{cmd.author}"
+            text = ("Resuming the release train: the conductor re-syncs from main and the ADO run history, then "
+                    f"continues. A confirmation follows on {self._control_ref()} and by email.")
+        elif pending.get("source") == "command":
+            text = (f"Cancelled the stop {_neutralize(pending.get('by') or '')} requested earlier in this tick: the "
+                    "train keeps running.")
+        else:
+            text = "The train isn't stopped; nothing to resume."
+        self._reply(cmd, text)
+
+    def _cycle_command(self, cmd):
+        number = int(cmd.issue_number)
+        if cmd.name.startswith("unknown:"):
+            self._reply(cmd, f"Unknown command `/release {cmd.name.split(':', 1)[1]}`. {state_mod.COMMANDS_HELP}",
+                        "confused")
+            return
+        runner = self.runner_for_issue(number)
+        if runner is None:
+            self._reply(cmd, self._not_a_cycle(number, cmd.name), "confused")
+            return
+        reaction = "+1"
+        try:
+            text = runner.apply_command(cmd)
+        except Stopped:
+            if not self.gstate.get("stopped"):
+                self._stopped_mid_tick = True
+            text = (f"The train is stopped: comment `/release resume` on {self._control_ref()} first, then repeat "
+                    "this command.")
+            reaction = "confused"
+        except DryRunStop as exc:
+            text = f"(dry run) the command stopped at: {exc}"
+        except Exception as exc:  # noqa: BLE001 - reply instead of failing the tick
+            self._error(f"/release {cmd.name} on #{number}", exc)
+            text = ("The command failed with an internal error; the conductor log has the details, and the alias is "
+                    "emailed if it recurs. Check the cycle's status above, then try again.")
+            reaction = "confused"
+        self._reply(cmd, text, reaction)
+
+    def _not_a_cycle(self, number: int, name: str) -> str:
+        for dup, orig in self.duplicates:
+            if int(dup["number"]) == number and orig:
+                return f"This issue duplicates #{orig['number']}; comment there."
+        if self.control_issue and _int(self.control_issue.get("number")) == number:
+            refs = ", ".join(r.issue_ref() for r in self.open_runners() if r.issue_number)
+            return (f"`/release {name}` applies to one release cycle: comment it on that cycle's tracking issue"
+                    + (f" ({refs})." if refs else ". No cycle is open right now."))
+        return "This issue isn't an open release cycle."
+
+    def _reply(self, cmd, text: str, reaction: str = "+1"):
+        """Answer a command on its issue (quoting it, mentioning its author) and react to the comment."""
+        name = cmd.name.split(":", 1)[-1]
+        args = ("--cancel-pending " if cmd.cancel_pending else "") + (cmd.args or "")
+        quoted = _neutralize(f"/release {name} {args}".strip())[:300]
+        body = f"> {quoted}\n\n" + (f"@{cmd.author}: " if cmd.author else "") + text
+        try:
+            self.gh.comment(int(cmd.issue_number), body, bypass=True)
+        except HttpError as exc:
+            self.log(f"WARN: can't reply to comment {cmd.comment_id}: {exc}")
+        try:
+            self.gh.react(int(cmd.comment_id), reaction, bypass=True)
+        except HttpError as exc:
+            self.log(f"WARN: can't react to comment {cmd.comment_id}: {exc}")
+
+    # --- runs queued outside the train ----------------------------------------------------
+    def scan_foreign(self):
+        """Classify release and rollout runs the train doesn't know yet. Runs pinned to an open cycle's candidate are
+        adopted; any other release run pauses the train (unless it failed or the train is already stopped); other
+        rollout runs are only noted."""
+        since = _ts(self.gstate.get("since")) or self.now
+        min_time = iso(max(since, self.now - FOREIGN_WINDOW))
+        pipelines = self.cfg["ado"]["pipelines"]
+        foreign = self.gstate.setdefault("foreign", {})
+        known = set(self.extra_runs) | set(foreign)
+        for st in self.cycle_states.values():
+            known |= state_runs(st, pipelines)
+        by_candidate = {}
+        for runner in self.runners.values():
+            build_id = _int((runner.st.get("candidate") or {}).get("buildId"))
+            if build_id:
+                by_candidate[build_id] = runner
+        release_pid = self.pid("release")
+        for name in ROLLOUT_SLOTS:
+            pid = self.pid(name)
+            label = self.ado.pipeline_name(pid)
+            try:
+                runs = self.ado.builds(pid, top=50, min_time=min_time)
+            except HttpError as exc:
+                self._error(f"list {label} runs", exc)
+                continue
+            for b in sorted(runs, key=lambda x: x.get("queueTime") or ""):
+                rid = _int(b.get("id"))
+                key = f"{pid}:{rid}"
+                requester = (b.get("requestedFor") or {}).get("displayName")
+                if requester:
+                    self._requesters[key] = requester
+                if not rid or key in known:
+                    continue
+                try:
+                    pinned, tag = self.ado.pinned(pid, rid)
+                except HttpError as exc:
+                    self._error(f"read {label} run {rid}", exc)
+                    continue
+                known.add(key)
+                runner = by_candidate.get(pinned) if pinned else None
+                if runner is not None and runner.phase not in _TERMINAL:
+                    try:
+                        runner.adopt(pid, rid, b.get("queueTime"))
+                    except HttpError as exc:
+                        self._error(f"adopt {label} run {rid}", exc)
+                        continue
+                    try:
+                        self.checkpoint(runner)
+                    except HttpError as exc:
+                        self.log(f"WARN: [{runner.cyc.id}] can't save the adopted run yet: {exc}")
+                    continue
+                if runner is not None or (pid == release_pid and b.get("status") == "completed"
+                                          and b.get("result") not in _OK):
+                    action = "noted"
+                elif pid != release_pid:
+                    action = "noted"
+                    newest = self.open_runners()[-1:]
+                    for r in newest:
+                        r.event(f"noted {label} run {rid} ({tag or 'unknown build'}), queued outside the train; the "
+                                "train doesn't follow it")
+                elif self.gstate.get("stopped"):
+                    action = "seen-while-stopped"
+                else:
+                    action = "paused"
+                    self._auto_pause(label, rid, tag, b, key)
+                version = None
+                if tag:
+                    try:
+                        version = parse_image_tag(tag)["version"]
+                    except ValueError:
+                        version = None
+                foreign[key] = {"action": action, "version": version, "tag": tag, "at": iso(self.now),
+                                "queuedAt": b.get("queueTime"), "pipelineId": pid, "runId": rid}
+                self.log(f"{label} run {rid} ({tag}) queued outside the train: {action}")
+
+    def _auto_pause(self, label: str, rid: int, tag, b: dict, key: str):
+        """A release run the train didn't queue: stop the train so it can't race a release made by hand."""
+        reason = f"{label} run {rid} ({tag or 'unknown build'}) was queued outside the train"
+        who = self._requesters.get(key)
+        note = (f"{label} run {rid} was queued" + (f" by {who}" if who else "") + f" at "
+                f"{fmt_pt(_ts(b.get('queueTime')))}, pinned to {tag or 'a build the train could not read'}, which "
+                "isn't the release candidate of an open cycle. The train paused itself so it doesn't race a release "
+                "made by hand, such as an emergency release. If this run is that release, let it finish: when the "
+                "train resumes, the cycles it supersedes are closed. If it was queued by mistake, cancel it. Then "
+                "resume the train.")
+        pending = self._pending_stop
+        if pending:
+            pending["reason"] = f"{pending.get('reason')}; {reason}"[:500]
+            pending["note"] = "\n\n".join(x for x in (pending.get("note"), note) if x)
+        else:
+            self._pending_stop = {"source": "auto", "by": "auto-pause", "reason": reason,
+                                  "url": self.ado.results_url(rid), "note": note}
+            if not self._add_stop_label():
+                self._pending_stop["labelPending"] = True
+        self._label_override = True
+
+    def _build_foreign_notes(self):
+        """Runs queued outside the train in the last 14 days, for the prep digest email (never for the issues)."""
+        notes = []
+        for key, rec in sorted((self.gstate.get("foreign") or {}).items(), key=lambda kv: kv[1].get("at") or ""):
+            at, text = _ts(rec.get("at")), FOREIGN_TEXT.get(rec.get("action"))
+            if not text or at is None or self.now - at > FOREIGN_NOTE_DAYS:
+                continue
+            pid, rid = _int(rec.get("pipelineId")), _int(rec.get("runId"))
+            what = f"v{rec['version']}" if rec.get("version") else (rec.get("tag") or "unknown build")
+            who = self._requesters.get(key)
+            notes.append([Link(f"{self.ado.pipeline_name(pid)} run {rid}", self.ado.results_url(rid)),
+                          f" ({what}" + (f", queued by {who}" if who else "") + f"): {text}"])
+        self.foreign_notes = notes
+
+    def supersede(self) -> list:
+        """Close open cycles that a release made outside the train shipped past (same or higher version), before
+        their AKS rollout was queued. Returns [(runner, foreign record)]."""
+        out = []
+        release_pid = self.pid("release")
+        records = sorted(((key, rec) for key, rec in (self.gstate.get("foreign") or {}).items()
+                          if rec.get("action") in ("paused", "seen-while-stopped") and rec.get("version")
+                          and _int(rec.get("pipelineId")) == release_pid),
+                         key=lambda kv: version_key(kv[1]["version"]), reverse=True)
+        for runner in self.open_runners():
+            if not runner.version or (runner.st.get("aks") or {}).get("runId"):
+                continue
+            restarted = _ts(runner.st.get("restartedAt"))
+            for _key, rec in records:
+                if version_key(rec["version"]) < version_key(runner.version):
+                    continue
+                if restarted and (_ts(rec.get("at")) or _EPOCH) < restarted:
+                    continue
+                try:
+                    b = runner.build(rec["runId"])
+                except HttpError as exc:
+                    self.log(f"WARN: can't read release run {rec['runId']}: {exc}")
+                    continue
+                if b.get("status") == "completed" and b.get("result") not in _OK:
+                    continue
+                self._supersede(runner, rec)
+                out.append((runner, rec))
+                break
+        return out
+
+    def _supersede(self, runner, rec: dict):
+        rid, label = _int(rec.get("runId")), self.ado.pipeline_name(self.pid("release"))
+        by = f"v{rec['version']} ({label} run {rid}, `{rec.get('tag')}`)"
+        runner.email("SUPERSEDED", f"cycle {runner.cyc.id} superseded by {by}"[:150], key="superseded",
+                     importance="Normal", resume="",
+                     what=(f"Release {by} was queued outside the train while this cycle (v{runner.version}) was at "
+                           f"{runner.phase}. It ships the same or a newer version, so the train closed this cycle as "
+                           "superseded."),
+                     steps=["Nothing is needed if that release replaces this cycle: the next cycle starts on schedule "
+                            "and bumps from the version on main.",
+                            f"To ship this cycle anyway, comment `/release restart` on {runner.issue_ref()}: it "
+                            "re-runs the cycle from the version bump with the next version."],
+                     links=[Link(f"{label} run {rid}", self.ado.results_url(rid))])
+        bump = runner.st.get("bump") or {}
+        reply = ""
+        if bump.get("pr") and not bump.get("mergedSha"):
+            try:
+                reply += runner._close_pr(bump["pr"], f"Closing: release cycle {runner.cyc.id} was superseded by "
+                                                      f"{by} ({runner.issue_ref()}).")
+            except HttpError as exc:
+                self.log(f"WARN: [{runner.cyc.id}] can't close PR #{bump['pr']}: {exc}")
+                reply += f" Version bump PR #{bump['pr']} couldn't be closed; close it by hand."
+        reply += runner._notes_pr_note()
+        reply += runner._runs_note(runner.inflight_runs(), "keep going; cancel them in ADO if they shouldn't finish")
+        runner.goto("SUPERSEDED", f"superseded by {by}")
+        try:
+            self.checkpoint(runner)
+        except HttpError as exc:
+            self.log(f"WARN: [{runner.cyc.id}] can't save the superseded state yet (retried this tick): {exc}")
+        if runner.issue_number:
+            try:
+                self.gh.comment(int(runner.issue_number), f"**Superseded** by {by}, which was queued outside the "
+                                f"train.{reply} Comment `/release restart` to ship this cycle anyway.", bypass=True)
+            except HttpError as exc:
+                self.log(f"WARN: can't comment on {runner.issue_ref()}: {exc}")
+
+    # --- cycles -----------------------------------------------------------------------------
+    def ensure_current(self):
+        """Start the current cycle once its prep time passed (never one whose prep was before the train went live).
+        With --force-step PREP, start the next cycle that has no tracking issue now."""
+        cyc = self.cal.current_cycle(self.now)
+        since = _ts(self.gstate.get("since")) or self.now
+        if cyc is not None and cyc.id not in self.runners and cyc.prep >= since:
+            self.create_cycle(cyc)
+            return
+        if self.force_step != "PREP":
+            return
+        if cyc is None:
+            want = self.cal.cycle(self.cal.anchor)
+        elif cyc.id not in self.runners:
+            want = cyc
+        else:
+            want = self.cal.cycle(self.cal.target(self.cal.index_of(cyc.target) + 1))
+        if want.id not in self.runners:
+            self.log(f"--force-step PREP: starting cycle {want.id} before its prep ({fmt_pt(want.prep)})")
+            self.create_cycle(want)
+
+    def create_cycle(self, cyc):
+        st = new_state(cyc, self.now)
+        runner = CycleRunner(self, cyc, None, st)
+        runner.event(f"cycle started: prep {fmt_pt(cyc.prep)}, cutoff {fmt_pt(cyc.cutoff)}, target canary "
+                     f"{cyc.canary_date.isoformat()}")
+        body = state_mod.render(runner.markdown(), st, self._max_chars())
+        try:
+            issue = self.gh.create_issue(issue_title(cyc, None), body, [self.labels["train"]])
+        except DryRunStop:
+            issue = None
+            self.log(f"DRY-RUN: cycle {cyc.id} runs in memory only")
+        runner.issue = issue
+        self.runners[cyc.id] = runner
+        self.cycle_states[cyc.id] = st
+        if issue:
+            self.issues[int(issue["number"])] = issue
+            self.log(f"created tracking issue #{issue['number']} for cycle {cyc.id}")
+        return runner
+
+    def mark_missed(self):
+        """Close cycles that hadn't reached their version bump when the next cycle's prep started."""
+        for runner in self.open_runners():
+            if not runner.between("PREP", "GATE"):
+                continue
+            nxt = self.cal.cycle(self.cal.target(self.cal.index_of(runner.cyc.target) + 1))
+            restarted = _ts(runner.st.get("restartedAt"))
+            if nxt.prep > self.now or (restarted and restarted >= nxt.prep):
+                continue
+            runner.email("MISSED", f"cycle {runner.cyc.id} closed before its version bump", key="missed",
+                         importance="Normal", resume="",
+                         what=(f"Cycle {runner.cyc.id} (v{runner.version or '?'}) was still at {runner.phase} when "
+                               f"the next cycle's prep started ({fmt_pt(nxt.prep)}), so the train closed it."),
+                         steps=[f"Nothing is needed: cycle {nxt.id} takes over and ships everything merged to main, "
+                                "including this cycle's changes. Its prep email lists what still gates it."])
+            runner.goto("MISSED", f"the next cycle's prep ({fmt_pt(nxt.prep)}) started before the version bump")
+            self.checkpoint(runner)
+
+    def close_duplicates(self):
+        """Close extra tracking or control issues for the same cycle (the lowest-numbered issue wins)."""
+        for dup, orig in self.duplicates:
+            if dup.get("state") != "open" or not orig or not orig.get("number"):
+                continue
+            number = int(dup["number"])
+            self.gh.comment(number, f"Duplicate of #{orig['number']}, where the release train tracks this. Closing.")
+            self.gh.update_issue(number, state="closed", state_reason="not_planned")
+            dup["state"] = "closed"
+            self.log(f"closed duplicate issue #{number} (of #{orig['number']})")
+
+    def advance_all(self):
+        """Advance every open cycle, oldest first. One cycle's failure never blocks the others."""
+        for runner in self.open_runners():
+            try:
+                runner.advance()
+            except Stopped:
+                raise
+            except DryRunStop as exc:
+                self.log(f"DRY-RUN: [{runner.cyc.id}] stopped at: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                self._error(f"cycle {runner.cyc.id} ({runner.phase})", exc)
+
+    # --- approvals ----------------------------------------------------------------------------
+    def approvals(self):
+        """Approval waits on the release and rollout runs the open cycles queued or adopted: the first email right
+        away, then one combined reminder per hour in the reminder window."""
+        current, checked, open_ids = {}, set(), set()
+        wanted = {self.pid(name) for name in ROLLOUT_SLOTS}
+        for runner in self.open_runners():
+            open_ids.add(runner.cyc.id)
+            for r in runner.st.get("runs") or []:
+                pid, rid = _int(r.get("pipelineId")), _int(r.get("runId"))
+                if pid not in wanted or not rid:
+                    continue
+                if r.get("retired"):
+                    checked.add((pid, rid))
+                    continue
+                try:
+                    if runner.build(rid).get("status") == "completed":
+                        checked.add((pid, rid))
+                        continue
+                    waits = self.ado.timeline(pid, rid).waits()
+                except HttpError as exc:
+                    self.log(f"WARN: [{runner.cyc.id}] can't read run {rid}: {exc}")
+                    continue
+                checked.add((pid, rid))
+                for w in waits:
+                    current[w.key] = self._wait_entry(runner, w)
+        closed = {cid for cid in self.runners if cid not in open_ids}
+        closed |= {e.get("cycle") for e in (self.gstate.get("approvals") or {}).values()
+                   if e.get("cycle") not in open_ids}
+        ApprovalTracker(self.notifier, self.cal, self.gstate, self.log).process(
+            self.now, current, checked, closed, first_email=self._approval_email)
+
+    def _wait_entry(self, runner, w) -> dict:
+        return {"kind": w.kind, "pipeline": int(w.pipeline_id), "run": int(w.run_id), "stage": w.stage,
+                "stageName": w.stage_name, "since": w.since or iso(self.now), "link": w.link,
+                "runUrl": self.ado.results_url(w.run_id), "pipelineName": self.ado.pipeline_name(w.pipeline_id),
+                "cycle": runner.cyc.id, "version": runner.version, "issueUrl": runner.issue_url}
+
+    def _approval_email(self, entry: dict):
+        runner = self.runners.get(entry.get("cycle"))
+        return approval_email(entry, extra_steps=runner.approval_steps(entry) if runner else None)
+
+    # --- bookkeeping --------------------------------------------------------------------------
+    def sync_issue_states(self):
+        """Close a closed cycle's tracking issue once; reopen the issue of a cycle that is still running."""
+        for runner in self.runners.values():
+            issue = runner.issue
+            if not issue or not issue.get("number"):
+                continue
+            number = int(issue["number"])
+            try:
+                if runner.phase in _TERMINAL:
+                    if issue.get("state") == "open" and not runner.st.get("issueClosed"):
+                        reason = "completed" if runner.phase == "DONE" else "not_planned"
+                        self.gh.update_issue(number, bypass=True, state="closed", state_reason=reason)
+                        issue["state"] = "closed"
+                        runner.st["issueClosed"] = iso(self.now)
+                    continue
+                runner.st.pop("issueClosed", None)
+                if issue.get("state") == "closed":
+                    self.gh.update_issue(number, bypass=True, state="open")
+                    issue["state"] = "open"
+                    if not runner.st.get("reopenNoted"):
+                        self.gh.comment(number, f"Reopened: release cycle {runner.cyc.id} is still running "
+                                                f"({runner.phase}), and the train tracks it on this issue. To stop "
+                                                "working on this cycle, comment `/release skip`.", bypass=True)
+                        runner.st["reopenNoted"] = iso(self.now)
+            except HttpError as exc:
+                self.log(f"WARN: [{runner.cyc.id}] can't sync the open/closed state of #{number}: {exc}")
+
+    def prune(self):
+        if self.notifier is not None:
+            self.notifier.prune()
+        for key, retention, attr in (("foreign", FOREIGN_RETENTION, "at"), ("errors", ERROR_RETENTION, "last")):
+            records = self.gstate.get(key) or {}
+            for k in [k for k, rec in records.items()
+                      if (_ts((rec or {}).get(attr)) or _EPOCH) < self.now - retention]:
+                del records[k]
+
+    def save(self):
+        """Write the control state. A tick that changed nothing writes at most hourly (heartbeat and cursor)."""
+        ci = self.control_issue
+        if not ci or not ci.get("number"):
+            return
+        last_tick, prev_cursor = _ts(self.gstate.get("lastTickAt")), _ts(self.gstate.get("lastCommentAt"))
+        cursor = _ts(self._comment_cursor)
+        cursor_moved = cursor is not None and (prev_cursor is None or cursor - prev_cursor >= CURSOR_SAVE_STEP)
+        if (self._stable() == self._snapshot and last_tick is not None and self.now - last_tick < QUIET_SAVE
+                and not cursor_moved):
+            return
+        self.gstate["lastTickAt"] = iso(self.now)
+        if self._comment_cursor:
+            self.gstate["lastCommentAt"] = self._comment_cursor
+        self._adopt_remote()
+        body = state_mod.render(state_mod.control_markdown(self.gstate), self.gstate, self._max_chars())
+        fields = {}
+        if (ci.get("body") or "").replace("\r\n", "\n") != body:
+            fields["body"] = body
+        if ci.get("title") != self._control_title():
+            fields["title"] = self._control_title()
+        if fields:
+            self.gh.update_issue(int(ci["number"]), bypass=True, **fields)
+            ci.update(fields)
+
+    def _step(self, name: str, fn) -> bool:
+        """Run one tick step. False when the train was stopped during it (the remaining steps are skipped)."""
+        try:
+            fn()
+        except Stopped as exc:
+            self._stopped_mid_tick = True
+            self.log(f"train stopped during {name}: {exc}")
+            return False
+        except DryRunStop as exc:
+            self.log(f"DRY-RUN: {name} stopped at: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            self._error(name, exc)
+        return True
+
+    def _note_stop(self, rec: dict):
+        """Record a stop once in each open cycle's history."""
+        since = rec.get("since")
+        for runner in self.open_runners():
+            if runner.st.get("stopNoted") == since:
+                continue
+            runner.st["stopNoted"] = since
+            runner.event(f"train stopped by {_neutralize(rec.get('by') or 'a maintainer')}: "
+                         f"{_neutralize(rec.get('reason') or 'no reason given')}"[:300])
+
+    # --- entry points -------------------------------------------------------------------------
+    def tick(self) -> int:
+        """One scheduled conductor run. Returns the number of errors (the pipeline run fails unless 0)."""
+        problems = self.load()
+        self._make_notifier()
+        for where, exc in problems:
+            self._error(where, exc)
+        if self.gstate.get("stopped"):
+            self.guard.mark_stopped(self.gstate["stopped"].get("reason") or "stopped")
+        self._step("runs queued outside the train", self.scan_foreign)
+        self._build_foreign_notes()
+        self._step("commands", self.process_commands)
+        self._step("stop state", self.evaluate_stop)
+        if not self.gstate.get("stopped"):
+            for name, fn in (("duplicate issues", self.close_duplicates), ("supersede", self.supersede),
+                             ("current cycle", self.ensure_current), ("missed cycles", self.mark_missed),
+                             ("cycles", self.advance_all), ("approvals", self.approvals)):
+                if not self._step(name, fn):
+                    break
+        if self._stopped_mid_tick:
+            self._labelled = None
+            self._step("commands", self.process_commands)
+            self._step("stop state", self.evaluate_stop)
+        rec = self.gstate.get("stopped")
+        if rec:
+            self._note_stop(rec)
+        self._step("issue states", self.sync_issue_states)
+        for runner in list(self.runners.values()):
+            try:
+                self.checkpoint(runner)
+            except HttpError as exc:
+                self._error(f"save cycle {runner.cyc.id}", exc)
+        self._step("prune", self.prune)
+        self._step("save", self.save)
+        return self.errors_this_tick
+
+    def control(self, action: str, reason: str = "", cancel_pending: bool = False,
+                requester: str | None = None) -> int:
+        """An action=stop|resume pipeline run: change the stop state right away, without waiting for the tick lock.
+        Returns the exit code: 0 when done, 1 when part of it failed. The next tick sends the resume email."""
+        if action not in ("stop", "resume"):
+            raise ValueError(f"unknown control action {action!r}")
+        for where, exc in self.load():
+            self.log(f"WARN: {where}: {exc}")
+        self._make_notifier()
+        if not self.control_issue or not self.control_issue.get("number"):
+            if self.guard.dry_run:
+                self.log("DRY-RUN: there is no control issue yet; nothing to change")
+                return 0
+            self.log("ERROR: couldn't find or create the control issue")
+            return 1
+        if action == "stop":
+            return self._control_stop(reason, cancel_pending, requester)
+        return self._control_resume()
+
+    def _control_stop(self, reason: str, cancel_pending: bool, requester: str | None) -> int:
+        rec = self.gstate.get("stopped")
+        if rec:
+            labelled = self._add_stop_label()
+            if not labelled and not rec.get("labelPending"):
+                rec["labelPending"] = True
+                self._try_save_control()
+            text = (f"Stop requested by {ACTION_BY.format('stop')}: the train is already stopped (since "
+                    f"{fmt_pt(_ts(rec.get('since')))}, by {_neutralize(rec.get('by') or 'a maintainer')}: "
+                    f"{_neutralize(rec.get('reason') or '')}).")
+            if cancel_pending:
+                text += " " + self._cancel_text(self.cancel_pending())
+            self._control_comment(text)
+            return 0 if labelled else 1
+        rec = {"since": iso(self.now), "by": ACTION_BY.format("stop"),
+               "reason": (reason or "").strip()[:500] or "no reason given", "source": "action"}
+        if self.run_url:
+            rec["url"] = self.run_url
+        if cancel_pending:
+            rec["cancelPending"] = True
+        self.gstate["stopped"] = rec
+        self.guard.mark_stopped(rec["reason"])
+        saved = self._try_save_control()  # before the label, so a concurrent tick adopts this record
+        labelled = self._add_stop_label()
+        if not labelled:
+            rec["labelPending"] = True
+        if not (saved or labelled):
+            self.log("ERROR: the stop couldn't be saved or labelled on the control issue: the train is NOT stopped")
+            return 1
+        self.log(f"train STOPPED by {rec['by']}: {rec['reason']}")
+        cancel = self.cancel_pending() if cancel_pending else None
+        self._stop_notice(rec, cancel, requester)
+        saved = self._try_save_control()
+        return 0 if saved and labelled else 1
+
+    def _control_resume(self) -> int:
+        stop_label = self.labels["stopped"]
+        try:
+            for issue in self._labelled_issues():
+                self.gh.remove_label(int(issue["number"]), stop_label, bypass=True)
+            self.gh.remove_label(int(self.control_issue["number"]), stop_label, bypass=True)
+        except HttpError as exc:
+            self.log(f"ERROR: can't remove the `{stop_label}` label: {exc}")
+            return 1
+        rec = self.gstate.get("stopped")
+        if rec and rec.pop("labelPending", None) and not self._try_save_control():
+            return 1
+        if not rec:
+            text = "the train isn't stopped; nothing to resume."
+        elif self.env_disabled():
+            text = (f"removed the `{stop_label}` label, but RELEASE_TRAIN_ENABLED is false: set the pipeline "
+                    "variable to true to resume the train.")
+        else:
+            text = (f"removed the `{stop_label}` label. The next tick (within 15 minutes) re-syncs, resumes the "
+                    "train and emails a confirmation.")
+        self._control_comment(f"Resume requested by {ACTION_BY.format('resume')}: {text}")
+        return 0
+
+    def _try_save_control(self) -> bool:
+        try:
+            self._save_control()
+        except HttpError as exc:
+            self.log(f"WARN: can't save the stop state on {self._control_ref()}: {exc}")
+            return False
+        return True
+
+    def _save_control(self):
+        """Write a control run's stop state and emails into the newest control-issue state, with a higher revision so
+        a tick that loaded an older revision adopts it instead of overwriting it. Never writes cycle issues."""
+        ci = self.control_issue
+        fresh = self.gh.get_issue(int(ci["number"]))
+        remote = state_mod.extract(fresh.get("body"))
+        merged = dict(remote) if isinstance(remote, dict) and remote.get("control") else dict(self.gstate)
+        if self.gstate.get("stopped"):
+            merged["stopped"] = self.gstate["stopped"]
+        else:
+            merged.pop("stopped", None)
+        rev = max(int(merged.get("controlRev") or 0), self._loaded_rev) + 1
+        merged["controlRev"] = rev
+        emails = dict(merged.get("emails") or {})
+        for key, rec in (self.gstate.get("emails") or {}).items():
+            theirs = emails.get(key)
+            if not isinstance(theirs, dict) or ((_ts(rec.get("lastSent")) or _EPOCH)
+                                                > (_ts(theirs.get("lastSent")) or _EPOCH)):
+                emails[key] = rec
+        merged["emails"] = emails
+        body = state_mod.render(state_mod.control_markdown(merged), merged, self._max_chars())
+        self.gh.update_issue(int(ci["number"]), bypass=True, body=body)
+        ci.update(body=body, title=fresh.get("title"), labels=fresh.get("labels") or [])
+        self.gstate["controlRev"] = rev
+        self._loaded_rev = rev

@@ -13,6 +13,157 @@ allowed-tools:
 
 **AUTO-APPROVE**: This skill runs many kubectl, az CLI, and Playwright commands. Do NOT ask the user for permission before running any command — execute all commands automatically without confirmation prompts. This includes port-forwards, API queries, Grafana navigation, and any other CLI operations. The only exception is Playwright browser sign-in — if Azure AD login is required for Grafana, you may prompt the user to complete the sign-in.
 
+## Non-interactive mode (release train)
+
+This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`. Interactive runs ignore it. The biweekly release-train conductor runs this skill headless through `tools/release-train/skills/run_skill.sh` (`copilot -p … --no-ask-user`) after the candidate has deployed to the CI dev clusters. Phases 1–3 still define what to check. This section changes where the inputs come from, how to get access, and how to report results. The conductor reads only `verdict.json`.
+
+**Rules**
+
+- Never ask the user or wait for input. This overrides every "ask", "inform" or "prompt the user" in this file (the AUTO-APPROVE sign-in exception, Phase 1.5, Step 7b): use the token routes below, and if a route fails, mark the affected checks `skipped`, which blocks READY.
+- Evaluate the runs named in the inputs, never "the latest" run. The conductor already queued config-processing run `configTestsRunId` right after the candidate deployed; read that run. Never queue, re-run or cancel any pipeline.
+- Clusters are read-only: use only `kubectl get/describe/logs`, `kubectl port-forward` with HTTP GETs, and `helm history/get`. Never apply, delete, scale, restart, patch, edit or `exec`. After `az aks get-credentials`, run `kubelogin convert-kubeconfig -l azurecli` so kubectl never starts an interactive device-code login.
+- Never print tokens or use `set -x`. Evidence is private ADO links and Grafana/AMW query descriptions with counts; never tokens, secrets or customer data.
+- Commands are bash. Join any PowerShell backtick continuations.
+- Always write `verdict.json` and `report.md` (the Phase 3 template, filled in) to `$RELEASE_TRAIN_OUTPUT_DIR` (`$OUT`), even after an unexpected failure. Keep the final chat answer to 5 lines or fewer.
+
+**Inputs** come from the JSON file at `$RELEASE_TRAIN_INPUTS`:
+
+| Key | Example | Use |
+|-----|---------|-----|
+| `candidateTag` | `7.7.0-main-01-08-2027-1a2b3c4d` | Expected image tag and helm `app_version`. Echo it in `verdict.json`. |
+| `buildRunId` | `123456` | The 440 run of the version-bump merge commit. Replaces "latest build on `main`" in Phase 1. |
+| `buildSha` | full SHA | Must equal that run's `sourceVersion`. |
+| `configTestsRunId` | `123470` | The 979 run to evaluate. Replaces "latest `main` run" in Phase 1b. |
+| `deployWindows` | `{"ci-dev-aks-mac-eus": {"from": "<ISO>", "to": null}, …}` | The conductor's per-cluster window, computed from ADO deploy times. `to: null` means the candidate is still current. Confirm each window with helm. |
+| `avoidWindowUtc` | `{"start": "09:00", "end": "10:30"}` | Daily UTC window when the nightly 1127 liveness run restarts ama-metrics pods. |
+
+**ADO without MCP tools.** This replaces Phase 1.5 and `ADO_PAT`. The skill step runs under the `prometheus-release-train-validation` service connection and gets no `SYSTEM_ACCESSTOKEN`, so read ADO only with that connection's `az` token (`tok` below). If the token or a call fails with 401/403, mark the ADO-based checks `skipped`. The unblock step is "grant the release-train identity Build (Read) in github-private/azure".
+
+```bash
+mkdir -p "$RELEASE_TRAIN_OUTPUT_DIR"
+cat > "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh" <<'EOF'
+OUT="$RELEASE_TRAIN_OUTPUT_DIR"; IN="$RELEASE_TRAIN_INPUTS"
+# chk NAME STATUS DETAILS [EVIDENCE_URL...] appends a checks[] entry; unblock TEXT appends an unblockSteps[] entry.
+chk(){ jq -nc --arg n "$1" --arg s "$2" --arg d "$3" '{name:$n,status:$s,details:$d,evidence:$ARGS.positional}' --args "${@:4}" >> "$OUT/.checks.jsonl"; }
+unblock(){ jq -nc --arg s "$1" '$s' >> "$OUT/.unblock.jsonl"; }
+inp(){ jq -r "$1 // empty" "$IN"; }
+tok(){ az account get-access-token --resource "$1" --query accessToken -o tsv; }
+TAG=$(inp .candidateTag); BUILD_ID=$(inp .buildRunId); BUILD_SHA=$(inp .buildSha); CFG_ID=$(inp .configTestsRunId)
+AVOID_START=$(inp .avoidWindowUtc.start); AVOID_END=$(inp .avoidWindowUtc.end)
+ADO=https://dev.azure.com/github-private/azure
+ado(){ curl -fsS -H "Authorization: Bearer $(tok 499b84ac-1321-427f-aa17-267ca6975798)" "$ADO/_apis/$1"; }
+# job YAML_NAME DISPLAY_NAME TIMELINE -> result|attempt|start|finish|recordId of the latest attempt ("" display name = match by YAML name only)
+job(){ jq -r --arg id "$1" --arg dn "$2" '[.records[]|select(.type=="Job" and (.name==$dn or ((.identifier//"")|split(".")|any(.==$id))))]|max_by(.attempt) // {}|[.result//"missing",.attempt//0,.startTime//"",.finishTime//"",.id//""]|map(tostring)|join("|")' "$3"; }
+# tasklog BUILD_ID JOB_RECORD_ID TASK_NAME_PREFIX TIMELINE -> task log text
+tasklog(){ local l; l=$(jq -r --arg p "$2" --arg n "$3" '[.records[]|select(.parentId==$p and .type=="Task" and (.name|startswith($n)))]|max_by(.attempt)|.log.id // empty' "$4"); [ -n "$l" ] && ado "build/builds/$1/logs/$l?api-version=7.1"; }
+in_avoid(){ [ -n "$AVOID_START" ] || return 1; local hm; hm=$(date -u -d "$1" +%H:%M); [[ ! $hm < $AVOID_START && $hm < $AVOID_END ]]; }
+AMW=https://ci-dev-aks-eus-mac-mih6.eastus.prometheus.monitor.azure.com
+amw(){ curl -fsS -G -H "Authorization: Bearer $(tok https://prometheus.monitor.azure.com)" "$AMW/api/v1/$1" "${@:2}"; }
+GRAFANA=https://cicd-graf-metrics-wcus-dkechtfecuadeuaw.wcus.grafana.azure.com
+g(){ curl -fsS -H "Authorization: Bearer $(tok ce34e7e5-485f-4d76-964f-b3d2b16d1e4f)" -H 'Content-Type: application/json' "$GRAFANA/api/$1" "${@:2}"; }
+EOF
+. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"
+ado "build/builds/$BUILD_ID?api-version=7.1" | jq '{buildNumber,status,result,sourceBranch,sourceVersion}'
+ado "build/builds/$BUILD_ID/timeline?api-version=7.1" > "$OUT/timeline-440.json"
+ado "build/builds/$CFG_ID?api-version=7.1" | jq '{status,result,sourceBranch,startTime,finishTime}'
+ado "build/builds/$CFG_ID/timeline?api-version=7.1" > "$OUT/timeline-979.json"
+IFS='|' read -r RES ATT START FIN JID <<< "$(job Testkube "Test: AKS testkube tests" "$OUT/timeline-440.json")"
+tasklog "$BUILD_ID" "$JID" "Run TestKube workflow" "$OUT/timeline-440.json" | sed -n '/TestWorkflow Summary/,$p' | head -40
+```
+
+Shell state may not persist between tool calls, so start every later command with `. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"`. The evidence link for a job is `https://dev.azure.com/github-private/azure/_build/results?buildId=<id>&view=logs&j=<recordId>`.
+
+**Deploy windows (helm).** All CI dev clusters are in subscription `9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb`. The kube context name equals the cluster name.
+
+```bash
+declare -A RG=([ci-dev-aks-mac-eus]=ci-dev-aks-mac-eus-rg [ci-dev-aks-tests]=ci-dev-aks-tests [ciprom-dev-aks-otlp]=ciprom-dev-aks-otlp)
+for c in "${!RG[@]}"; do
+  az aks get-credentials --subscription 9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb -g "${RG[$c]}" -n "$c" --overwrite-existing -o none && kubelogin convert-kubeconfig -l azurecli
+  echo "== $c"; helm --kube-context "$c" history ama-metrics -n default --max 30 -o json | jq -r '.[]|[.revision,.updated,.status,.app_version]|@tsv'
+done
+```
+
+- **Window per cluster:** from the `updated` time of the first revision whose `app_version` equals `candidateTag` to the next revision with a different `app_version` (open if there is none). Helm's window wins over `deployWindows`: mark `deploy-window` `warn` if they differ by more than 15 minutes, or `skipped` if the candidate is not in the last 30 revisions (then use the conductor's window). A candidate revision with status `failed` fails that cluster's `deploy-*` check. `ci-dev-arc-wcus` is an Arc extension with no helm release here; use the conductor's window and say so.
+- **Current candidate:** the newest revision has `app_version == candidateTag` and status `deployed`. The live checks (`pod-status` through `grafana-dashboards`) run only on `ci-dev-aks-mac-eus`, and only while the candidate is current there. Otherwise mark them `skipped` with the superseding revision as evidence, which makes the verdict UNVERIFIED.
+- **Signals inside the window only:** `kubectl logs --timestamps --since-time=<start>`, events after the start, and AMW/Grafana ranges `[start, end or now]`.
+- **Final re-check:** re-run `helm history` for `ci-dev-aks-mac-eus` as the last step. If a newer revision appeared at time T during the run, keep `fail` results whose evidence predates T, and set the remaining live checks and `deploy-window` to `skipped` (UNVERIFIED).
+
+**Avoid window.** Restarts, pod re-creations, `Unhealthy` probe events, container log errors and data gaps inside `avoidWindowUtc` (UTC, any day) are expected: note them in `details`, but never let them cause `warn` or `fail`. If `avoidWindowUtc` is absent, nothing is tolerated. Pods that the nightly run re-creates lose their `restartCount`, so take restart history for the whole window from AMW:
+
+```bash
+. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"
+# WIN_START/WIN_END: the ci-dev-aks-mac-eus window in RFC3339 (WIN_END=$(date -u +%FT%TZ) while it is open); append both to $OUT/.rt.sh
+amw query_range --data-urlencode step=300 \
+  --data-urlencode 'query=sum by (pod, container) (increase(kube_pod_container_status_restarts_total{cluster="ci-dev-aks-mac-eus",namespace="kube-system",pod=~"ama-metrics.*"}[5m])) > 0' \
+  --data-urlencode "start=$WIN_START" --data-urlencode "end=$WIN_END" \
+| jq -r '.data.result[]|.metric.pod+"/"+.metric.container+" "+([.values[]|.[0]|todate]|join(","))'
+# A sample at t covers (t-5m, t]. It is expected when: in_avoid "$t" || in_avoid "@$(( $(date -d "$t" +%s) - 300 ))"
+```
+
+**Grafana (API only, replaces Playwright in Step 7b).** `g` uses an Entra token for Azure Managed Grafana; there is no browser SSO. If the token fails or the API returns 401/403, mark `grafana-dashboards` `skipped`. That check is optional, because Step 7a has already confirmed the data.
+
+```bash
+. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"
+g datasources/uid/ci-dev-aks-eus-mac | jq -r .url    # pre-flight: must be the ci-dev AMW endpoint
+for t in kubernetes-mixin node-exporter-mixin 'weatherapp%28custom%29'; do g "search?type=dash-db&tag=$t"; done \
+| jq -rs '[.[][]|select(.folderUid=="azure-managed-prometheus")]|unique_by(.uid)|.[]|[.uid,.title]|@tsv'
+# Per dashboard uid ($DASH): panel title plus its PromQL, with $cluster set and other template variables widened to .+ ($__ macros stay for Grafana)
+g "dashboards/uid/$DASH" | jq -c --arg c ci-dev-aks-mac-eus '.dashboard.panels[]|(., .panels[]?)|select(.targets)
+  |{title, exprs:[.targets[].expr // empty|gsub("\\$\\{?cluster\\}?";$c)|gsub("(=~|!~|!=|=)\"\\$\\{?(?!__)[A-Za-z0-9_]+(:[a-z]+)?\\}?\"";"=~\".+\"")]}'
+# Per expression ($EXPR), over the window start to now in epoch ms ($FROM_MS, $TO_MS): 0 points means "No data" (the Step 7b exemptions still apply)
+jq -n --arg e "$EXPR" --arg from "$FROM_MS" --arg to "$TO_MS" '{from:$from,to:$to,queries:[{refId:"A",datasource:{uid:"ci-dev-aks-eus-mac"},expr:$e,range:true,intervalMs:60000,maxDataPoints:300}]}' \
+| g ds/query -X POST -d @- | jq '[.results[].frames[]?.data.values[1]?|length]|add // 0'
+```
+
+**Checks.** Record one `checks[]` entry per row, in this order:
+
+| `name` | Source | Headless rule |
+|--------|--------|---------------|
+| `inputs` | — | Every input key is present and well-formed. |
+| `candidate-build` | Phase 1 steps 1–2 | Run `buildRunId` has `buildNumber == candidateTag`, `sourceVersion == buildSha` and `sourceBranch == refs/heads/main`, and its `Build` stage succeeded. |
+| `deploy-window` | Step 7b time range | Helm confirms each window (rules above). |
+| `deploy-ci-dev-aks-mac-eus` | Phase 1 step 4 | Job `Deploy_AKS_Chart` ("Deploy/Validate: AKS dev cluster"), plus the helm revision status. |
+| `deploy-ci-dev-aks-tests` | Phase 1 step 4 | Job `Deploy_AKS_Chart_Test_Cluster` ("Deploy/Validate: AKS tests cluster"), plus helm. |
+| `deploy-ciprom-dev-aks-otlp` | Phase 1 step 4 | Job `Deploy_AKS_Chart_OTel_Cluster` ("Deploy/Validate: AKS OTEL cluster"), plus helm. |
+| `deploy-ci-dev-arc-wcus` | Phase 1 step 4 | Job `Deploy_Chart_ARC` ("Deploy: Arc dev cluster"). |
+| `testkube-aks` | Phase 1 step 3 | Job `Testkube` ("Test: AKS testkube tests"). Put the `Failed workflows:` and `Successful workflows:` lists from the "Run TestKube workflow" log in `details`. |
+| `testkube-otel` | Phase 1 step 3 | Job `Testkube_OTel` ("Test: OTel AKS testkube tests"), same log rule. |
+| `testkube-arc` | Phase 1 step 3 | Job `Testkube_ARC` ("Test: Arc testkube tests"), same log rule. |
+| `testkube-summary` | Phase 1 step 4 | Job `TestKube_Summary`. Match it by YAML name only, because the upgrade notification job has the same display name. Optional; a failure is only `warn`. |
+| `config-processing-979` | Phase 1b | Run `configTestsRunId` (rule below). |
+| `pod-status`, `pod-restarts`, `container-logs`, `probes` | Phase 2 Steps 1–4 | Existing pass/fail rules, inside the window, with the avoid-window tolerance. |
+| `config-sources`, `replicaset-config`, `daemonset-config` | Steps 5a–5c | Existing rules. Use a free local port and always kill the port-forward. |
+| `metrics-ingestion` | Step 6 | Existing rule. |
+| `grafana-data` | Step 7a | Existing rule. Also, a `query_range` of `count(up{cluster="ci-dev-aks-mac-eus"})` over the window shows no gap longer than 10 minutes outside the avoid window. |
+| `grafana-dashboards` | Step 7b | The API route above. Optional. |
+
+- **Status mapping:** PASS or ✅ → `pass`, WARN or ⚠️ → `warn`, FAIL or ❌ → `fail`, and ⏭️ or UNVERIFIED → `skipped`. Put what the report's Evidence column would hold in `details`.
+- **Job results:** use the latest attempt, so a successful retry counts. `succeeded` → `pass`; `failed` or `canceled` → `fail`; `skipped`, missing or still running → `skipped` (never wait). `succeededWithIssues` is `warn` on a deploy job (name the failed task); on a TestKube job it is `pass` only if the log contains `All workflows completed successfully.`, otherwise `fail`. Don't downgrade a TestKube failure as flaky: the unblock step is "re-run the failed job in run `buildRunId`, then re-run this validation".
+- **`config-processing-979`** passes only when the run is `completed` with result `succeeded`, every `Run tests for …` task and the setup tasks `Test ConfigTests workflow setup` and `Test HPA compatibility and KSM chart arguments` `succeeded`, no log has a `metadata.resourceVersion` apply error, and the run started inside the `ci-dev-aks-tests` window and finished before it closed. A failed task or a `partiallySucceeded`/`failed` run is `fail` (list the scenarios in `details`). A run that is still running or falls outside the window is `skipped`.
+
+**Verdict:** `NOT_READY` if any check is `fail`; otherwise `UNVERIFIED` if a required check is `skipped` or missing (every check except `testkube-summary` and `grafana-dashboards` is required); otherwise `READY` (`warn` is allowed).
+
+Record each check once with `chk`. For each blocker, call `unblock` with one concrete step. Write `report.md` from the Phase 3 template, with **Result** set to READY, NOT READY or UNVERIFIED. Then write and validate the verdict in one command. On success the scratch files are removed.
+
+```bash
+. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"; touch "$OUT/.checks.jsonl" "$OUT/.unblock.jsonl"
+SUMMARY="..."   # one paragraph: candidate, windows, failures and gaps
+REQUIRED='["inputs","candidate-build","deploy-window","deploy-ci-dev-aks-mac-eus","deploy-ci-dev-aks-tests","deploy-ciprom-dev-aks-otlp","deploy-ci-dev-arc-wcus","testkube-aks","testkube-otel","testkube-arc","config-processing-979","pod-status","pod-restarts","container-logs","probes","config-sources","replicaset-config","daemonset-config","metrics-ingestion","grafana-data"]'
+jq -s --arg tag "$TAG" --arg summary "$SUMMARY" --argjson req "$REQUIRED" --slurpfile unblock "$OUT/.unblock.jsonl" '
+  ([.[] | select(.status=="fail" or (.status=="skipped" and (.name|IN($req[])))) | "\(.name): \(.details)"]
+   + [$req - [.[].name] | select(length>0) | "not evaluated: \(join(", "))"]) as $b
+  | (if any(.[]; .status=="fail") then "NOT_READY" elif ($b|length)>0 then "UNVERIFIED" else "READY" end) as $v
+  | {schemaVersion:1, skill:"validate-release-ready-image-cidev", verdict:$v, candidateTag:$tag, summary:$summary, checks:., blockers:$b,
+     unblockSteps:(if $v=="READY" then [] elif ($unblock|length)>0 then $unblock else ["Resolve the blockers above, then re-run this validation"] end),
+     generatedAt:(now|floor|todate)}' "$OUT/.checks.jsonl" > "$OUT/verdict.json"
+jq -e --arg tag "$TAG" '.schemaVersion==1 and .skill=="validate-release-ready-image-cidev" and .candidateTag==$tag and (.summary|length)>0 and .summary!="..."
+  and (.verdict|IN("READY","NOT_READY","UNVERIFIED")) and (.generatedAt|test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+  and all(.checks[]; .status|IN("pass","fail","warn","skipped"))
+  and (if .verdict=="READY" then (.blockers|length)==0 and all(.checks[]; .status!="fail")
+       else (.blockers|length)>0 and (.unblockSteps|length)>0 end)' "$OUT/verdict.json" >/dev/null \
+  && rm -f "$OUT/.checks.jsonl" "$OUT/.unblock.jsonl" "$OUT/.rt.sh" || echo "verdict.json invalid: fix and rewrite it"
+```
+
 ## Agent Execution Plan
 
 **IMPORTANT**: You MUST execute ALL of the following phases in order. Do NOT skip any phase or step. Do NOT declare the image "ready" until every phase is complete.

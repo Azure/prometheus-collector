@@ -1,0 +1,46 @@
+name: release-train-tests
+on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'tools/release-train/**'
+      # test_gating checks the conductor's ignored modules against dependabot.yml.
+      - '.github/dependabot.yml'
+      - '.github/workflows/release-train-tests.yml'
+  push:
+    branches:
+      - main
+    paths:
+      - 'tools/release-train/**'
+      - '.github/dependabot.yml'
+      - '.github/workflows/release-train-tests.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  unit-tests:
+    # setup-python has no Python 3.9 build for Ubuntu 26.04, so the image is pinned.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.9 is the oldest Python the release-train pipeline accepts; 3.10 is python3 on its ubuntu-2204 agents.
+        python-version: ['3.9', '3.10', '3.14']
+    steps:
+      - name: Checkout-code
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Setup-python
+        uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Run-unit-tests
+        run: python -m unittest discover -s tools/release-train/tests -t tools/release-train -v
+      - name: Check-shell-script
+        run: |
+          bash -n tools/release-train/skills/run_skill.sh
+          shellcheck tools/release-train/skills/run_skill.sh

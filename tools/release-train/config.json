@@ -1,0 +1,148 @@
+{
+  "schemaVersion": 1,
+  "repo": {"owner": "Azure", "name": "prometheus-collector", "defaultBranch": "main"},
+  "email": {
+    "to": ["ci-prometheus-aks-addons@microsoft.com"],
+    "subjectPrefix": "[prometheus-collector release",
+    "dedupRetentionDays": 14
+  },
+  "labels": {
+    "gating": "release-gating",
+    "train": "release-train",
+    "stopped": "release-train-stopped"
+  },
+  "controlIssueTitle": "Release train control",
+  "reviewTeam": "prometheus-collector-devs",
+  "botLogins": ["azure-monitor-assistant"],
+  "calendar": {
+    "anchorTarget": "2027-01-12",
+    "cadenceDays": 14,
+    "prep": {"offsetDays": -7, "timePT": "06:00"},
+    "finalReminder": {"offsetDays": -5, "timePT": "13:00"},
+    "cutoff": {"offsetDays": -4, "timePT": "13:00"},
+    "releaseOffsetDays": -1,
+    "queueSlotUTC": "06:00",
+    "soakHours": 24,
+    "nightlyBlackoutUTC": {"start": "09:00", "end": "10:30"},
+    "reminders": {
+      "intervalMinutes": 60,
+      "minGapMinutes": 50,
+      "weekdays": [0, 1, 2, 3, 4],
+      "startPT": "07:00",
+      "endPT": "19:00"
+    },
+    "holidays": [
+      "2026-11-26", "2026-11-27", "2026-12-25",
+      "2027-01-01", "2027-01-18", "2027-02-15", "2027-05-31", "2027-06-18",
+      "2027-07-05", "2027-09-06", "2027-11-25", "2027-11-26", "2027-12-24",
+      "2027-12-31"
+    ],
+    "holidaysCoverThrough": "2027-12-31",
+    "holidayWarningDays": 90,
+    "projectionHours": {
+      "buildToDev": 4.5,
+      "configTests": 5,
+      "devValidation": 1,
+      "deployAfterApproval": 0.5,
+      "prodValidation": 1
+    }
+  },
+  "ado": {
+    "organizationUrl": "https://dev.azure.com/github-private",
+    "project": "azure",
+    "pipelineResourceAlias": "_Azureprometheus-collector",
+    "pipelines": {
+      "build": 440,
+      "configTests": 979,
+      "release": 978,
+      "aksRollout": 1196,
+      "arcRollout": 1205,
+      "nightly": 1127
+    },
+    "pipelineNames": {
+      "440": "Build (440)",
+      "979": "Config tests (979)",
+      "978": "Release (978)",
+      "1196": "AKS extension rollout (1196)",
+      "1205": "Arc extension rollout (1205)"
+    },
+    "rolloutParameters": {
+      "releaseTrain": "stable",
+      "rolloutType": "normal",
+      "overrideExtensionVersion": "auto"
+    },
+    "candidateJobs": {
+      "devDeploy": "Deploy.Deploy_AKS_Chart.Deploy_AKS_Chart",
+      "testClusterDeploy": "Deploy.Deploy_AKS_Chart_Test_Cluster.Deploy_AKS_Chart_Test_Cluster",
+      "testkube": "Deploy.Testkube.Testkube"
+    },
+    "devClusters": {
+      "ci-dev-aks-mac-eus": {"job": "devDeploy", "branches": ["refs/heads/main", "refs/heads/sre-agent/*"]},
+      "ci-dev-aks-tests": {"job": "testClusterDeploy", "branches": ["refs/heads/main"]}
+    },
+    "releaseTrainPipelineId": null,
+    "releaseProdStage": "Deploy_to_Prod_Clusters",
+    "releasePushStage": "Push_Images",
+    "aksProdStage": "PROD_Managed_SDP",
+    "maxWindowBuilds": 15
+  },
+  "skills": {
+    "bump": "create-release-version-pr",
+    "devValidation": "validate-release-ready-image-cidev",
+    "prodValidation": "validate-release-ready-image-ciprod",
+    "memdsd": "upgrade-me-mdsd",
+    "artifactName": "skill-output"
+  },
+  "guardrails": {
+    "bump": ["otelcollector/VERSION", "RELEASENOTES.md"],
+    "memdsd": [
+      "otelcollector/scripts/setup.sh",
+      "otelcollector/scripts/ccpsetup.sh",
+      "otelcollector/build/windows/scripts/setup.ps1",
+      "otelcollector/build/linux/Dockerfile",
+      "otelcollector/build/linux/ccp/Dockerfile",
+      "internal/docs/UpgradeDependencies.md"
+    ]
+  },
+  "gating": {
+    "memdsdTitleRegex": "(?i)\\b(?:upgrade|update|bump)\\b.*\\b(?:metricsext\\w*|MetricsExtension|mdsd|GenevaMonitoringAgent|AMA)\\b|(?-i:\\b(?:[Uu]pgrade|[Uu]pdate|[Bb]ump)\\b.*\\bME\\b)"
+  },
+  "safefly": {
+    "enabled": true,
+    "baseUrl": "https://safeflyv2.live.azure.com/api/v1.0",
+    "tokenResource": "api://f6f1426c-4d1b-44d8-8e36-db5824a21fe2",
+    "portalUrl": "https://ms.portal.azure.com/#view/Microsoft_SafeflyV2/ChangeRequestView.ReactView/requestId/{displayId}",
+    "franchiseId": "0b5600a2-8a32-4624-9c53-5f3525fed087",
+    "serviceId": "",
+    "changeTypeId": "",
+    "leaseIds": [],
+    "windowHours": 240,
+    "teamRisk": "Low",
+    "riskJustification": "Standard biweekly prometheus-collector release. The image was validated on the CI dev clusters and soaked 24h on ci-prod-aks-mac-weu before rollout; Managed SDP starts in canary (EUAP) and the release can be rolled back by redeploying the previous extension version.",
+    "fixedAnswers": {
+      "core.sdp": "Standard SDP",
+      "core.orchestrator_name": "EV2",
+      "core.rollback_strategy": "Manual (TSG)",
+      "core.health_monitoring": "True",
+      "ado.build_na": "False",
+      "ev2.servicegroup": "Microsoft.Azure.InfrastructureInsights.ContainerInsights.AzureMonitorMetrics"
+    },
+    "extraAnswers": {}
+  },
+  "memdsd": {
+    "enabled": true,
+    "pmcBase": "https://packages.microsoft.com/azurelinux/3.0/prod/ms-non-oss",
+    "feedBase": "https://msazure.pkgs.visualstudio.com/_packaging/Official/nuget/v3/flat2/",
+    "feedTokenResource": "499b84ac-1321-427f-aa17-267ca6975798"
+  },
+  "releaseNotes": {
+    "mcrManifestBase": "https://mcr.microsoft.com/v2/azuremonitor/containerinsights/ciprod/prometheus-collector/images/manifests/",
+    "backfillLookbackRuns": 40
+  },
+  "limits": {
+    "maxProcessedComments": 500,
+    "maxHistory": 60,
+    "issueBodyMaxChars": 65000,
+    "stopRecheckSeconds": 20
+  }
+}

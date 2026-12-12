@@ -1,0 +1,57 @@
+{
+  "_note": "Real PR Azure/prometheus-collector#1766 (CLOSED when fetched 2026-12-11) in the conductor's GraphQL node shape. Body trimmed (every CVE/GHSA/GO/QID mention kept) and scrubbed.",
+  "number": 1766,
+  "title": "build(deps): bump github.com/moby/sys/user from 0.4.0 to 0.4.1 in /otelcollector/prometheusreceiver",
+  "body": "Bumps [github.com/moby/sys/user](https://github.com/moby/sys) from 0.4.0 to 0.4.1.\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a href=\"https://github.com/moby/sys/releases\">github.com/moby/sys/user's releases</a>.</em></p>\n<!-- trimmed for test fixture -->\n<li>user: prevent possible DoS via unbounded parsing of user and group database files in CVE-2026-61801 / <a href=\"https://github.com/moby/sys/security/advisories/GHSA-mjcv-p78q-w5fw\">GHSA-mjcv-p78q-w5fw</a>. This fixes a similar issue as CVE-2026-47262 in containerd.</li>\n<li>user: prevent falling back to looking up numeric usernames and improve handling of numeric user/group to prevent looking up numeric values as usernames. This fixes a similar issue as CVE-2026-46680 in containerd. <a href=\"https://redirect.github.com/moby/sys/pull/221\">moby/sys#221</a></li>\n<!-- trimmed for test fixture -->\n[![Dependabot compatibility score](https://dependabot-badges.githubapp.com/badges/compatibility_score?dependency-name=github.com/moby/sys/user&package-manager=go_modules&previous-version=0.4.0&new-version=0.4.1)](https://docs.github.com/en/github/managing-security-vulnerabilities/about-dependabot-se…\n\nDependabot will resolve any conflicts with this PR as long as you don't alter it yourself. You can also trigger a rebase manually by commenting `@dependabot rebase`.\n\n[//]: # (dependabot-automerge-start)\n[//]: # (dependabot-automerge-end)\n\n---\n\n<details>\n<summary>Dependabot commands and options</summary>\n<br />\n\nYou can trigger Dependabot actions by commenting on this PR:\n- `@dependabot rebase` will rebase this PR\n- `@dependabot recreate` will recreate this PR, overwriting any edits that have been made to it\n- `@dependabot show <dependency name> ignore conditions` will show all of the ignore conditions of the specified dependency\n- `@dependabot ignore this major version` will close this PR and stop Dependabot creating any more for this major version (unless you reopen the PR or upgrade to it yourself)\n- `@dependabot ignore this minor version` will close this PR and stop Dependabot creating any more for this minor version (unless you reopen the PR or upgrade to it yourself)\n- `@dependabot ignore this dependency` will close this PR and stop Dependabot creating any more for this dependency (unless you reopen the PR or upgrade to it yourself)\nYou can disable automated security fix PRs for this repo from the [Security Alerts page](https://github.com/Azure/prometheus-collector/network/alerts).\n\n</details>",
+  "url": "https://github.com/Azure/prometheus-collector/pull/1766",
+  "isDraft": false,
+  "createdAt": "2026-10-12T11:31:45Z",
+  "author": {
+    "login": "dependabot",
+    "__typename": "Bot"
+  },
+  "headRefName": "dependabot/go_modules/otelcollector/prometheusreceiver/github.com/moby/sys/user-0.4.1",
+  "baseRefName": "main",
+  "headRefOid": "f59bdf2915e64131ac5798e727c6d67ea11f4ee2",
+  "labels": {
+    "nodes": [
+      {
+        "name": "size/M"
+      },
+      {
+        "name": "go"
+      },
+      {
+        "name": "dependencies"
+      }
+    ]
+  },
+  "assignees": {
+    "nodes": []
+  },
+  "reviewDecision": "REVIEW_REQUIRED",
+  "mergeable": "CONFLICTING",
+  "autoMergeRequest": null,
+  "files": {
+    "totalCount": 2,
+    "nodes": [
+      {
+        "path": "otelcollector/prometheusreceiver/go.mod"
+      },
+      {
+        "path": "otelcollector/prometheusreceiver/go.sum"
+      }
+    ]
+  },
+  "commits": {
+    "nodes": [
+      {
+        "commit": {
+          "statusCheckRollup": {
+            "state": "SUCCESS"
+          }
+        }
+      }
+    ]
+  }
+}

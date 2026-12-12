@@ -1,0 +1,107 @@
+[
+  {
+    "number": 101,
+    "state": "open",
+    "html_url": "https://example.invalid/dependabot/alerts/101",
+    "created_at": "2026-11-02T00:00:00Z",
+    "dependency": {
+      "package": {
+        "ecosystem": "go",
+        "name": "github.com/klauspost/compress"
+      },
+      "manifest_path": "otelcollector/shared/configmap/mp/go.mod",
+      "scope": "runtime",
+      "relationship": "direct"
+    },
+    "security_advisory": {
+      "ghsa_id": "GHSA-fpmh-frq8-7rj8",
+      "cve_id": "CVE-2026-116591",
+      "severity": "high",
+      "summary": "Synthetic alert for the public advisory that PR 1879 fixes"
+    }
+  },
+  {
+    "number": 102,
+    "state": "open",
+    "html_url": "https://example.invalid/dependabot/alerts/102",
+    "created_at": "2026-11-02T00:00:00Z",
+    "dependency": {
+      "package": {
+        "ecosystem": "go",
+        "name": "github.com/klauspost/compress"
+      },
+      "manifest_path": "otelcollector/shared/configmap/go.mod",
+      "scope": "runtime",
+      "relationship": "direct"
+    },
+    "security_advisory": {
+      "ghsa_id": "GHSA-fpmh-frq8-7rj8",
+      "cve_id": "CVE-2026-116591",
+      "severity": "high",
+      "summary": "Synthetic alert: same package, parent directory"
+    }
+  },
+  {
+    "number": 103,
+    "state": "open",
+    "html_url": "https://example.invalid/dependabot/alerts/103",
+    "created_at": "2026-11-02T00:00:00Z",
+    "dependency": {
+      "package": {
+        "ecosystem": "go",
+        "name": "github.com/klauspost/compress"
+      },
+      "manifest_path": "otelcollector/shared/configmap/mp2/go.mod",
+      "scope": "runtime",
+      "relationship": "direct"
+    },
+    "security_advisory": {
+      "ghsa_id": "GHSA-fpmh-frq8-7rj8",
+      "cve_id": "CVE-2026-116591",
+      "severity": "high",
+      "summary": "Synthetic alert: same package, sibling directory sharing a name prefix"
+    }
+  },
+  {
+    "number": 104,
+    "state": "open",
+    "html_url": "https://example.invalid/dependabot/alerts/104",
+    "created_at": "2026-11-02T00:00:00Z",
+    "dependency": {
+      "package": {
+        "ecosystem": "go",
+        "name": "github.com/klauspost/compress"
+      },
+      "manifest_path": "otelcollector/shared/configmap/mp/tools/go.mod",
+      "scope": "development",
+      "relationship": "transitive"
+    },
+    "security_advisory": {
+      "ghsa_id": "GHSA-fpmh-frq8-7rj8",
+      "cve_id": "CVE-2026-116591",
+      "severity": "high",
+      "summary": "Synthetic alert: same package, child directory"
+    }
+  },
+  {
+    "number": 105,
+    "state": "open",
+    "html_url": "https://example.invalid/dependabot/alerts/105",
+    "created_at": "2026-11-02T00:00:00Z",
+    "dependency": {
+      "package": {
+        "ecosystem": "go",
+        "name": "example.com/synthetic/unrelated"
+      },
+      "manifest_path": "otelcollector/shared/configmap/mp/go.mod",
+      "scope": "runtime",
+      "relationship": "transitive"
+    },
+    "security_advisory": {
+      "ghsa_id": "GHSA-jmpq-rvwx-2345",
+      "cve_id": "CVE-2099-10105",
+      "severity": "medium",
+      "summary": "Synthetic alert: another package in the same directory"
+    }
+  }
+]

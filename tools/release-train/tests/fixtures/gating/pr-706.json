@@ -1,0 +1,343 @@
+{
+  "_note": "Real PR Azure/prometheus-collector#706 (MERGED when fetched 2026-12-11) in the conductor's GraphQL node shape. Body scrubbed. Human logins replaced with octocat.",
+  "number": 706,
+  "title": "Upgrade collector, targetallocator and prometheus operator to latest versions (0.90, 0.90 and 0.69.1)",
+  "body": "1. Upgrade all the components to latest version\n2. Updated trivyignore for CVEs \n3. Removed memoryleak.yaml sample file as the image in this file is being flagged for secure supply chain\n4. Updated golang to 1.20 for otelcollector, config-reader and promconfigvalidator and 1.21 for targetallocator\n5. Add --reload-config flag to targetallocator to enable hot reload (will be deprecated in the next release)\n",
+  "url": "https://github.com/Azure/prometheus-collector/pull/706",
+  "isDraft": false,
+  "createdAt": "2024-01-04T01:27:58Z",
+  "author": {
+    "login": "octocat",
+    "__typename": "User"
+  },
+  "headRefName": "octocat/ta-wrapperandupgrade",
+  "baseRefName": "main",
+  "headRefOid": "041e8f0f39ce00bc3eace5b5d5d62cd613967f3f",
+  "labels": {
+    "nodes": [
+      {
+        "name": "size/XXL"
+      }
+    ]
+  },
+  "assignees": {
+    "nodes": []
+  },
+  "reviewDecision": "APPROVED",
+  "mergeable": "UNKNOWN",
+  "autoMergeRequest": null,
+  "files": {
+    "totalCount": 509,
+    "nodes": [
+      {
+        "path": ".pipelines/azure-pipeline-build.yml"
+      },
+      {
+        "path": ".trivyignore"
+      },
+      {
+        "path": "internal/referenceapp/testTemplates/memory-leak.yaml"
+      },
+      {
+        "path": "otelcollector/build/linux/Dockerfile"
+      },
+      {
+        "path": "otelcollector/build/linux/configuration-reader/Dockerfile"
+      },
+      {
+        "path": "otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/templates/ama-metrics-targetallocator.yaml"
+      },
+      {
+        "path": "otelcollector/opentelemetry-collector-builder/PROMETHEUS_VERSION"
+      },
+      {
+        "path": "otelcollector/opentelemetry-collector-builder/go.mod"
+      },
+      {
+        "path": "otelcollector/opentelemetry-collector-builder/go.sum"
+      },
+      {
+        "path": "otelcollector/opentelemetry-collector-builder/main.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/Dockerfile"
+      },
+      {
+        "path": "otelcollector/otel-allocator/README.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/allocation/allocatortest.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/allocation/consistent_hashing.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/allocation/consistent_hashing_test.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/allocation/least_weighted.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/allocation/least_weighted_test.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/config/config.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/config/config_test.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/config/flags.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/config/flags_test.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/go.mod"
+      },
+      {
+        "path": "otelcollector/otel-allocator/go.sum"
+      },
+      {
+        "path": "otelcollector/otel-allocator/main.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.gitattributes"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/CODEOWNERS"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/dependabot.yml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/env"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/workflows/automerge-dependabot.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/workflows/checks.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/workflows/e2e.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/workflows/publish.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/workflows/release.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/workflows/stale.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/workflows/test-prom-version-upgrade.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.github/workflows/unit.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.golangci.yml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.vs/prometheus-operator/v16/.suo"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/.vs/slnx.sqlite"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/ADOPTERS.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/CHANGELOG.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/CONTRIBUTING.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Documentation/api.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Documentation/compatibility.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Documentation/operator.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Documentation/proposals/202309-controller-id.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Documentation/rbac.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Documentation/troubleshooting.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Documentation/user-guides/prometheus-agent.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Documentation/user-guides/scrapeconfig.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Documentation/user-guides/webhook.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/MAINTAINERS.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/Makefile"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/README.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/RELEASE.md"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/VERSION"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/bundle.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/cmd/admission-webhook/main.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/cmd/operator/main.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/cmd/prometheus-config-reloader/main.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/admission-webhook/deployment.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/admission-webhook/pod-disruption-budget.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/admission-webhook/service-account.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/admission-webhook/service-monitor.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/admission-webhook/service.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/alertmanager-crd-conversion/patch.json"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/non-rbac/prometheus-operator.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd-full/monitoring.coreos.com_alertmanagerconfigs.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd-full/monitoring.coreos.com_alertmanagers.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd-full/monitoring.coreos.com_podmonitors.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd-full/monitoring.coreos.com_probes.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd-full/monitoring.coreos.com_prometheusagents.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd-full/monitoring.coreos.com_prometheuses.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd-full/monitoring.coreos.com_scrapeconfigs.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd-full/monitoring.coreos.com_servicemonitors.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd-full/monitoring.coreos.com_thanosrulers.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_alertmanagerconfigs.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_alertmanagers.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_podmonitors.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_probes.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_prometheusagents.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_prometheuses.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_prometheusrules.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_scrapeconfigs.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_servicemonitors.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/prometheus-operator-crd/monitoring.coreos.com_thanosrulers.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/rbac/prometheus-operator/prometheus-operator-cluster-role-binding.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/rbac/prometheus-operator/prometheus-operator-cluster-role.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/rbac/prometheus-operator/prometheus-operator-deployment.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/rbac/prometheus-operator/prometheus-operator-service-account.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/rbac/prometheus-operator/prometheus-operator-service-monitor.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/rbac/prometheus-operator/prometheus-operator-service.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/shards/example-app-deployment.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/thanos/query-deployment.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/example/user-guides/getting-started/example-app-deployment.yaml"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/go.mod"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/go.sum"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/internal/log/log.go"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/jsonnet/prometheus-operator/alertmanagerconfigs-crd.json"
+      },
+      {
+        "path": "otelcollector/otel-allocator/prometheus-operator/jsonnet/prometheus-operator/alertmanagerconfigs-v1beta1-crd.libsonnet"
+      }
+    ]
+  },
+  "commits": {
+    "nodes": [
+      {
+        "commit": {
+          "statusCheckRollup": null
+        }
+      }
+    ]
+  }
+}

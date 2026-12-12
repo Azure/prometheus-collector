@@ -1,0 +1,110 @@
+"""SafeFly V2 draft (R2D) for an AKS extension rollout (1196) run.
+
+Draft only: the train never submits a request and never reads its status, so SafeFly
+never gates the EV2 approval. A human submits the draft from the portal.
+Payload shape follows safefly-helpers submit_sf_v2_request.ps1 (save, then save with answers).
+"""
+from __future__ import annotations
+
+import re
+from datetime import timedelta
+
+from . import net, tz
+
+_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
+
+class SafeFlyError(Exception):
+    def __init__(self, message: str, draft: dict | None = None):
+        super().__init__(message)
+        self.draft = draft
+
+
+def window(queued_at, hours: float) -> tuple:
+    """Anticipated window: queue time rounded up to the next whole hour, for `hours`."""
+    start = tz.as_utc(queued_at)
+    rounded = start.replace(minute=0, second=0, microsecond=0)
+    if rounded < start:
+        rounded += timedelta(hours=1)
+    return rounded, rounded + timedelta(hours=hours)
+
+
+def fmt_time(dt) -> str:
+    """SafeFly wants YYYY-MM-DDTHH:MM:SS in UTC without a Z suffix."""
+    return tz.as_utc(dt).strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def _fill(template, values: dict) -> str:
+    return _PLACEHOLDER.sub(lambda m: str(values.get(m.group(1), m.group(0))), str(template))
+
+
+class SafeFly:
+    def __init__(self, cfg: dict, token_fn, guard, log, request=None):
+        self.sf = cfg["safefly"]
+        self.token_fn = token_fn
+        self.guard = guard
+        self.log = log
+        self._request = request or net.request_json
+
+    def portal_url(self, display_id: str) -> str:
+        return self.sf["portalUrl"].format(displayId=display_id)
+
+    def answers(self, run_id: int, run_url: str, values: dict) -> dict:
+        wanted = {k: str(v) for k, v in (self.sf.get("fixedAnswers") or {}).items()}
+        wanted.update({
+            "core.team_assessed_risk": self.sf.get("teamRisk") or "Low",
+            "core.team_risk.justification": self.sf.get("riskJustification") or "",
+            "ev2.build": str(run_id),
+            "ado.build": run_url,
+        })
+        for key, template in (self.sf.get("extraAnswers") or {}).items():
+            wanted[key] = _fill(template, values)
+        return {k: v for k, v in wanted.items() if v}
+
+    def payload(self, title: str, description: str) -> dict:
+        return {
+            "changeTitle": title,
+            "changeDescription": description,
+            "franchiseId": self.sf["franchiseId"],
+            "changeTypeId": self.sf["changeTypeId"],
+            "serviceId": self.sf["serviceId"],
+            "answers": [],
+            "requestExceptions": [{"requestExceptionId": lid, "exceptionType": 1}
+                                  for lid in (self.sf.get("leaseIds") or []) if str(lid).strip()],
+        }
+
+    def draft(self, run_id: int, run_url: str, title: str, description: str, values: dict | None = None) -> dict | None:
+        """Create the draft; returns {id, displayId, url, answered, missing}. In a dry run the guard raises
+        DryRunStop before anything is sent.
+
+        Raises SafeFlyError; when the first save succeeded, `.draft` carries the partial draft so
+        the caller records it instead of creating a duplicate on the next tick.
+        """
+        if not self.guard.permit(f"save a SafeFly V2 draft for AKS rollout run {run_id}", needs_result=True):
+            return None
+        url = self.sf["baseUrl"].rstrip("/") + "/requests/save"
+        headers = {"Authorization": f"Bearer {self.token_fn()}"}
+        body = self.payload(title, description)
+        try:
+            first = self._request("POST", url, headers, body) or {}
+        except net.HttpError as exc:
+            raise SafeFlyError(f"SafeFly draft creation failed: HTTP {exc.status}: {exc.body[:300]}") from None
+        req_id, display_id = first.get("id"), first.get("displayId")
+        if not req_id or not display_id:
+            raise SafeFlyError("SafeFly did not return a request id and displayId")
+        draft = {"id": req_id, "displayId": display_id, "url": self.portal_url(display_id)}
+        questions = {q.get("name"): q.get("id") for q in first.get("questions") or [] if q.get("name") and q.get("id")}
+        wanted = self.answers(run_id, run_url, values or {})
+        answers = [{"questionId": questions[name], "value": value} for name, value in wanted.items() if name in questions]
+        draft["answered"] = len(answers)
+        draft["missing"] = sorted(name for name in wanted if name not in questions)
+        try:
+            self._request("POST", url, headers, dict(body, requestId=req_id, answers=answers))
+        except Exception as exc:  # the draft exists: hand it back whatever failed, so no duplicate is created
+            why = (f"HTTP {exc.status}: {exc.body[:300]}" if isinstance(exc, net.HttpError)
+                   else f"{type(exc).__name__}: {str(exc)[:300]}")
+            raise SafeFlyError(f"SafeFly draft {display_id} was created but saving its answers failed: {why}",
+                               draft) from None
+        if draft["missing"]:
+            self.log(f"SafeFly form has no question(s) {', '.join(draft['missing'])}; left unanswered")
+        return draft

@@ -1,0 +1,50 @@
+{
+  "_note": "Real PR Azure/prometheus-collector#1814 (MERGED when fetched 2026-12-11) in the conductor's GraphQL node shape. Body trimmed (every CVE/GHSA/GO/QID mention kept) and scrubbed. Human logins replaced with octocat.",
+  "number": 1814,
+  "title": "fix(windows): upgrade AMA to 47.14.2 for Brotli security fix",
+  "body": "[comment]: # (Note that your PR title should follow the conventional commit format: https://conventionalcommits.org/en/v1.0.0/#summary)\n# PR Description\n\nUpgrade Windows GenevaMonitoringAgent/AMA from 47.7.1 to 47.14.2 in the shared Windows setup script used by both LTSC image builds. Use the version-matched Azure/prometheus-collector release location:\n`https://github.com/Azure/prometheus-collector/releases/download/Prometheus-MA-Windows-47-14-2/genevamonitoringagent.47.14.2.zip`\n\nThe unchanged, already-public 47.14.2 archive has been published under the matching `Prometheus-MA-Windows-47-14-2` release tag. The release follows the existing dependency-release prerelease convention and does not replace the repository's latest release. The archive is not repacked and no Docker-P…\n\n- Preserve main's terminating download/extraction/move errors and Microsoft Authenticode verification of all four AMA executables before installation.\n- The 47.14.2 package resolves `Microsoft.DotNet.ILCompiler` and `runtime.win-x64.Microsoft.DotNet.ILCompiler` to 8.0.33, addressing the NativeAOT Brotli dependency implicated in CVE-2026-111497 / GHSA-p3jp-9v83-76w9. Both AMACoreAgent.exe and AgentLauncher.exe contain the 8.0.33 runtime marker.\n\nMerged main (`53ec437be`, including #1815) into the PR branch on November 10 and resolved the overlapping Windows setup changes without dropping either signature verification or the AMA upgrade. Relative to main, this PR changes only the AMA download URL. Draft #1795 remains open and proposes 47.14.…\n<!-- trimmed for test fixture -->",
+  "url": "https://github.com/Azure/prometheus-collector/pull/1814",
+  "isDraft": false,
+  "createdAt": "2026-11-06T19:37:37Z",
+  "author": {
+    "login": "octocat",
+    "__typename": "User"
+  },
+  "headRefName": "octocat-windows-ama-47-14-2",
+  "baseRefName": "main",
+  "headRefOid": "4bf5a41bb2494d0e03b0f0944e895fbe486f6cec",
+  "labels": {
+    "nodes": [
+      {
+        "name": "size/XS"
+      }
+    ]
+  },
+  "assignees": {
+    "nodes": []
+  },
+  "reviewDecision": "APPROVED",
+  "mergeable": "UNKNOWN",
+  "autoMergeRequest": {
+    "enabledAt": "2026-11-06T20:02:26Z"
+  },
+  "files": {
+    "totalCount": 1,
+    "nodes": [
+      {
+        "path": "otelcollector/build/windows/scripts/setup.ps1"
+      }
+    ]
+  },
+  "commits": {
+    "nodes": [
+      {
+        "commit": {
+          "statusCheckRollup": {
+            "state": "SUCCESS"
+          }
+        }
+      }
+    ]
+  }
+}

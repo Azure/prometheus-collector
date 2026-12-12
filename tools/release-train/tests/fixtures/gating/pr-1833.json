@@ -1,0 +1,83 @@
+{
+  "_note": "Real PR Azure/prometheus-collector#1833 (MERGED when fetched 2026-12-11) in the conductor's GraphQL node shape. Body trimmed (every CVE/GHSA/GO/QID mention kept) and scrubbed. Human logins replaced with octocat.",
+  "number": 1833,
+  "title": "fix(rbac): restrict monitor permissions to read-only",
+  "body": "\n[comment]: # (Note that your PR title should follow the conventional commit format: https://conventionalcommits.org/en/v1.0.0/#summary)\n# PR Description\n\nAddresses [IcM 21000002554632](https://example.invalid/internal-link-redacted).\n\nReplace wildcard verbs on `azmonitoring.coreos.com` ServiceMonitor and PodMonitor resources in `ama-metrics-reader` with `get`, `list`, and `watch`. The Target Allocator consumes monitors through read-only informers; it does not need write permissions. Keep the existing AKS/Arc enablement conditions…\n\nAdd post-deployment regression coverage for both CRD collection paths:\n- Retain `myapp_temperature` in both reference-app monitors, and inject a unique `CRD_TEST_RUN_ID` target label for every test run.\n- Require fresh `up=1` and application metric samples from the same cluster/job/instance in Azure Monitor Workspace, with the current run's marker. Retry for up to 10 minutes for config propagation and ingestion; old or cached configs cannot satisfy the checks.\n- Pass the marker through the shared AKS, Arc, OTel, upgrade, and Arc conformance runners, and document manual setup.\n<!-- trimmed for test fixture -->",
+  "url": "https://github.com/Azure/prometheus-collector/pull/1833",
+  "isDraft": false,
+  "createdAt": "2026-12-01T22:08:11Z",
+  "author": {
+    "login": "octocat",
+    "__typename": "User"
+  },
+  "headRefName": "fix/icm-21000002554632-monitor-rbac",
+  "baseRefName": "main",
+  "headRefOid": "3de60210928f53d94fbe2de171df3d9330195141",
+  "labels": {
+    "nodes": [
+      {
+        "name": "size/L"
+      }
+    ]
+  },
+  "assignees": {
+    "nodes": []
+  },
+  "reviewDecision": "APPROVED",
+  "mergeable": "UNKNOWN",
+  "autoMergeRequest": {
+    "enabledAt": "2026-12-06T20:34:31Z"
+  },
+  "files": {
+    "totalCount": 12,
+    "nodes": [
+      {
+        "path": ".pipelines/azure-pipeline-build.yml"
+      },
+      {
+        "path": "otelcollector/deploy/addon-chart/azure-monitor-metrics-addon/templates/ama-metrics-clusterRole.yaml"
+      },
+      {
+        "path": "otelcollector/test/README.md"
+      },
+      {
+        "path": "otelcollector/test/arc-conformance/e2e_tests.sh"
+      },
+      {
+        "path": "otelcollector/test/ginkgo-e2e/querymetrics/query_metrics_test.go"
+      },
+      {
+        "path": "otelcollector/test/test-cluster-yamls/customresources/prometheus-reference-app.yaml"
+      },
+      {
+        "path": "otelcollector/test/testkube/run-testkube-workflow-test.sh"
+      },
+      {
+        "path": "otelcollector/test/testkube/run-testkube-workflow.sh"
+      },
+      {
+        "path": "otelcollector/test/testkube/testkube-test-crs-arc.yaml"
+      },
+      {
+        "path": "otelcollector/test/testkube/testkube-test-crs-otel.yaml"
+      },
+      {
+        "path": "otelcollector/test/testkube/testkube-test-crs-otelcollector-upgrade.yaml"
+      },
+      {
+        "path": "otelcollector/test/testkube/testkube-test-crs.yaml"
+      }
+    ]
+  },
+  "commits": {
+    "nodes": [
+      {
+        "commit": {
+          "statusCheckRollup": {
+            "state": "SUCCESS"
+          }
+        }
+      }
+    ]
+  }
+}

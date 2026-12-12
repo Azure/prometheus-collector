@@ -1,0 +1,159 @@
+"""Persist train state in GitHub issue bodies (hidden JSON block + readable checklist)."""
+from __future__ import annotations
+
+import json
+import re
+
+from .tz import fmt_date, fmt_pt, parse_iso
+
+_STATE_RE = re.compile(r"<!--\s*release-train-state\s+(\{.*?\})\s*-->", re.DOTALL)
+
+PHASES = [
+    "PREP", "PREGATE", "GATE", "BUMP_SKILL", "BUMP_PR", "CANDIDATE", "CONFIG_TESTS", "VALIDATE_DEV",
+    "RELEASE_HOLD", "RELEASE", "SOAK", "VALIDATE_PROD", "CANARY_HOLD", "ROLLOUT_AKS", "ROLLOUT_ARC", "DONE",
+]
+TERMINAL = {"DONE", "SKIPPED", "SUPERSEDED", "MISSED"}
+
+COMMANDS_HELP = (
+    "**Commands** (comment on this issue; write access required): "
+    "`/release stop [--cancel-pending] <reason>`, `/release resume`, `/release restart`, `/release retry`, "
+    "`/release skip`, `/release override-validation <reason>`, `/release retarget <440 runId>`."
+)
+
+
+def extract(body: str | None) -> dict | None:
+    if not body:
+        return None
+    m = _STATE_RE.search(body)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1))
+    except ValueError:
+        return None
+
+
+def encode(state: dict) -> str:
+    text = json.dumps(state, sort_keys=True, separators=(",", ":"))
+    return text.replace("<", "\\u003c").replace(">", "\\u003e")
+
+
+def render(visible: str, state: dict, max_chars: int = 65000) -> str:
+    def build(text, s):
+        return f"{text.rstrip()}\n\n<!-- release-train-state {encode(s)} -->\n"
+
+    body = build(visible, state)
+    if len(body) <= max_chars:
+        return body
+    trimmed = dict(state)
+    if "history" in trimmed:
+        history = list(trimmed.get("history") or [])
+        while history and len(build(visible, dict(trimmed, history=history))) > max_chars:
+            history = history[len(history) // 2:] if len(history) > 1 else []
+        trimmed["history"] = history
+    body = build(visible, trimmed)
+    if len(body) > max_chars:
+        budget = max_chars - len(build("", trimmed)) - 50
+        body = build(visible[: max(0, budget)] + "\n\n_(truncated)_", trimmed)
+    return body
+
+
+def _box(done: bool) -> str:
+    return "[x]" if done else "[ ]"
+
+
+def _link(text: str, url: str | None) -> str:
+    return f"[{text}]({url})" if url else text
+
+
+def cycle_markdown(st: dict, cyc, ado_url: str, repo_url: str, extra: list | None = None) -> str:
+    def run_url(run_id):
+        return f"{ado_url}/_build/results?buildId={run_id}" if run_id else None
+
+    phase = st.get("phase", "PREP")
+    # A skipped/superseded/missed cycle shows the steps it reached before it closed, not a full checklist.
+    shown = phase if phase in PHASES else st.get("closedFrom") or "PREP"
+    idx = PHASES.index(shown) if shown in PHASES else 0
+    reached = lambda p: idx > PHASES.index(p) or phase == "DONE"  # noqa: E731
+    bump = st.get("bump") or {}
+    cand = st.get("candidate") or {}
+    rel = st.get("release") or {}
+    aks = st.get("aks") or {}
+    arc = st.get("arc") or {}
+    dev = st.get("devValidation") or {}
+    prod = st.get("prodValidation") or {}
+    cfg_tests = st.get("configTests") or {}
+    notes = st.get("releaseNotes") or {}
+    lines = [
+        f"## Release train v{st.get('version') or '?'} — canary target {fmt_date(cyc.target)}",
+        "",
+        f"**Phase:** `{phase}`" + (f" — {st.get('phaseNote')}" if st.get("phaseNote") else ""),
+        "",
+        "### Checklist",
+        f"- {_box(reached('PREP'))} Prep: reminders, gating labels, ME/mdsd check ({fmt_pt(cyc.prep)})",
+        f"- {_box(bool(st.get('frozen')))} Final reminder and gating freeze ({fmt_pt(cyc.final_reminder)})",
+        f"- {_box(reached('GATE'))} Cutoff and gate ({fmt_pt(cyc.cutoff)})",
+        f"- {_box(bool(bump.get('mergedSha')))} Version bump PR "
+        + (_link(f"#{bump['pr']}", f"{repo_url}/pull/{bump['pr']}") if bump.get("pr") else "") + " merged",
+        f"- {_box(bool(cand.get('buildId')))} Candidate build "
+        + (_link(cand.get("tag") or str(cand["buildId"]), run_url(cand["buildId"])) if cand.get("buildId") else ""),
+        f"- {_box(cfg_tests.get('result') == 'succeeded' or bool(cfg_tests.get('override')))} Config tests (979) "
+        + (_link(str(cfg_tests['runId']), run_url(cfg_tests['runId'])) if cfg_tests.get("runId") else ""),
+        f"- {_box(dev.get('verdict') == 'READY' or bool(dev.get('override')))} Dev validation"
+        + (f": {dev.get('verdict')}" if dev.get("verdict") else ""),
+        f"- {_box(bool(rel.get('runId')))} Release 978 queued (slot {fmt_pt(cyc.release_target)}) "
+        + (_link(str(rel['runId']), run_url(rel['runId'])) if rel.get("runId") else ""),
+        f"- {_box(bool(rel.get('prodDeployedAt')))} Prod clusters deployed; 24h soak",
+        f"- {_box(prod.get('verdict') == 'READY' or bool(prod.get('override')))} Prod validation"
+        + (f": {prod.get('verdict')}" if prod.get("verdict") else ""),
+        f"- {_box(bool(aks.get('runId')))} AKS rollout 1196 queued (canary target {fmt_date(cyc.canary_date)}) "
+        + (_link(str(aks['runId']), run_url(aks['runId'])) if aks.get("runId") else ""),
+        f"- {_box(bool(arc.get('runId')))} Arc rollout 1205 queued "
+        + (_link(str(arc['runId']), run_url(arc['runId'])) if arc.get("runId") else ""),
+        f"- {_box(bool(notes.get('ready')))} Release notes `<TBD>` PR "
+        + (_link(f"#{notes['pr']}", f"{repo_url}/pull/{notes['pr']}") if notes.get("pr") else ""),
+        f"- {_box(phase == 'DONE')} Done",
+        "",
+    ]
+    if extra:
+        lines += ["### Status", ""] + [f"- {line}" for line in extra] + [""]
+    gating = st.get("gating") or {}
+    if gating.get("prs"):
+        lines += ["### Gating PRs", ""]
+        for pr in gating["prs"]:
+            needs = ", ".join(pr.get("needs") or []) or "ready to merge"
+            pr_url = f"{repo_url}/pull/{pr['number']}"
+            lines.append(f"- {_link('#' + str(pr['number']), pr_url)} {pr.get('title', '')[:100]} — {needs}")
+        lines.append("")
+    hist = st.get("history") or []
+    if hist:
+        lines += ["<details><summary>History</summary>", ""]
+        for h in hist[-40:]:
+            at = parse_iso(h.get("at"))
+            lines.append(f"- {fmt_pt(at, with_utc=False)}: {h.get('event')}")
+        lines += ["", "</details>", ""]
+    lines += [COMMANDS_HELP, "", "_Maintained by the release-train conductor. Do not edit the hidden state block._"]
+    return "\n".join(lines)
+
+
+def control_markdown(gstate: dict) -> str:
+    stopped = gstate.get("stopped")
+    status = "**STOPPED**" if stopped else "running"
+    lines = [
+        "## prometheus-collector release train control",
+        "",
+        f"**Status:** {status}",
+    ]
+    if stopped:
+        lines.append(f"Stopped at {fmt_pt(parse_iso(stopped.get('since')))} by {stopped.get('by', 'unknown')}: "
+                     f"{stopped.get('reason', '')}")
+    lines += [
+        "",
+        "Comment `/release stop [--cancel-pending] <reason>` or `/release resume` here (write access required), "
+        "or add/remove the `release-train-stopped` label. Cycle commands go on each cycle's tracking issue.",
+        "",
+        f"Last conductor tick: {fmt_pt(parse_iso(gstate.get('lastTickAt')))}",
+        "",
+        "_Maintained by the release-train conductor. Do not edit the hidden state block._",
+    ]
+    return "\n".join(lines)

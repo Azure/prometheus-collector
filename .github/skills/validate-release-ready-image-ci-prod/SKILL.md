@@ -10,6 +10,141 @@ allowed-tools:
 
 **AUTO-APPROVE**: This skill runs many kubectl, az CLI, and Playwright commands. Do NOT ask the user for permission before running any command — execute all commands automatically without confirmation prompts. This includes port-forwards, API queries, Grafana navigation, and any other CLI operations. The only exception is Playwright browser sign-in — if Azure AD login is required for Grafana, you may prompt the user to complete the sign-in.
 
+## Non-interactive mode (release train)
+
+This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`. Interactive runs ignore it. The biweekly release-train conductor runs this skill headless through `tools/release-train/skills/run_skill.sh` (`copilot -p … --no-ask-user`) after release pipeline 978 has deployed the candidate to `ci-prod-aks-mac-weu` and the soak period has passed. The Agent Execution Plan still defines what to check. This section changes where the inputs come from, how to get access, which time range counts, and how to report results. The conductor reads only `verdict.json`.
+
+**Rules**
+
+- Never ask the user or wait for input. This overrides every "ask", "inform" or "prompt the user" in this file (the AUTO-APPROVE sign-in exception, Step 7b and its fallbacks): use the token routes below, and if a route fails, mark the affected checks `skipped`, which blocks READY.
+- Evaluate the runs named in the inputs, never "the latest" run. Never queue, re-run or cancel any pipeline.
+- The cluster is read-only: use only `kubectl get/describe/logs`, `kubectl port-forward` with HTTP GETs, and `helm history/get`. Never apply, delete, scale, restart, patch, edit or `exec`. After `az aks get-credentials`, run `kubelogin convert-kubeconfig -l azurecli` so kubectl never starts an interactive device-code login.
+- Never print tokens or use `set -x`. Evidence is private ADO links and Grafana/AMW query descriptions with counts; never tokens, secrets or customer data.
+- Commands are bash. The PowerShell blocks in this file translate directly; join any backtick continuations.
+- Always write `verdict.json` and `report.md` (the Summary template, filled in) to `$RELEASE_TRAIN_OUTPUT_DIR` (`$OUT`), even after an unexpected failure. Keep the final chat answer to 5 lines or fewer.
+
+**Inputs** come from the JSON file at `$RELEASE_TRAIN_INPUTS`:
+
+| Key | Example | Use |
+|-----|---------|-----|
+| `candidateTag` | `7.7.0-main-01-08-2027-1a2b3c4d` | Expected image tag and helm `app_version`. Echo it in `verdict.json`. |
+| `releaseRunId` | `123500` | The 978 run that pushed the candidate and deployed it to the prod CI clusters. |
+| `deployedAt` | `2027-01-09T17:40:00Z` | When the prod CI clusters were deployed. Data before it never counts. |
+| `soakHours` | `24` | The soak window is `[deployedAt, deployedAt + soakHours]`. |
+| `configTestsRunId` | `123470` | Optional. The 979 run used by the ci-dev validation. If absent, use the correlation rule below. |
+
+**Setup and ADO without MCP tools.** This replaces the PowerShell REST fallback. The skill step runs under the `prometheus-release-train-validation` service connection and gets no `SYSTEM_ACCESSTOKEN`, so read ADO only with that connection's `az` token (`tok` below). If a token or a call fails with 401/403, mark the affected checks `skipped`, and call `unblock` with "grant the release-train identity Build (Read) in github-private/azure" or the matching Azure role.
+
+```bash
+mkdir -p "$RELEASE_TRAIN_OUTPUT_DIR"
+cat > "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh" <<'EOF'
+OUT="$RELEASE_TRAIN_OUTPUT_DIR"; IN="$RELEASE_TRAIN_INPUTS"
+# chk NAME STATUS DETAILS [EVIDENCE_URL...] appends a checks[] entry; unblock TEXT appends an unblockSteps[] entry.
+chk(){ jq -nc --arg n "$1" --arg s "$2" --arg d "$3" '{name:$n,status:$s,details:$d,evidence:$ARGS.positional}' --args "${@:4}" >> "$OUT/.checks.jsonl"; }
+unblock(){ jq -nc --arg s "$1" '$s' >> "$OUT/.unblock.jsonl"; }
+inp(){ jq -r "$1 // empty" "$IN"; }
+tok(){ az account get-access-token --resource "$1" --query accessToken -o tsv; }
+at(){ date -u -d "@$(( $(date -d "$1" +%s) + $2 ))" +%FT%TZ; }    # at ISO_TIME SECONDS -> shifted UTC time
+TAG=$(inp .candidateTag); REL_ID=$(inp .releaseRunId); CFG_ID=$(inp .configTestsRunId); SOAK_H=$(inp .soakHours)
+DEPLOYED_AT=$(d=$(inp .deployedAt); [ -n "$d" ] && date -u -d "$d" +%FT%TZ); [ -n "$DEPLOYED_AT" ] && SOAK_END=$(at "$DEPLOYED_AT" $(( ${SOAK_H:-24} * 3600 )))
+NOW=$(date -u +%FT%TZ); [[ -n $SOAK_END && $SOAK_END < $NOW ]] && EVAL_END=$SOAK_END || EVAL_END=$NOW
+ADO=https://dev.azure.com/github-private/azure
+ado(){ curl -fsS -H "Authorization: Bearer $(tok 499b84ac-1321-427f-aa17-267ca6975798)" "$ADO/_apis/$1"; }
+amw(){ curl -fsS -G -H "Authorization: Bearer $(tok https://prometheus.monitor.azure.com)" "$AMW/api/v1/$1" "${@:2}"; }
+GRAFANA=https://cicd-graf-metrics-wcus-dkechtfecuadeuaw.wcus.grafana.azure.com
+g(){ curl -fsS -H "Authorization: Bearer $(tok ce34e7e5-485f-4d76-964f-b3d2b16d1e4f)" -H 'Content-Type: application/json' "$GRAFANA/api/$1" "${@:2}"; }
+EOF
+AMW_ID=$(az monitor account show --subscription 9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb -n ci-prod-aks-weu-mac -g ci-prod-aks-mac-weu-rg --query id -o tsv)
+echo "AMW_ID='$AMW_ID'; AMW='$(az monitor account show --ids "$AMW_ID" --query metrics.prometheusQueryEndpoint -o tsv)'" >> "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"
+. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"
+ado "pipelines/978/runs/$REL_ID?api-version=7.1" | jq '{state,result,createdDate,finishedDate,version:.resources.pipelines["_Azureprometheus-collector"].version}'
+ado "build/builds/$REL_ID/timeline?api-version=7.1" > "$OUT/timeline-978.json"
+jq -r '.records[]|select(.type=="Stage" or .type=="Job" or .type=="Task")|[.type,.name,.state,(.result//""),(.startTime//""),(.finishTime//"")]|join("|")' "$OUT/timeline-978.json"
+```
+
+Shell state may not persist between tool calls, so start every later command with `. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"`. The evidence link for a run is `https://dev.azure.com/github-private/azure/_build/results?buildId=<id>&view=logs&j=<recordId>`.
+
+**Deploy and soak windows (helm).**
+
+```bash
+. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"
+az aks get-credentials --subscription 9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb -g ci-prod-aks-mac-weu-rg -n ci-prod-aks-mac-weu --overwrite-existing -o none && kubelogin convert-kubeconfig -l azurecli
+kubectl config current-context   # must be ci-prod-aks-mac-weu
+helm --kube-context ci-prod-aks-mac-weu history ama-metrics -n default --max 30 -o json | jq -r '.[]|[.revision,.updated,.status,.app_version]|@tsv'
+```
+
+- **Candidate revision:** the first revision whose `app_version` equals `candidateTag`. `deploy-window` fails if there is none in the last 30 revisions or its status is `failed`. It is `warn` if the revision time differs from `deployedAt`, or from the finish of the 978 task `Deploy to ci-prod-aks-mac-weu`, by more than 30 minutes.
+- **Window:** `WIN_START` is the later of `deployedAt` and the revision time. Append `WIN_START=<RFC3339>` to `$OUT/.rt.sh` so later commands see it. The window ends at `EVAL_END` (the soak end, or now if the soak hasn't ended). Evaluate only `kubectl logs --timestamps --since-time=$WIN_START`, events after `WIN_START`, and AMW/Grafana ranges `[WIN_START, EVAL_END]`. There is no avoid window: the nightly liveness run doesn't target ci-prod, so every restart and gap counts.
+- **`soak-window`:** `pass` when now ≥ `SOAK_END` and the newest revision is still the candidate with status `deployed`. It is `skipped` (so the verdict is UNVERIFIED) when the soak hasn't ended, or when a newer revision replaced the candidate. In both cases, still run every check and report what you saw. After a replacement at time T, mark the live checks (`pod-status` through `grafana-dashboards`) `skipped` with that revision as evidence, keeping only `fail` results whose evidence predates T.
+- **Final re-check:** re-run `helm history` as the last step and apply the replacement rule if a newer revision appeared during the run.
+
+**Restart history, ingestion continuity and Grafana.** Pods that are re-created (for example, by node upgrades) lose their `restartCount`, so also take restart history from AMW. Step 6b uses 5-minute points instead of 1-hour points. The baseline is `[deployedAt − 2h, deployedAt)`, and the evaluation range starts at `deployedAt + 10m`, so the rollout dip is ignored.
+
+```bash
+. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"
+amw query_range --data-urlencode step=300 --data-urlencode "start=$WIN_START" --data-urlencode "end=$EVAL_END" \
+  --data-urlencode 'query=sum by (pod, container) (increase(kube_pod_container_status_restarts_total{cluster="ci-prod-aks-mac-weu",namespace="kube-system",pod=~"ama-metrics.*"}[5m])) > 0' \
+| jq -r '.data.result[]|.metric.pod+"/"+.metric.container+" "+([.values[]|.[0]|todate]|join(","))'
+for m in EventsPerMinuteIngested ActiveTimeSeries EventsDropped TimeSeriesSamplesDropped; do
+  az monitor metrics list --resource "$AMW_ID" --metric "$m" --interval PT5M --aggregation Maximum --start-time "$(at "$DEPLOYED_AT" -7200)" --end-time "$EVAL_END" -o json \
+  | jq -r --arg m "$m" --arg d "$DEPLOYED_AT" --arg e "$(at "$DEPLOYED_AT" 600)" '
+      def avg: if length>0 then add/length else null end;
+      [.value[0].timeseries[]?.data[]? | select(.maximum != null) | {t:.timeStamp[0:19], v:.maximum}] as $p
+      | [$p[] | select(.t < $d[0:19]) | .v] as $b | [$p[] | select(.t >= $e[0:19]) | .v] as $a
+      | (reduce ($a[] > ($b|max // 0)) as $x ({c:0,r:0}; if $x then .c+=1 | .r=([.r,.c]|max) else .c=0 end) | .r) as $run
+      | "\($m): before avg \($b|avg) (max \($b|max)), after avg \($a|avg), change \(if ($b|avg // 0)>0 and ($a|length)>0 then "\(($a|avg)/($b|avg)*100-100|floor)%" else "n/a" end), longest run above baseline max \($run)x5m, points \($b|length)/\($a|length)"'
+done
+g datasources/uid/ci-prod-aks-weu-mac | jq -r .url   # pre-flight: must equal $AMW
+for t in kubernetes-mixin node-exporter-mixin 'weatherapp%28custom%29'; do g "search?type=dash-db&tag=$t"; done \
+| jq -rs '[.[][]|select(.folderUid=="azure-managed-prometheus")]|unique_by(.uid)|.[]|[.uid,.title]|@tsv'
+# Per dashboard uid ($DASH): panel title plus its PromQL, with $cluster set and other template variables widened to .+ ($__ macros stay for Grafana)
+g "dashboards/uid/$DASH" | jq -c --arg c ci-prod-aks-mac-weu '.dashboard.panels[]|(., .panels[]?)|select(.targets)
+  |{title, exprs:[.targets[].expr // empty|gsub("\\$\\{?cluster\\}?";$c)|gsub("(=~|!~|!=|=)\"\\$\\{?(?!__)[A-Za-z0-9_]+(:[a-z]+)?\\}?\"";"=~\".+\"")]}'
+# Per expression ($EXPR), over the window in epoch ms ($FROM_MS, $TO_MS): 0 points means "No data" (the Step 7b exemptions still apply)
+jq -n --arg e "$EXPR" --arg from "$FROM_MS" --arg to "$TO_MS" '{from:$from,to:$to,queries:[{refId:"A",datasource:{uid:"ci-prod-aks-weu-mac"},expr:$e,range:true,intervalMs:60000,maxDataPoints:300}]}' \
+| g ds/query -X POST -d @- | jq '[.results[].frames[]?.data.values[1]?|length]|add // 0'
+```
+
+**979 correlation.** If `configTestsRunId` is absent, find the 440 run that built the candidate: `ado "build/builds?definitions=440&buildNumber=$TAG&api-version=7.1"`. The candidate was on `ci-dev-aks-tests` from the finish of that run's `Deploy_AKS_Chart_Test_Cluster` job until the next `main` 440 run's job of the same name started. List those runs with `build/builds?definitions=440&branchName=refs/heads/main&minTime=<finish>&queryOrder=startTimeAscending&\$top=10`. Use the newest completed `main` 979 run that started and finished inside that period. Query it with `build/builds?definitions=979&branchName=refs/heads/main&minTime=<start>&maxTime=<end>&queryOrder=startTimeDescending`. If there is none, the check is `skipped`. Never fall back to an older green run.
+
+**Checks.** Record one `checks[]` entry per row, each exactly once and in this order:
+
+| `name` | Source | Headless rule |
+|--------|--------|---------------|
+| `inputs` | — | Every required key is present; `deployedAt` parses and is in the past; `soakHours` is a positive integer. |
+| `release-run-978` | Release pipeline | `state == completed`, `result == succeeded`, and the `_Azureprometheus-collector` resource `version == candidateTag`. `failed`/`canceled` → `fail`, naming the failed task (for example `Check images and ARC chart are pushed to MCR` or `Install extension on ci-prod-arc-wcus`). Still running → `skipped`. |
+| `deploy-window`, `soak-window` | helm | The rules above. |
+| `config-processing-979` | Config-Processing Pipeline Check | Pass only when the run is `completed`/`succeeded`, and every `Run tests for …` task and the setup tasks `Test ConfigTests workflow setup` and `Test HPA compatibility and KSM chart arguments` succeeded with no `metadata.resourceVersion` apply error. Failed tasks or a `partiallySucceeded` run → `fail`, listing the scenarios. Running, missing or uncorrelated → `skipped`. |
+| `pod-status`, `pod-restarts`, `container-logs`, `probes` | Steps 1–4 | Existing rules inside the window. `pod-restarts` also counts every AMW restart sample, and any unexplained restart fails. |
+| `config-sources`, `replicaset-config`, `daemonset-config` | Steps 5a–5c | Existing rules. Use a free local port and always kill the port-forward. |
+| `metrics-ingestion` | Step 6 | Existing rule, using `$AMW`. |
+| `amw-platform-metrics` | Step 6b | `fail` when `EventsPerMinuteIngested` or `ActiveTimeSeries` changes by −15% or worse, or when `EventsDropped` or `TimeSeriesSamplesDropped` stays above the baseline maximum for 3 or more consecutive points. `warn` when a volume metric rises more than 15%, or a dropped metric exceeds the baseline maximum for 1–2 points. `skipped` when either range has no points. |
+| `grafana-data` | Step 7a | Existing rule. Also, a `query_range` of `count(up{cluster="ci-prod-aks-mac-weu"})` over the window has no gap longer than 10 minutes. |
+| `grafana-dashboards` | Step 7b | The API route above. Optional, because Step 7a has already confirmed the data. |
+
+Map PASS or ✅ → `pass`, WARN or ⚠️ → `warn`, FAIL or ❌ → `fail`, and ⏭️ or UNVERIFIED → `skipped`. Put what the report's Evidence column would hold in `details`.
+
+**Verdict:** `NOT_READY` if any check is `fail`; otherwise `UNVERIFIED` if a required check is `skipped` or missing (every check except `grafana-dashboards` is required); otherwise `READY` (`warn` is allowed). For each blocker, call `unblock` with one concrete step. For example: "re-run this validation after `<SOAK_END>`", or "investigate the restarts of `<pod>/<container>` at `<time>`". Write `report.md` from the Summary template, with **Result** set to READY, NOT READY or UNVERIFIED and the window stated. Then write and validate the verdict in one command. On success the scratch files are removed.
+
+```bash
+. "$RELEASE_TRAIN_OUTPUT_DIR/.rt.sh"; touch "$OUT/.checks.jsonl" "$OUT/.unblock.jsonl"
+SUMMARY="..."   # one paragraph: candidate, soak window, failures and gaps
+REQUIRED='["inputs","release-run-978","deploy-window","soak-window","config-processing-979","pod-status","pod-restarts","container-logs","probes","config-sources","replicaset-config","daemonset-config","metrics-ingestion","amw-platform-metrics","grafana-data"]'
+jq -s --arg tag "$TAG" --arg summary "$SUMMARY" --argjson req "$REQUIRED" --slurpfile unblock "$OUT/.unblock.jsonl" '
+  ([.[] | select(.status=="fail" or (.status=="skipped" and (.name|IN($req[])))) | "\(.name): \(.details)"]
+   + [$req - [.[].name] | select(length>0) | "not evaluated: \(join(", "))"]) as $b
+  | (if any(.[]; .status=="fail") then "NOT_READY" elif ($b|length)>0 then "UNVERIFIED" else "READY" end) as $v
+  | {schemaVersion:1, skill:"validate-release-ready-image-ciprod", verdict:$v, candidateTag:$tag, summary:$summary, checks:., blockers:$b,
+     unblockSteps:(if $v=="READY" then [] elif ($unblock|length)>0 then $unblock else ["Resolve the blockers above, then re-run this validation"] end),
+     generatedAt:(now|floor|todate)}' "$OUT/.checks.jsonl" > "$OUT/verdict.json"
+jq -e --arg tag "$TAG" '.schemaVersion==1 and .skill=="validate-release-ready-image-ciprod" and .candidateTag==$tag and (.summary|length)>0 and .summary!="..."
+  and (.verdict|IN("READY","NOT_READY","UNVERIFIED")) and (.generatedAt|test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))
+  and all(.checks[]; .status|IN("pass","fail","warn","skipped"))
+  and (if .verdict=="READY" then (.blockers|length)==0 and all(.checks[]; .status!="fail")
+       else (.blockers|length)>0 and (.unblockSteps|length)>0 end)' "$OUT/verdict.json" >/dev/null \
+  && rm -f "$OUT/.checks.jsonl" "$OUT/.unblock.jsonl" "$OUT/.rt.sh" || echo "verdict.json invalid: fix and rewrite it"
+```
+
 ## Agent Execution Plan
 
 **IMPORTANT**: You MUST execute ALL of the following steps in order. Do NOT skip any step. Do NOT declare the image "ready" until every step is complete.
