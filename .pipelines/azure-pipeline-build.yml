@@ -52,6 +52,11 @@ extends:
       image: ci-1es-managed-ubuntu-2204
       os: linux
     sdl:
+      severity: Warning
+      tsa:
+        enabled: true
+      credscan:
+        enabled: true
       sourceAnalysisPool:
         name: Azure-Pipelines-CI-Test-EO
         image: ci-1es-managed-windows-2022
@@ -1172,16 +1177,14 @@ extends:
             PublishProcessedResults: true
             AllTools: true
             ToolLogsNotFoundAction: 'Standard'
-        - task: PostAnalysis@2
-          displayName: 'SDL: Post-Build Analysis'
+        - task: TSAUpload@2
+          displayName: 'SDL: upload supported findings through TSA'
+          condition: succeededOrFailed()
           inputs:
-            GdnBreakAllTools: false
-            GdnBreakGdnToolBinSkim: true
-            GdnBreakGdnToolBinSkimSeverity: 'Warning'
-            GdnBreakGdnToolGosec: true
-            GdnBreakGdnToolGosecSeverity: 'Warning'
-            GdnBreakGdnToolSemmle: true
-            GdnBreakGdnToolSemmleSeverity: 'Warning'
+            GdnPublishTsaConfigFile: '$(Build.SourcesDirectory)/.config/tsaoptions.json'
+            GdnPublishTsaOnboard: true
+            GdnPublishTsaPolicy: MicrosoftCanary
+            GdnPublishTsaPolicyMinimumSeverity: Warning
       - job: Linux_CCP_Prometheus_Collector
         displayName: "Build: linux CCP prometheus-collector image"
         pool:
@@ -1356,16 +1359,14 @@ extends:
             PublishProcessedResults: true
             AllTools: true
             ToolLogsNotFoundAction: 'Standard'
-        - task: PostAnalysis@2
-          displayName: 'SDL: Post-Build Analysis'
+        - task: TSAUpload@2
+          displayName: 'SDL: upload supported findings through TSA'
+          condition: succeededOrFailed()
           inputs:
-            GdnBreakAllTools: false
-            GdnBreakGdnToolBinSkim: true
-            GdnBreakGdnToolBinSkimSeverity: 'Warning'
-            GdnBreakGdnToolGosec: true
-            GdnBreakGdnToolGosecSeverity: 'Warning'
-            GdnBreakGdnToolSemmle: true
-            GdnBreakGdnToolSemmleSeverity: 'Warning'
+            GdnPublishTsaConfigFile: '$(Build.SourcesDirectory)/.config/tsaoptions.json'
+            GdnPublishTsaOnboard: true
+            GdnPublishTsaPolicy: MicrosoftCanary
+            GdnPublishTsaPolicyMinimumSeverity: Warning
       - job: Linux_Target_Allocator_AMD64
         displayName: "Build: AMD64 target allocator image"
         pool:
