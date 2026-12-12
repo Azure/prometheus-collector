@@ -43,6 +43,7 @@ steps:
       }
       kubectl apply -f - <<< "$windows_manifest"
       kubectl rollout status deployment/prometheus-reference-app -n default --timeout=20m
+      kubectl rollout status deployment/win-prometheus-reference-app -n default --timeout=20m
   env:
     REFAPP_RESOURCE_GROUP: ${{ parameters.resourceGroup }}
     REFAPP_CLUSTER_NAME: ${{ parameters.clusterName }}
