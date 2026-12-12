@@ -54,7 +54,7 @@ extends:
     sdl:
       severity: Warning
       tsa:
-        enabled: true
+        enabled: ${{ and(ne(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}
       credscan:
         enabled: true
       sourceAnalysisPool:
@@ -1177,9 +1177,19 @@ extends:
             PublishProcessedResults: true
             AllTools: true
             ToolLogsNotFoundAction: 'Standard'
+        - task: PostAnalysis@2
+          displayName: 'SDL: Post-Build Analysis'
+          inputs:
+            GdnBreakAllTools: false
+            GdnBreakGdnToolBinSkim: true
+            GdnBreakGdnToolBinSkimSeverity: 'Warning'
+            GdnBreakGdnToolGosec: true
+            GdnBreakGdnToolGosecSeverity: 'Warning'
+            GdnBreakGdnToolSemmle: true
+            GdnBreakGdnToolSemmleSeverity: 'Warning'
         - task: TSAUpload@2
           displayName: 'SDL: upload supported findings through TSA'
-          condition: succeededOrFailed()
+          condition: and(succeededOrFailed(), eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true))
           inputs:
             GdnPublishTsaConfigFile: '$(Build.SourcesDirectory)/.config/tsaoptions.json'
             GdnPublishTsaOnboard: true
@@ -1359,9 +1369,19 @@ extends:
             PublishProcessedResults: true
             AllTools: true
             ToolLogsNotFoundAction: 'Standard'
+        - task: PostAnalysis@2
+          displayName: 'SDL: Post-Build Analysis'
+          inputs:
+            GdnBreakAllTools: false
+            GdnBreakGdnToolBinSkim: true
+            GdnBreakGdnToolBinSkimSeverity: 'Warning'
+            GdnBreakGdnToolGosec: true
+            GdnBreakGdnToolGosecSeverity: 'Warning'
+            GdnBreakGdnToolSemmle: true
+            GdnBreakGdnToolSemmleSeverity: 'Warning'
         - task: TSAUpload@2
           displayName: 'SDL: upload supported findings through TSA'
-          condition: succeededOrFailed()
+          condition: and(succeededOrFailed(), eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true))
           inputs:
             GdnPublishTsaConfigFile: '$(Build.SourcesDirectory)/.config/tsaoptions.json'
             GdnPublishTsaOnboard: true
