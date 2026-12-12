@@ -52,11 +52,6 @@ extends:
       image: ci-1es-managed-ubuntu-2204
       os: linux
     sdl:
-      severity: Warning
-      tsa:
-        enabled: true
-      credscan:
-        enabled: true
       sourceAnalysisPool:
         name: Azure-Pipelines-CI-Test-EO
         image: ci-1es-managed-windows-2022
@@ -837,14 +832,6 @@ extends:
             PublishProcessedResults: true
             AllTools: true
             ToolLogsNotFoundAction: 'Standard'
-        - task: TSAUpload@2
-          displayName: 'SDL: upload supported binary-job findings to TSA'
-          condition: succeededOrFailed()
-          inputs:
-            GdnPublishTsaConfigFile: '$(Build.SourcesDirectory)/.config/tsaoptions.json'
-            GdnPublishTsaOnboard: true
-            GdnPublishTsaPolicy: MicrosoftCanary
-            GdnPublishTsaPolicyMinimumSeverity: Warning
       - job: Linux_Prometheus_Collector_ARM64
         displayName: 'Build: linux ARM64 prometheus-collector image'
         pool:
@@ -1158,13 +1145,16 @@ extends:
             PublishProcessedResults: true
             AllTools: true
             ToolLogsNotFoundAction: 'Standard'
-        - task: TSAUpload@2
-          displayName: 'SDL: file findings through TSA'
+        - task: PostAnalysis@2
+          displayName: 'SDL: Post-Build Analysis'
           inputs:
-            GdnPublishTsaConfigFile: '$(Build.SourcesDirectory)/.config/tsaoptions.json'
-            GdnPublishTsaOnboard: true
-            GdnPublishTsaPolicy: MicrosoftCanary
-            GdnPublishTsaPolicyMinimumSeverity: Warning
+            GdnBreakAllTools: false
+            GdnBreakGdnToolBinSkim: true
+            GdnBreakGdnToolBinSkimSeverity: 'Warning'
+            GdnBreakGdnToolGosec: true
+            GdnBreakGdnToolGosecSeverity: 'Warning'
+            GdnBreakGdnToolSemmle: true
+            GdnBreakGdnToolSemmleSeverity: 'Warning'
       - job: Linux_CCP_Prometheus_Collector
         displayName: "Build: linux CCP prometheus-collector image"
         pool:
@@ -1339,13 +1329,16 @@ extends:
             PublishProcessedResults: true
             AllTools: true
             ToolLogsNotFoundAction: 'Standard'
-        - task: TSAUpload@2
-          displayName: 'SDL: file findings through TSA'
+        - task: PostAnalysis@2
+          displayName: 'SDL: Post-Build Analysis'
           inputs:
-            GdnPublishTsaConfigFile: '$(Build.SourcesDirectory)/.config/tsaoptions.json'
-            GdnPublishTsaOnboard: true
-            GdnPublishTsaPolicy: MicrosoftCanary
-            GdnPublishTsaPolicyMinimumSeverity: Warning
+            GdnBreakAllTools: false
+            GdnBreakGdnToolBinSkim: true
+            GdnBreakGdnToolBinSkimSeverity: 'Warning'
+            GdnBreakGdnToolGosec: true
+            GdnBreakGdnToolGosecSeverity: 'Warning'
+            GdnBreakGdnToolSemmle: true
+            GdnBreakGdnToolSemmleSeverity: 'Warning'
       - job: Linux_Target_Allocator_AMD64
         displayName: "Build: AMD64 target allocator image"
         pool:

@@ -1,9 +1,0 @@
-{
-  "instanceUrl": "https://msazure.visualstudio.com",
-  "projectName": "InfrastructureInsights",
-  "areaPath": "InfrastructureInsights\\K8sMonitoring",
-  "notificationAliases": [
-    "VMCPI@microsoft.com"
-  ],
-  "codebaseName": "Azure_prometheus-collector_main"
-}
