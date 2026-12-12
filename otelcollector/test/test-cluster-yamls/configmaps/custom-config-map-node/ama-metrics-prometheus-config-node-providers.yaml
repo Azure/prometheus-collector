@@ -1,0 +1,17 @@
+# Custom scrape config used to test restrict_prometheus_config_providers = true.
+# The env provider reference must make the validator reject the custom config, so
+# only default scrape targets are used.
+kind: ConfigMap
+apiVersion: v1
+data:
+  prometheus-config: |-
+    scrape_configs:
+    - job_name: provider-guard
+      scrape_interval: 30s
+      static_configs:
+      - targets: ['localhost:65534']
+        labels:
+          provider_guard: '${env:HOSTNAME}'
+metadata:
+  name: ama-metrics-prometheus-config-node
+  namespace: kube-system

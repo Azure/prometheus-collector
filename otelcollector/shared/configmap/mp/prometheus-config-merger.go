@@ -1645,15 +1645,45 @@ func prometheusConfigMerger(operatorEnabled bool) {
 	prometheusConfigMap := parseConfigMap()
 
 	if len(prometheusConfigMap) > 0 {
+		setCustomConfigRefTelemetry(prometheusConfigMap)
 		modifiedPrometheusConfigString := setGlobalScrapeConfigInDefaultFilesIfExists(prometheusConfigMap)
 		writeDefaultScrapeTargetsFile(operatorEnabled)
 		// Set label limits for every custom scrape job, before merging the default & custom config
 		labellimitedconfigString := setLabelLimitsPerScrape(modifiedPrometheusConfigString)
-		mergeDefaultAndCustomScrapeConfigs(labellimitedconfigString, mergedDefaultConfigs)
+		fsRestrictedConfigString := dropScrapeConfigsWithFileAccess(labellimitedconfigString)
+		mergeDefaultAndCustomScrapeConfigs(fsRestrictedConfigString, mergedDefaultConfigs)
 		shared.EchoSectionDivider("End Processing - prometheusConfigMerger, Done Merging Default and Custom Prometheus Config")
 	} else {
 		setDefaultFileScrapeInterval("30s")
 		writeDefaultScrapeTargetsFile(operatorEnabled)
 		shared.EchoSectionDivider("End Processing - prometheusConfigMerger, Done Writing Default Prometheus Config")
 	}
+}
+
+func dropScrapeConfigsWithFileAccess(prometheusConfigString string) string {
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("AZMON_DENY_ARBITRARY_FS_ACCESS")), "true") {
+		return prometheusConfigString
+	}
+
+	filtered, dropped, err := shared.DropScrapeConfigsWithFileRefs(prometheusConfigString)
+	if err != nil {
+		// Fail closed: with the restriction enabled, custom config that cannot be checked is not used.
+		shared.EchoError(fmt.Sprintf("deny_arbitrary_fs_access is enabled and the custom Prometheus config could not be checked (%v). Dropping all custom scrape configuration; only default scrape targets are used.", err))
+		return ""
+	}
+	for _, item := range dropped {
+		shared.EchoError(fmt.Sprintf("Dropping custom Prometheus config %s: deny_arbitrary_fs_access is enabled and it reads files from the collector filesystem. Supply credentials inline instead.", item))
+	}
+	return filtered
+}
+
+// Reported whether or not the restrictions are enabled, to decide whether they can default on.
+// Invalid config is already reported through AZMON_INVALID_CUSTOM_PROMETHEUS_CONFIG.
+func setCustomConfigRefTelemetry(prometheusConfigString string) {
+	fileFields, providers, err := shared.PrometheusConfigRefUsage(prometheusConfigString)
+	if err != nil {
+		return
+	}
+	shared.SetEnvAndSourceBashrcOrPowershell("AZMON_CUSTOM_CONFIG_FILE_REF_FIELDS", strings.Join(fileFields, ","), true)
+	shared.SetEnvAndSourceBashrcOrPowershell("AZMON_CUSTOM_CONFIG_PROVIDER_REFS", strings.Join(providers, ","), true)
 }
