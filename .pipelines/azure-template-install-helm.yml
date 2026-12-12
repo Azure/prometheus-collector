@@ -4,6 +4,7 @@ parameters:
   default: 'succeeded()'
 
 steps:
+# HelmInstaller@1 downloads from get.helm.sh, which network isolation disallows; use MCR instead.
 - bash: |
     set -euo pipefail
     helm_container=$(docker create --platform linux/amd64 'mcr.microsoft.com/oss/v2/helm/helm:v3.15.2@sha256:da87c61cbf3d863b125e679df95c6b229dc5fc741db0d886a9027eebe074e5f4')
