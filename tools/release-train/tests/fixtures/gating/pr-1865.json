@@ -1,0 +1,48 @@
+{
+  "_note": "Real PR Azure/prometheus-collector#1865 (OPEN when fetched 2026-12-11) in the conductor's GraphQL node shape. Body scrubbed. Human logins replaced with octocat.",
+  "number": 1865,
+  "title": "fix(upgrade): align prometheus-ui shared modules with the collector builder",
+  "body": "[comment]: # (Note that your PR title should follow the conventional commit format: https://conventionalcommits.org/en/v1.0.0/#summary)\n# PR Description\n\n`upgrade.sh` Step 7 copied only three direct requirements from the collector builder into `otelcollector/prometheus-ui` (`prometheus/common`, `exporter-toolkit`, `otelhttp`), deleted every `// indirect` line and ran `go mod tidy`. Tidy then set indirect modules to the minimum version the remaining requirements need. That version can be older than the CVE-fixed one already pinned in the builder.\n\nThat is how #1841 left `golang.org/x/net v0.61.0` in `prometheus-ui/go.mod`, while `opentelemetry-collector-builder` and `otel-allocator` were both on `v0.62.0`. The difference showed up as a residual finding on the `prometheusui` binary.\n\nAfter tidy, the step now raises any `prometheus-ui` requirement that the builder pins at a higher version, using `go get mod@builderVersion`, and then runs tidy again. It never downgrades.\n\nValidation: I ran the new block against a copy of main's `prometheus-ui`. It upgraded `golang.org/x/net` v0.61.0 => v0.62.0, `golang.org/x/time` v0.15.0 => v0.16.0, `prometheus/client_golang` v1.23.2 => v1.25.0 and `prometheus/procfs` v0.21.0 => v0.22.0. After that, `go build .` and `go mod verify` both passed; the build used a placeholder `static/` because the UI assets are generated. I didn't run the full `upgrade.sh`, which needs a new upstream release.\n\n[comment]: # (The below checklist is for PRs adding new features. If a box is not checked, add a reason why it's not needed.)\n# New Feature Checklist\n\nN/A, this is a build script fix.\n\n[comment]: # (The below checklist is for code changes. Not all boxes necessarily need to be checked. Build, doc, and template changes do not need to fill out the checklist.)\n# Tests Checklist\n\nN/A, this is a build script change. It takes effect on the next otelcollector upgrade PR, which runs the normal CI.",
+  "url": "https://github.com/Azure/prometheus-collector/pull/1865",
+  "isDraft": true,
+  "createdAt": "2026-12-09T19:43:45Z",
+  "author": {
+    "login": "octocat",
+    "__typename": "User"
+  },
+  "headRefName": "octocat/prom-sre-agent-nightly-cve",
+  "baseRefName": "main",
+  "headRefOid": "eba4ec655806d46d2a7eed4516552807446bb257",
+  "labels": {
+    "nodes": [
+      {
+        "name": "size/S"
+      }
+    ]
+  },
+  "assignees": {
+    "nodes": []
+  },
+  "reviewDecision": "REVIEW_REQUIRED",
+  "mergeable": "MERGEABLE",
+  "autoMergeRequest": null,
+  "files": {
+    "totalCount": 1,
+    "nodes": [
+      {
+        "path": "internal/otel-upgrade-scripts/upgrade.sh"
+      }
+    ]
+  },
+  "commits": {
+    "nodes": [
+      {
+        "commit": {
+          "statusCheckRollup": {
+            "state": "SUCCESS"
+          }
+        }
+      }
+    ]
+  }
+}

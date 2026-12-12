@@ -1,0 +1,160 @@
+"""SafeFly V2 draft client: the anticipated window, the two saves, their failures and dry runs."""
+from __future__ import annotations
+
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+
+from release_train.guard import DryRunStop, Guard
+from release_train.safefly import SafeFly, SafeFlyError, fmt_time, window
+from tests.fakes import FakeSafeFlyApi
+from tests.test_core import load_cfg, utc
+
+PST = timezone(timedelta(hours=-8))
+RUN_ID = 135500
+RUN_URL = f"https://dev.azure.com/github-private/azure/_build/results?buildId={RUN_ID}"
+SERVICE_ID, CHANGE_TYPE_ID = "11111111-2222-4333-8444-555555555555", "66666666-7777-4888-9999-aaaaaaaaaaaa"
+VALUES = {"start": "2027-01-12T18:00:00", "end": "2027-01-22T18:00:00", "tag": "7.7.0-main-01-08-2027-0123abcd",
+          "empty": ""}
+# The form asks everything the train answers except core.health_monitoring and core.notes. It also asks core.blank,
+# whose answer is empty and so never sent, and core.unrelated, which the train has no answer for.
+FORM = ("core.sdp", "core.orchestrator_name", "core.rollback_strategy", "ado.build_na", "ev2.servicegroup",
+        "core.team_assessed_risk", "core.team_risk.justification", "ev2.build", "ado.build", "core.window",
+        "core.blank", "core.unrelated")
+
+
+class WindowTest(unittest.TestCase):
+    def test_starts_at_the_next_whole_hour(self):
+        self.assertEqual(window(utc(2027, 1, 12, 17, 15), 240), (utc(2027, 1, 12, 18), utc(2027, 1, 22, 18)))
+        self.assertEqual(window(utc(2027, 1, 12, 18, 0, 1), 1), (utc(2027, 1, 12, 19), utc(2027, 1, 12, 20)))
+        self.assertEqual(window(utc(2027, 1, 12, 18), 2), (utc(2027, 1, 12, 18), utc(2027, 1, 12, 20)),
+                         "a queue time on the hour is kept")
+
+    def test_is_in_utc(self):
+        start, end = window(datetime(2027, 1, 12, 9, 15, tzinfo=PST), 1.5)
+        self.assertEqual((start, end), (utc(2027, 1, 12, 18), utc(2027, 1, 12, 19, 30)))
+        self.assertEqual((start.utcoffset(), end.utcoffset()), (timedelta(0), timedelta(0)))
+
+    def test_time_format_is_utc_without_a_suffix(self):
+        self.assertEqual(fmt_time(datetime(2027, 1, 12, 10, 0, 5, 123456, tzinfo=PST)), "2027-01-12T18:00:05")
+
+
+class DraftTest(unittest.TestCase):
+    def setUp(self):
+        self.cfg = load_cfg()
+        self.sf = self.cfg["safefly"]
+        self.sf.update(serviceId=SERVICE_ID, changeTypeId=CHANGE_TYPE_ID, baseUrl="https://safefly.example/api/v1.0/",
+                       leaseIds=["lease-1", " ", "", "lease-2"],
+                       extraAnswers={"core.window": "{start} to {end}", "core.notes": "build {tag} {unknown}",
+                                     "core.blank": "{empty}"})
+        self.logs: list = []
+        self.tokens: list = []
+        self.guard = Guard(False, self.logs.append)
+
+    def client(self, request, guard: Guard | None = None) -> SafeFly:
+        def token():
+            self.tokens.append(1)
+            return "sf-token"
+
+        return SafeFly(self.cfg, token, guard or self.guard, self.logs.append, request=request)
+
+    def draft(self, request, guard: Guard | None = None):
+        return self.client(request, guard).draft(RUN_ID, RUN_URL, "the title", "the description", VALUES)
+
+    def portal(self, display_id: str) -> str:
+        return ("https://ms.portal.azure.com/#view/Microsoft_SafeflyV2/ChangeRequestView.ReactView/requestId/"
+                + display_id)
+
+    def test_saves_a_draft_then_its_answers(self):
+        api = FakeSafeFlyApi(questions=FORM)
+        draft = self.draft(api)
+        (req_id, saved), = api.drafts.items()
+        self.assertEqual(draft, {"id": req_id, "displayId": "SF-1001", "url": self.portal("SF-1001"), "answered": 10,
+                                 "missing": ["core.health_monitoring", "core.notes"]})
+        self.assertEqual([(s["method"], s["url"], s["headers"]) for s in api.saves],
+                         [("POST", "https://safefly.example/api/v1.0/requests/save",
+                           {"Authorization": "Bearer sf-token"})] * 2)
+        self.assertEqual(len(self.tokens), 1)
+        first, second = (s["body"] for s in api.saves)
+        self.assertEqual(first, {
+            "changeTitle": "the title", "changeDescription": "the description", "franchiseId": self.sf["franchiseId"],
+            "changeTypeId": CHANGE_TYPE_ID, "serviceId": SERVICE_ID, "answers": [],
+            "requestExceptions": [{"requestExceptionId": "lease-1", "exceptionType": 1},
+                                  {"requestExceptionId": "lease-2", "exceptionType": 1}]})
+        self.assertEqual(dict(second, requestId=None, answers=[]), dict(first, requestId=None))
+        self.assertEqual(second["requestId"], req_id)
+        fixed = {k: v for k, v in self.sf["fixedAnswers"].items() if k != "core.health_monitoring"}
+        self.assertEqual(saved["answers"], dict(fixed, **{
+            "core.team_assessed_risk": "Low", "core.team_risk.justification": self.sf["riskJustification"],
+            "ev2.build": str(RUN_ID), "ado.build": RUN_URL,
+            "core.window": "2027-01-12T18:00:00 to 2027-01-22T18:00:00"}))
+        self.assertIn("SafeFly form has no question(s) core.health_monitoring, core.notes; left unanswered", self.logs)
+        self.assertEqual(self.guard.actions, [f"save a SafeFly V2 draft for AKS rollout run {RUN_ID}"])
+
+    def test_answers_fill_placeholders_and_drop_empty_values(self):
+        self.sf.update(teamRisk="", riskJustification="")
+        answers = self.client(FakeSafeFlyApi()).answers(RUN_ID, RUN_URL, VALUES)
+        self.assertEqual(answers["core.notes"], "build 7.7.0-main-01-08-2027-0123abcd {unknown}")
+        self.assertEqual(answers["core.team_assessed_risk"], "Low")
+        self.assertNotIn("core.blank", answers)
+        self.assertNotIn("core.team_risk.justification", answers)
+
+    def test_a_failed_first_save_leaves_no_draft(self):
+        api = FakeSafeFlyApi(questions=FORM, fail={1: 403})
+        with self.assertRaises(SafeFlyError) as ctx:
+            self.draft(api)
+        self.assertEqual(str(ctx.exception), "SafeFly draft creation failed: HTTP 403: the request failed")
+        self.assertIsNone(ctx.exception.draft)
+        self.assertEqual((len(api.saves), api.drafts), (1, {}))
+
+    def test_a_reply_without_the_draft_ids_is_an_error(self):
+        for reply in (None, {}, {"id": "req-1"}, {"displayId": "SF-1"}):
+            with self.subTest(reply=reply):
+                bodies = []
+
+                def request(method, url, headers, body):
+                    bodies.append(body)
+                    return reply
+
+                with self.assertRaises(SafeFlyError) as ctx:
+                    self.draft(request)
+                self.assertEqual(str(ctx.exception), "SafeFly did not return a request id and displayId")
+                self.assertIsNone(ctx.exception.draft)
+                self.assertEqual(len(bodies), 1, "no answers are saved without a draft")
+
+    def test_a_failed_answer_save_hands_back_the_draft(self):
+        api = FakeSafeFlyApi(questions=FORM, fail={2: 500})
+        with self.assertRaises(SafeFlyError) as ctx:
+            self.draft(api)
+        (req_id, saved), = api.drafts.items()
+        self.assertEqual(ctx.exception.draft, {"id": req_id, "displayId": "SF-1001", "url": self.portal("SF-1001"),
+                                               "answered": 10, "missing": ["core.health_monitoring", "core.notes"]})
+        self.assertEqual(str(ctx.exception), "SafeFly draft SF-1001 was created but saving its answers failed: "
+                                             "HTTP 500: the request failed")
+        self.assertEqual(saved["answers"], {})
+
+    def test_a_non_http_answer_save_failure_also_hands_back_the_draft(self):
+        api = FakeSafeFlyApi(questions=FORM)
+
+        def request(method, url, headers, body):
+            reply = api(method, url, headers, body)
+            if body.get("requestId"):
+                json.loads("<html>")  # a 2xx reply that isn't JSON
+            return reply
+
+        with self.assertRaises(SafeFlyError) as ctx:
+            self.draft(request)
+        self.assertEqual(ctx.exception.draft["displayId"], "SF-1001")
+        self.assertEqual(str(ctx.exception), "SafeFly draft SF-1001 was created but saving its answers failed: "
+                                             "JSONDecodeError: Expecting value: line 1 column 1 (char 0)")
+
+    def test_a_dry_run_sends_nothing(self):
+        api = FakeSafeFlyApi(questions=FORM)
+        with self.assertRaises(DryRunStop):
+            self.draft(api, Guard(True, self.logs.append))
+        self.assertEqual((api.saves, self.tokens), ([], []))
+        self.assertEqual(self.logs, [f"DRY-RUN: would save a SafeFly V2 draft for AKS rollout run {RUN_ID}"])
+
+
+if __name__ == "__main__":
+    unittest.main()

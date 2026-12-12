@@ -64,7 +64,137 @@ The following are the formats for the image tags, helm chart versions, and git t
   
 Each merge into `main` will push the image to the public mcr and deploy to the dev clusters. If the pods fail to deploy properly, then after fixing the issue on the cluster, you can go back to the build and click `Rerun failed jobs` to try to re-deploy without having to re-build and re-push the images.
 
+## Automated release train
+
+The release train cuts a release every two weeks without anyone driving it. Each cycle aims for an AKS extension canary on a Tuesday: the first is Tue Jan 12, 2027, then every 14 days. The [release-train pipeline](../../.pipelines/azure-pipeline-release-train.yml) runs the [conductor](../../tools/release-train/README.md) every 15 minutes.
+
+People still:
+- review and approve PRs
+- approve the ADO and EV2 approval gates
+- submit the SafeFly request that the train drafts
+
+Every failure, and every wait for a person, is emailed to ci-prometheus-aks-addons@microsoft.com with the steps that unblock it.
+
+The train runs the version bump PR, release 978, the release-notes PR, AKS rollout 1196 and Arc rollout 1205. It doesn't do the other steps in [Release Process](#release-process): `.trivyignore` cleanup, addon-token-adapter versions, AgentBaker, AKS-RP, the control plane and remote write.
+
+Where to look:
+- **Tracking issue** `Release train <cycle> (v<version>)`, labelled `release-train`: the cycle's checklist, current step, runs and PRs. Cycle commands go here.
+- **Release train control** issue: stop and resume.
+- [Setup and troubleshooting](../../tools/release-train/infra/README.md).
+
+### Schedule
+
+Times are Pacific unless marked UTC. `python3 tools/release-train/conductor.py calendar` prints the dates of the next cycles.
+
+| When | What happens |
+|---|---|
+| Tue 06:00, a week before the canary | **Prep.** Opens the tracking issue, and opens an ME/mdsd/MA upgrade PR if newer packages exist. Labels gating PRs `release-gating`, enables their auto-merge and requests reviews. Comments the cutoff time on the other open PRs. Emails a digest |
+| Thu 13:00 | **Final reminder and freeze.** Comments on gating PRs that are still open. PRs opened later gate the next cycle, except CVE fixes and PRs a maintainer labels |
+| Fri 13:00 | **Cutoff.** Once no gating PR is open, opens the version bump PR and asks for approval. Later merges go to the next release |
+| Friday evening and the weekend | The bump commit's build deploys to the dev clusters. The train runs the config tests (979) and the dev validation skill |
+| Mon 06:00 UTC (Sunday night) | **Release.** Queues 978 pinned to the candidate build, and opens the release-notes PR. Asks for both 978 approvals: deploy to prod clusters, and `Push_Images` |
+| Mon to Tue | 24-hour soak on the prod CI cluster, then the prod validation skill |
+| Tue, early afternoon | **Rollout.** Queues 1196 and drafts the SafeFly request. The email asks you to approve the EV2 request, which starts the canary, and to submit the SafeFly draft |
+| 5–9 days later | 1196's PROD stage finishes, and the sovereign-cloud stages ask for approval |
+| After 1196 | Queues Arc rollout 1205 |
+
+- The times are the earliest each step runs. A late step delays the steps after it, and the canary moves a day at a time.
+- 978 and 1196 aren't queued on weekends or holidays. They wait for the next business day, 06:00 UTC.
+- A cutoff on a holiday moves to the previous business day, and prep and the final reminder move with it.
+- If nothing was merged since the last release, the cycle is skipped.
+- If the previous cycle hasn't queued 978 by the cutoff, the bump PR waits for it.
+- To ship on time, approve the bump PR on Friday afternoon, and the 978 deploy to prod clusters on Monday morning.
+
+### Gating PRs
+
+These PRs must be merged, closed or waived before the bump PR opens:
+- otelcollector and target allocator upgrades
+- MetricsExtension, mdsd and Windows Geneva MA upgrades
+- CVE fixes: PRs that cite CVE or GHSA IDs, SRE Agent remediation PRs, and Dependabot PRs for open alerts
+- all Dependabot PRs to `main`, except ones that only touch the modules `upgrade.sh` regenerates from upstream; the digest asks to close those
+- any PR a maintainer labels `release-gating`
+
+Draft PRs never gate. To waive a PR, remove its `release-gating` label; the train doesn't add it back. While a gating PR is open after the cutoff, the train emails daily.
+
+Each PR's author and assignees get one comment per cycle with the cutoff time, on open non-draft PRs to `main`. Gating PRs get a final reminder on Thursday instead. Dependabot PRs have no human owner, so they're only listed in the emails.
+
+### Approvals
+
+The train emails each approval as soon as it starts waiting, at any hour, with a link. Then one combined reminder an hour lists every approval still waiting. Reminders go out Mon–Fri 07:00–19:00 PT, not on holidays.
+
+| Pipeline | Approvals |
+|---|---|
+| 978 release | `Deploy_to_Prod_Clusters` (environment `Prometheus-Manual-Approval`) and `Push_Images` (EV2) |
+| 1196 AKS rollout | `PROD_Managed_SDP`, which starts the canary; then FF, MC, USSec, USNat, Bleu and Delos |
+| 1205 Arc rollout | PROD, then FF and MC |
+
+- Reminders stop when the approval is granted, the run ends, the cycle is skipped, or the train is stopped.
+- A rerun of a stage asks for a new approval, which gets a new email.
+- The train drafts a SafeFly request for each 1196 run. Submit it from the link in the rollout email; it doesn't gate the EV2 approval. If drafting failed, the email says how to create it with the `create-safefly-request` skill.
+
+### Commands
+
+Comment a command on a release-train issue, at the start of a line. Only users with write access or above can use them, and the train replies to each.
+
+| Command | Where | What it does |
+|---|---|---|
+| `/release stop [--cancel-pending] <reason>` | Any open release-train issue | Stops the train. See [Stop and resume](#stop-and-resume) |
+| `/release resume` | Any open release-train issue | Resumes it |
+| `/release retry` | Tracking issue | Retries the current step: the ME/mdsd/MA upgrade, the bump skill, the candidate build, 979, a validation, 978 or a rollout |
+| `/release skip` | Tracking issue | Ends the cycle and closes an unmerged bump PR. Runs already queued keep going; cancel them in ADO if needed |
+| `/release restart` | Tracking issue | Starts the cycle again from the cutoff, with the minor version after `otelcollector/VERSION` on `main`. Use it after an emergency release, or to release a skipped cycle |
+| `/release override-validation <reason>` | Tracking issue | Accepts a failed 979 run, or a NOT_READY or UNVERIFIED validation |
+| `/release retarget <440 runId>` | Tracking issue | Until 978 is queued: releases another `main` build of this version that contains the bump commit. Its extra PRs are added to the release notes |
+
+### Stop and resume
+
+Stop the train at any time, for example to ship an emergency release. Any of these works:
+- comment `/release stop <reason>` on any open release-train issue
+- add the `release-train-stopped` label to any open release-train issue
+- set the pipeline variable `RELEASE_TRAIN_ENABLED` to `false`
+- queue the release-train pipeline with `action: stop`. This takes effect at once; it doesn't wait for a running tick
+
+A stop halts everything the train does, including approval emails and reminders. One email lists the runs in flight, their pending approvals and the open bot PRs, and says how to cancel an EV2 rollout.
+
+A stop doesn't cancel runs, unless you add `--cancel-pending` or queue it with `cancelPending`. Then the train's 978, 1196 and 1205 runs that are only waiting for an approval are cancelled. Runs that are deploying are never cancelled.
+
+A 978 run that the train didn't queue, such as a hotfix, stops the train by itself. 1196 and 1205 runs pinned to the cycle's candidate are followed like the train's own.
+
+Resume with `/release resume`, by removing the label, or with `action: resume`. If `RELEASE_TRAIN_ENABLED` is `false`, set it back to `true` as well; a stop made only with the variable ends when it's set back.
+
+On resume, the train checks for releases made while it was stopped. A cycle whose version, or a newer one, already shipped is closed as superseded; the next cycle runs on schedule. Any other cycle continues where it stopped.
+
+To skip a time gate once, queue the pipeline with `forceStep`; see the [conductor README](../../tools/release-train/README.md#command-line).
+
+### Emails
+
+Subjects look like `[prometheus-collector release v7.7.0] FAILED: ...`. Each email says what happened and how to unblock it:
+
+| Email | What to do |
+|---|---|
+| APPROVAL NEEDED: version bump PR, or release-notes PR | Review and approve; auto-merge is on |
+| APPROVAL NEEDED: `<pipeline> <stage>`, or REMINDER | Approve the gate from the link. For `PROD_Managed_SDP`, also submit the SafeFly draft |
+| ACTION REQUIRED: gating PRs, or version bump blocked | Merge or close each listed PR, or remove its `release-gating` label |
+| ACTION REQUIRED: version bump PR closed | Reopen it, `/release retry` for a new one, or `/release skip` |
+| ACTION REQUIRED: `otelcollector/VERSION` changed under the bump PR | `/release restart` |
+| ACTION REQUIRED: version bump skill still running after 3 hours | Cancel the skill run if it's stuck, then `/release retry` |
+| ACTION REQUIRED: no build for the version bump commit | Queue build 440 on `main` for the commit, or `/release retarget <440 runId>` |
+| ACTION REQUIRED: validation NOT_READY or UNVERIFIED | Follow the steps in the email, then `/release retry`, `/release override-validation <reason>` or `/release retarget <440 runId>` |
+| ACTION REQUIRED: release-notes PR closed, or can't fill the image tags | Fill the `<TBD>` image tags in `RELEASENOTES.md` by hand. The release isn't affected |
+| FAILED: ME/mdsd/MA upgrade step | `/release retry` before the cutoff, or run the `upgrade-me-mdsd` skill by hand |
+| FAILED: version bump PR could not be prepared | `/release retry`, or open the bump PR by hand; the train continues once it merges |
+| FAILED: candidate build | Rerun the build's failed stages, `/release retarget <440 runId>`, or `/release skip` |
+| FAILED: a run or stage of 979, 978, 1196 or 1205 | Fix the cause and rerun the failed stage; the train follows the run. Or `/release retry` for a new run, or `/release skip`. For rollouts, look for an EV2 conflict with an earlier rollout, or a change freeze |
+| AT RISK | A milestone was missed; the email gives the projected canary day. Unblock the waiting step |
+| SKIPPED: no changes since the last release | Nothing to do. `/release restart` releases anyway |
+| SUPERSEDED or MISSED | Nothing to do; the next cycle ships the changes |
+| STOPPED or RESUMED | Confirmation. STOPPED lists what's in flight |
+| ERROR: conductor error | Check the pipeline run's log, and see [Troubleshooting](../../tools/release-train/infra/README.md#8-troubleshooting) |
+
 ## Release Process
+
+The [automated release train](#automated-release-train) runs the version bump, the 978 release, the release-notes PR and the AKS and Arc rollouts. The rest of this process is still manual, and all of it applies when you release by hand.
+
 - **PR 1**: Bump the version in the VERSION file following semantic versioning.
     - Clean the `.trivyignore` file. Run the scan on the image using the Github Action and add back in the still existing vulnerabilities to the file.
     - Add the latest `addon-token-adapter-linux` and `addon-token-adapter-windows` versions in the values-template.yaml file by checking the version [here](https://msazure.visualstudio.com/CloudNativeCompute/_git/aks-rp?path=%2Fccp%2Fcharts%2Fkube-control-plane%2Ftemplates%2F_images.tpl&_a=contents&version=GBmaster).

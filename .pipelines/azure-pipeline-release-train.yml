@@ -1,0 +1,396 @@
+# Release train for prometheus-collector (tools/release-train). The schedule runs a conductor tick
+# every 15 minutes. People queue action=stop/resume to control the train, and the conductor queues
+# action=skill runs itself: each one runs a single Copilot CLI skill and publishes the result as the
+# pipeline artifact "skill-output".
+trigger: none
+pr: none
+
+schedules:
+- cron: '*/15 * * * *'
+  displayName: Release train tick
+  branches:
+    include:
+    - main
+  always: true
+
+parameters:
+- name: action
+  displayName: Action
+  type: string
+  default: run
+  values:
+  - run
+  - stop
+  - resume
+  - skill
+- name: skillName
+  displayName: Skill (action=skill)
+  type: string
+  default: none
+  values:
+  - none
+  - create-release-version-pr
+  - validate-release-ready-image-cidev
+  - validate-release-ready-image-ciprod
+  - upgrade-me-mdsd
+- name: skillInputsB64
+  displayName: Skill inputs, a base64-encoded JSON object (action=skill)
+  type: string
+  default: ' '
+- name: dryRun
+  displayName: Dry run (action=run/stop/resume)
+  type: boolean
+  default: false
+- name: simulateNow
+  displayName: Simulated current time, ISO 8601 (action=run)
+  type: string
+  default: ' '
+- name: forceStep
+  displayName: Force step (action=run)
+  type: string
+  default: ' '
+- name: reason
+  displayName: Reason (action=stop)
+  type: string
+  default: ' '
+- name: cancelPending
+  displayName: Cancel runs waiting for approval (action=stop)
+  type: boolean
+  default: false
+
+variables:
+- group: release-train
+- group: release-train-settings
+- name: ServiceTreeGUID
+  value: 3170cdd2-19f0-4027-912b-1027311691a2
+- name: RT_COPILOT_CLI_VERSION
+  value: 1.0.121
+- name: RT_KUBECTL_VERSION
+  value: 1.35.12
+- name: RT_KUBELOGIN_VERSION
+  value: 0.2.22
+- name: RT_HELM_VERSION
+  value: v3.19.0
+- name: RT_NPM_REGISTRY
+  value: https://pkgs.dev.azure.com/github-private/_packaging/github-private/npm/registry/
+
+resources:
+  repositories:
+  - repository: 1ESPipelineTemplates
+    type: git
+    name: 1ESPipelineTemplates/1ESPipelineTemplates
+    ref: refs/tags/release
+
+extends:
+  template: v1/1ES.Official.PipelineTemplate.yml@1ESPipelineTemplates
+  parameters:
+    settings:
+      oneESTagStagePool:
+        name: Azure-Pipelines-CI-Test-EO
+        image: ci-1es-managed-ubuntu-2204
+    pool:
+      name: Azure-Pipelines-CI-Test-EO
+      image: ci-1es-managed-ubuntu-2204
+      os: linux
+    sdl:
+      sourceAnalysisPool:
+        name: Azure-Pipelines-CI-Test-EO
+        image: ci-1es-managed-windows-2022
+        os: windows
+    serviceTreeId: $(ServiceTreeGUID)
+    stages:
+    # Secrets reach a step only through the env mappings below. Non-secret settings (RT_GITHUB_APP_*,
+    # RELEASE_TRAIN_ENABLED, RT_EMAIL_OVERRIDE, RT_COPILOT_MODEL) and predefined variables are
+    # exported automatically, so they are not mapped. Free-text parameters go through env with "$("
+    # defused, because the pipeline agent would otherwise expand macros like $(System.AccessToken).
+    - ${{ if eq(parameters.action, 'run') }}:
+      - stage: Tick
+        displayName: Release train tick
+        # Exclusive Lock on the release-train environment plus runLatest: overlapping ticks
+        # collapse to the newest queued one.
+        lockBehavior: runLatest
+        jobs:
+        - deployment: Tick
+          displayName: Conductor tick
+          environment: release-train
+          timeoutInMinutes: 30
+          variables:
+            skipComponentGovernanceDetection: true
+          strategy:
+            runOnce:
+              deploy:
+                steps:
+                - download: none
+                # Full history: the conductor applies patches against arbitrary main commits.
+                - checkout: self
+                  fetchDepth: 0
+                  fetchTags: true
+                  persistCredentials: false
+                - bash: |
+                    if python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+                      python3 --version
+                    else
+                      echo "##vso[task.setvariable variable=RT_NEEDS_PYTHON]true"
+                    fi
+                  displayName: Check Python
+                - task: UsePythonVersion@0
+                  displayName: Install Python
+                  condition: and(succeeded(), eq(variables['RT_NEEDS_PYTHON'], 'true'))
+                  inputs:
+                    versionSpec: 3.x
+                - task: AzureCLI@2
+                  displayName: Conductor tick
+                  inputs:
+                    azureSubscription: prometheus-release-train
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    workingDirectory: $(Build.SourcesDirectory)
+                    inlineScript: |
+                      set -euo pipefail
+                      trim() { local value; read -r value <<<"${1:-}"; printf '%s' "$value"; }
+                      args=(tick)
+                      if [[ "${RT_PARAM_DRY_RUN:-false}" == "true" ]]; then args+=(--dry-run); fi
+                      now="$(trim "${RT_PARAM_SIMULATE_NOW:-}")"
+                      if [[ -n "$now" ]]; then args+=(--now "$now"); fi
+                      step="$(trim "${RT_PARAM_FORCE_STEP:-}")"
+                      if [[ -n "$step" ]]; then args+=(--force-step "$step"); fi
+                      python3 tools/release-train/conductor.py "${args[@]}"
+                  env:
+                    SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+                    RT_LOGICAPP_URL: $(rt-logicapp-url)
+                    RT_PARAM_DRY_RUN: ${{ lower(parameters.dryRun) }}
+                    RT_PARAM_SIMULATE_NOW: ${{ replace(parameters.simulateNow, '$(', '$ (') }}
+                    RT_PARAM_FORCE_STEP: ${{ replace(parameters.forceStep, '$(', '$ (') }}
+                  # The conductor logs PR titles, comments and API errors, and defuses "##vso[" in them.
+                  # Restricted mode also blocks artifact, build and endpoint commands if one slips through.
+                  target:
+                    commands: restricted
+
+    # A plain job without the environment, so a queued tick can never cancel it.
+    - ${{ if in(parameters.action, 'stop', 'resume') }}:
+      - stage: Control
+        displayName: Release train ${{ parameters.action }}
+        jobs:
+        - job: Control
+          displayName: Conductor control (${{ parameters.action }})
+          timeoutInMinutes: 30
+          variables:
+            skipComponentGovernanceDetection: true
+          steps:
+          - checkout: self
+            fetchDepth: 1
+            persistCredentials: false
+          - bash: |
+              if python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+                python3 --version
+              else
+                echo "##vso[task.setvariable variable=RT_NEEDS_PYTHON]true"
+              fi
+            displayName: Check Python
+          - task: UsePythonVersion@0
+            displayName: Install Python
+            condition: and(succeeded(), eq(variables['RT_NEEDS_PYTHON'], 'true'))
+            inputs:
+              versionSpec: 3.x
+          - task: AzureCLI@2
+            displayName: Conductor control
+            inputs:
+              azureSubscription: prometheus-release-train
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)
+              inlineScript: |
+                set -euo pipefail
+                trim() { local value; read -r value <<<"${1:-}"; printf '%s' "$value"; }
+                args=(control --action "${{ parameters.action }}")
+                reason="$(trim "${RT_PARAM_REASON:-}")"
+                if [[ -n "$reason" ]]; then args+=(--reason "$reason"); fi
+                if [[ "${RT_PARAM_CANCEL_PENDING:-false}" == "true" ]]; then args+=(--cancel-pending); fi
+                if [[ "${RT_PARAM_DRY_RUN:-false}" == "true" ]]; then args+=(--dry-run); fi
+                python3 tools/release-train/conductor.py "${args[@]}"
+            env:
+              SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+              RT_LOGICAPP_URL: $(rt-logicapp-url)
+              RT_PARAM_REASON: ${{ replace(parameters.reason, '$(', '$ (') }}
+              RT_PARAM_CANCEL_PENDING: ${{ lower(parameters.cancelPending) }}
+              RT_PARAM_DRY_RUN: ${{ lower(parameters.dryRun) }}
+            target:
+              commands: restricted
+
+    # Runs one skill read-only and publishes skill-output, which always holds a verdict.json. It has
+    # no GitHub App or Logic App credentials, so it can't write to GitHub or send email.
+    - ${{ if eq(parameters.action, 'skill') }}:
+      - stage: Skill
+        displayName: Skill ${{ parameters.skillName }}
+        jobs:
+        - job: Skill
+          displayName: Run skill ${{ parameters.skillName }}
+          timeoutInMinutes: 180
+          # After a timeout or cancel, only always() steps run, within this window. It has to fit the
+          # 1ES SBOM and binary-analysis steps that precede the skill-output publish.
+          cancelTimeoutInMinutes: 30
+          variables:
+            skipComponentGovernanceDetection: true
+          templateContext:
+            outputs:
+            - output: pipelineArtifact
+              displayName: Publish skill-output
+              targetPath: $(Build.ArtifactStagingDirectory)/skill-output
+              artifactName: skill-output
+              condition: always()
+          steps:
+          - ${{ if eq(parameters.skillName, 'none') }}:
+            - bash: |
+                echo "##vso[task.logissue type=error]Set skillName when action is skill."
+                exit 1
+              displayName: Check skillName
+          - checkout: self
+            fetchDepth: 0
+            fetchTags: true
+            persistCredentials: false
+          - bash: |
+              if python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+                python3 --version
+              else
+                echo "##vso[task.setvariable variable=RT_NEEDS_PYTHON]true"
+              fi
+            displayName: Check Python
+          - task: UsePythonVersion@0
+            displayName: Install Python
+            condition: and(succeeded(), eq(variables['RT_NEEDS_PYTHON'], 'true'))
+            inputs:
+              versionSpec: 3.x
+          - bash: |
+              set -euo pipefail
+              mkdir -p "$(Build.ArtifactStagingDirectory)/skill-output"
+              python3 - "$(Agent.TempDirectory)/skill-inputs.json" <<'PY'
+              import base64
+              import binascii
+              import json
+              import os
+              import sys
+
+              raw = "".join(os.environ.get("SKILL_INPUTS_B64", "").split())
+              try:
+                  data = base64.b64decode(raw, validate=True) if raw else b"{}"
+                  inputs = json.loads(data.decode("utf-8"))
+              except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+                  sys.exit(f"skillInputsB64 is not base64-encoded UTF-8 JSON: {exc}")
+              if not isinstance(inputs, dict):
+                  sys.exit("skillInputsB64 must encode a JSON object")
+              with open(sys.argv[1], "wb") as f:
+                  f.write(data)
+              print(f"Skill input keys: {', '.join(sorted(inputs)) or '(none)'}")
+              PY
+            displayName: Decode skill inputs
+            env:
+              SKILL_INPUTS_B64: ${{ replace(parameters.skillInputsB64, '$(', '$ (') }}
+          - task: UseNode@1
+            displayName: Install Node.js 22
+            inputs:
+              version: 22.x
+          # 1ES network isolation blocks registry.npmjs.org, so install from the org feed (npmjs upstream).
+          - bash: echo "registry=$(RT_NPM_REGISTRY)" > "$(Agent.TempDirectory)/copilot.npmrc"
+            displayName: Configure npm feed
+          - task: npmAuthenticate@0
+            displayName: Authenticate npm feed
+            inputs:
+              workingFile: $(Agent.TempDirectory)/copilot.npmrc
+          - bash: |
+              set -euo pipefail
+              npm install --global --userconfig "$(Agent.TempDirectory)/copilot.npmrc" --no-audit --no-fund \
+                "@github/copilot@$(RT_COPILOT_CLI_VERSION)"
+              timeout 120 copilot --version
+            displayName: Install Copilot CLI $(RT_COPILOT_CLI_VERSION)
+            env:
+              COPILOT_AUTO_UPDATE: 'false'
+          - bash: |
+              set -euo pipefail
+              bin="$(Agent.TempDirectory)/release-train-bin"
+              mkdir -p "$bin"
+              az aks install-cli --only-show-errors \
+                --client-version "$(RT_KUBECTL_VERSION)" --install-location "$bin/kubectl" \
+                --kubelogin-version "$(RT_KUBELOGIN_VERSION)" --kubelogin-install-location "$bin/kubelogin"
+              cd "$(Agent.TempDirectory)"
+              helm_tgz="helm-$(RT_HELM_VERSION)-linux-amd64.tar.gz"
+              curl -fsSL --retry 5 --retry-delay 5 -o "$helm_tgz" "https://get.helm.sh/$helm_tgz"
+              curl -fsSL --retry 5 --retry-delay 5 -o "$helm_tgz.sha256sum" "https://get.helm.sh/$helm_tgz.sha256sum"
+              sha256sum -c "$helm_tgz.sha256sum"
+              tar -xzf "$helm_tgz" linux-amd64/helm
+              install -m 0755 linux-amd64/helm "$bin/helm"
+              echo "##vso[task.prependpath]$bin"
+              "$bin/kubectl" version --client
+              "$bin/kubelogin" --version
+              "$bin/helm" version
+              for tool in git curl jq; do
+                command -v "$tool" >/dev/null || echo "##vso[task.logissue type=warning]$tool is not installed"
+              done
+            displayName: Install kubectl, kubelogin and helm
+          - task: AzureCLI@2
+            displayName: Run skill ${{ parameters.skillName }}
+            inputs:
+              azureSubscription: prometheus-release-train-validation
+              scriptType: bash
+              scriptLocation: inlineScript
+              workingDirectory: $(Build.SourcesDirectory)
+              # Re-signs in during the long run so az tokens don't fail with AADSTS700024. Needs a
+              # workload identity federation service connection.
+              keepAzSessionActive: true
+              inlineScript: |
+                set -euo pipefail
+                bash tools/release-train/skills/run_skill.sh "${{ parameters.skillName }}" \
+                  "$(Agent.TempDirectory)/skill-inputs.json" "$(Build.ArtifactStagingDirectory)/skill-output" 2>&1 \
+                  | sed -u 's/##vso\[/##vso_[/g'
+            # No SYSTEM_ACCESSTOKEN here: the job token can queue 978/1196/1205, and this step runs an LLM
+            # agent. Skills read ADO with the validation service connection's own az token instead.
+            env:
+              COPILOT_GITHUB_TOKEN: $(rt-copilot-token)
+            # The agent's output (including echoed cluster logs or GitHub text) goes to this step's log,
+            # where the pipeline agent would run any "##vso[" logging command in it. The sed above defuses
+            # them. restricted also blocks artifact, build and endpoint commands; the 1ES template drops
+            # target.settableVariables, so that isn't set here.
+            target:
+              commands: restricted
+          # run_skill.sh always leaves a checked verdict, but a failed or cancelled job may stop it
+          # first. Publish NOT_READY then, keeping any NOT_READY verdict already written.
+          - bash: |
+              set -euo pipefail
+              python3 - "$(Build.ArtifactStagingDirectory)/skill-output" "${{ parameters.skillName }}" <<'PY'
+              import json
+              import os
+              import sys
+
+              out, skill = sys.argv[1:]
+              os.makedirs(out, exist_ok=True)
+              path = os.path.join(out, "verdict.json")
+              try:
+                  with open(path, encoding="utf-8") as f:
+                      current = json.load(f)
+              except (OSError, ValueError):
+                  current = None
+              if (isinstance(current, dict) and type(current.get("schemaVersion")) is int
+                      and current["schemaVersion"] == 1 and current.get("verdict") == "NOT_READY"):
+                  print("verdict.json is already NOT_READY; keeping it.")
+                  sys.exit(0)
+              if os.path.exists(path):
+                  os.replace(path, os.path.join(out, "verdict.invalid.json"))
+              status = os.environ.get("AGENT_JOBSTATUS", "unknown")
+              build_id = os.environ.get("BUILD_BUILDID", "unknown")
+              verdict = {
+                  "schemaVersion": 1,
+                  "skill": skill,
+                  "verdict": "NOT_READY",
+                  "checks": [],
+                  "blockers": [f"The skill job ended with status {status} before it produced a checked verdict"],
+                  "unblockSteps": [
+                      f"Inspect the logs and the skill-output artifact of run {build_id}, fix the cause, "
+                      "then comment /release retry on the release-train issue"
+                  ],
+              }
+              with open(path, "w", encoding="utf-8") as f:
+                  json.dump(verdict, f, indent=2)
+                  f.write("\n")
+              print(f"Wrote a fail-closed NOT_READY verdict (job status {status}).")
+              PY
+            displayName: Ensure a fail-closed verdict
+            condition: or(failed(), canceled())

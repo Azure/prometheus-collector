@@ -1,0 +1,54 @@
+{
+  "_note": "Real PR Azure/prometheus-collector#1853 (OPEN when fetched 2026-12-11) in the conductor's GraphQL node shape. Body trimmed (every CVE/GHSA/GO/QID mention kept) and scrubbed.",
+  "number": 1853,
+  "title": "build(deps): bump go.opentelemetry.io/otel/sdk/metric from 1.47.0 to 1.48.0 in /internal/referenceapp/golang",
+  "body": "Bumps [go.opentelemetry.io/otel/sdk/metric](https://github.com/open-telemetry/opentelemetry-go) from 1.47.0 to 1.48.0.\n<details>\n<summary>Release notes</summary>\n<p><em>Sourced from <a href=\"https://github.com/open-telemetry/opentelemetry-go/releases\">go.opentelemetry.io/otel/sdk/metric's releases</a>.</em></p>\n<!-- trimmed for test fixture -->\n[![Dependabot compatibility score](https://dependabot-badges.githubapp.com/badges/compatibility_score?dependency-name=go.opentelemetry.io/otel/sdk/metric&package-manager=go_modules&previous-version=1.47.0&new-version=1.48.0)](https://docs.github.com/en/github/managing-security-vulnerabilities/about-…\n\nDependabot will resolve any conflicts with this PR as long as you don't alter it yourself. You can also trigger a rebase manually by commenting `@dependabot rebase`.\n\n[//]: # (dependabot-automerge-start)\n[//]: # (dependabot-automerge-end)\n\n---\n\n<details>\n<summary>Dependabot commands and options</summary>\n<br />\n\nYou can trigger Dependabot actions by commenting on this PR:\n- `@dependabot rebase` will rebase this PR\n- `@dependabot recreate` will recreate this PR, overwriting any edits that have been made to it\n- `@dependabot show <dependency name> ignore conditions` will show all of the ignore conditions of the specified dependency\n- `@dependabot ignore this major version` will close this PR and stop Dependabot creating any more for this major version (unless you reopen the PR or upgrade to it yourself)\n- `@dependabot ignore this minor version` will close this PR and stop Dependabot creating any more for this minor version (unless you reopen the PR or upgrade to it yourself)\n- `@dependabot ignore this dependency` will close this PR and stop Dependabot creating any more for this dependency (unless you reopen the PR or upgrade to it yourself)\n\n\n</details>",
+  "url": "https://github.com/Azure/prometheus-collector/pull/1853",
+  "isDraft": false,
+  "createdAt": "2026-12-07T18:02:17Z",
+  "author": {
+    "login": "dependabot",
+    "__typename": "Bot"
+  },
+  "headRefName": "dependabot/go_modules/internal/referenceapp/golang/go.opentelemetry.io/otel/sdk/metric-1.48.0",
+  "baseRefName": "main",
+  "headRefOid": "e73324424606c395a67794c4fc8da8154ba10a29",
+  "labels": {
+    "nodes": [
+      {
+        "name": "go"
+      },
+      {
+        "name": "dependencies"
+      }
+    ]
+  },
+  "assignees": {
+    "nodes": []
+  },
+  "reviewDecision": "REVIEW_REQUIRED",
+  "mergeable": "MERGEABLE",
+  "autoMergeRequest": null,
+  "files": {
+    "totalCount": 2,
+    "nodes": [
+      {
+        "path": "internal/referenceapp/golang/go.mod"
+      },
+      {
+        "path": "internal/referenceapp/golang/go.sum"
+      }
+    ]
+  },
+  "commits": {
+    "nodes": [
+      {
+        "commit": {
+          "statusCheckRollup": {
+            "state": "FAILURE"
+          }
+        }
+      }
+    ]
+  }
+}
