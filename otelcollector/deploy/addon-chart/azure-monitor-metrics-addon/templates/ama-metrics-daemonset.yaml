@@ -191,6 +191,7 @@ spec:
           {{- end }}
           securityContext:
             privileged: false
+            allowPrivilegeEscalation: false
             capabilities:
               drop:
                 - ALL
