@@ -5,6 +5,7 @@ trigger:
     - sre-agent/*
     - bot/otelcollector-upgrade-*
     - dependabot*
+    - sre-agent/*
     
 pr:
   autoCancel: true
