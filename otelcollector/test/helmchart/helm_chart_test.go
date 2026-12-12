@@ -201,3 +201,130 @@ func TestKSMArguments(t *testing.T) {
 		})
 	}
 }
+
+// TestReplicaSetKSMAllowlistEnvironment checks that the KSM allowlist values copied into the
+// ama-metrics ReplicaSet environment render as single inert YAML strings.
+func TestReplicaSetKSMAllowlistEnvironment(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		labels      string
+		annotations string
+	}{
+		{name: "defaults"},
+		{name: "ordinary values", labels: "pods=[app],nodes=[zone]", annotations: "pods=[annotation]"},
+		{name: "YAML punctuation", labels: `pods=[app: foo,"quoted",path\value]`, annotations: `pods=[annotation: foo,'single',#hash]`},
+		{name: "multi-line values", labels: "pods=[app]\"\n---\nkind: ConfigMap\n", annotations: "pods=[a]\"\n---\n# trailing"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			chart := t.TempDir()
+			source := filepath.Join(chartDirectory(), "templates")
+			err := filepath.WalkDir(source, func(path string, entry os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				relative, err := filepath.Rel(source, path)
+				if err != nil {
+					return err
+				}
+				target := filepath.Join(chart, "templates", relative)
+				if entry.IsDir() {
+					return os.MkdirAll(target, 0700)
+				}
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				return os.WriteFile(target, data, 0600)
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(chart, "Chart.yaml"), []byte("apiVersion: v2\nname: chart-regression-tests\nversion: 0.1.0\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			defaults, err := os.ReadFile(filepath.Join(chartDirectory(), "values-template.yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var values map[string]interface{}
+			if err := yaml.Unmarshal(defaults, &values); err != nil {
+				t.Fatal(err)
+			}
+			metrics := values["AzureMonitorMetrics"].(map[string]interface{})
+			metrics["IncludeDependentCharts"] = false
+			ksm := metrics["KubeStateMetrics"].(map[string]interface{})
+			expected := map[string]string{
+				"KUBE_STATE_METRIC_LABELS_ALLOWLIST":      tt.labels,
+				"KUBE_STATE_METRIC_ANNOTATIONS_ALLOWLIST": tt.annotations,
+			}
+			if tt.labels != "" {
+				ksm["MetricLabelsAllowList"] = tt.labels
+			}
+			if tt.annotations != "" {
+				ksm["MetricAnnotationsAllowList"] = tt.annotations
+			}
+			data, err := yaml.Marshal(values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(chart, "values.yaml"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("helm", "template", "ama-metrics", chart, "--show-only", "templates/ama-metrics-deployment.yaml")
+			rendered, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("helm template: %v\n%s", err, rendered)
+			}
+			documents := 0
+			for _, line := range strings.Split(string(rendered), "\n") {
+				if strings.TrimRight(line, " \t\r") == "---" {
+					documents++
+				}
+			}
+			if documents != 1 {
+				t.Fatalf("rendered %d YAML documents, want 1\n%s", documents, rendered)
+			}
+			var deployment struct {
+				Kind string `json:"kind"`
+				Spec struct {
+					Template struct {
+						Spec struct {
+							Containers []struct {
+								Name string `json:"name"`
+								Env  []struct {
+									Name  string  `json:"name"`
+									Value *string `json:"value"`
+								} `json:"env"`
+							} `json:"containers"`
+						} `json:"spec"`
+					} `json:"template"`
+				} `json:"spec"`
+			}
+			if err := yaml.Unmarshal(rendered, &deployment); err != nil {
+				t.Fatalf("deployment must decode: %v\n%s", err, rendered)
+			}
+			if deployment.Kind != "Deployment" {
+				t.Fatalf("rendered kind %q, want Deployment", deployment.Kind)
+			}
+			for name, want := range expected {
+				var found []string
+				for _, container := range deployment.Spec.Template.Spec.Containers {
+					for _, env := range container.Env {
+						if env.Name == name {
+							if env.Value == nil {
+								t.Fatalf("%s in container %s has no literal value", name, container.Name)
+							}
+							found = append(found, *env.Value)
+						}
+					}
+				}
+				switch {
+				case want == "" && len(found) != 0:
+					t.Errorf("unset option produced %s=%q", name, found)
+				case want != "" && (len(found) != 1 || found[0] != want):
+					t.Errorf("%s = %q, want exactly one unchanged value %q", name, found, want)
+				}
+			}
+		})
+	}
+}
