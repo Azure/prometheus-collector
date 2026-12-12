@@ -5,7 +5,7 @@ import json
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from release_train.guard import DryRunStop, Guard
+from release_train.guard import DryRunStop, Guard, Stopped
 from release_train.safefly import SafeFly, SafeFlyError, fmt_time, window
 from tests.fakes import FakeSafeFlyApi
 from tests.test_core import load_cfg, utc
@@ -89,7 +89,8 @@ class DraftTest(unittest.TestCase):
             "ev2.build": str(RUN_ID), "ado.build": RUN_URL,
             "core.window": "2027-01-12T18:00:00 to 2027-01-22T18:00:00"}))
         self.assertIn("SafeFly form has no question(s) core.health_monitoring, core.notes; left unanswered", self.logs)
-        self.assertEqual(self.guard.actions, [f"save a SafeFly V2 draft for AKS rollout run {RUN_ID}"])
+        self.assertEqual(self.guard.actions, [f"save a SafeFly V2 draft for AKS rollout run {RUN_ID}",
+                                              f"save the answers of SafeFly draft SF-1001 for AKS rollout run {RUN_ID}"])
 
     def test_answers_fill_placeholders_and_drop_empty_values(self):
         self.sf.update(teamRisk="", riskJustification="")
@@ -148,12 +149,34 @@ class DraftTest(unittest.TestCase):
         self.assertEqual(str(ctx.exception), "SafeFly draft SF-1001 was created but saving its answers failed: "
                                              "JSONDecodeError: Expecting value: line 1 column 1 (char 0)")
 
+    def test_a_stop_before_the_answers_hands_back_the_draft_to_finish_later(self):
+        api, stops = FakeSafeFlyApi(questions=FORM), iter((None, "stopped by @bob"))
+        with self.assertRaises(Stopped) as ctx:
+            self.draft(api, Guard(False, self.logs.append, stop_check=lambda: next(stops), recheck_seconds=0))
+        (req_id, saved), = api.drafts.items()
+        created = ctx.exception.draft
+        self.assertEqual(created, {"id": req_id, "displayId": "SF-1001", "url": self.portal("SF-1001"),
+                                   "questions": {q["name"]: q["id"] for q in api.questions}, "answered": 10,
+                                   "missing": ["core.health_monitoring", "core.notes"]})
+        self.assertEqual((len(api.saves), saved["answers"]), (1, {}))
+
+        created = json.loads(json.dumps(created))  # as the tracking issue keeps it
+        draft = self.client(api).draft(RUN_ID, RUN_URL, "the title", "the description", VALUES, created=created)
+        self.assertEqual(draft, {k: v for k, v in created.items() if k != "questions"})
+        self.assertEqual((len(api.saves), len(api.drafts), api.saves[1]["body"]["requestId"]), (2, 1, req_id))
+        self.assertEqual((len(saved["answers"]), saved["answers"]["ev2.build"]), (10, str(RUN_ID)))
+        self.assertEqual(self.guard.actions, [f"save the answers of SafeFly draft SF-1001 for AKS rollout run {RUN_ID}"])
+
     def test_a_dry_run_sends_nothing(self):
         api = FakeSafeFlyApi(questions=FORM)
         with self.assertRaises(DryRunStop):
             self.draft(api, Guard(True, self.logs.append))
         self.assertEqual((api.saves, self.tokens), ([], []))
         self.assertEqual(self.logs, [f"DRY-RUN: would save a SafeFly V2 draft for AKS rollout run {RUN_ID}"])
+        created = {"id": "req-7", "displayId": "SF-7", "url": self.portal("SF-7"), "questions": {"ev2.build": "q1"}}
+        with self.assertRaises(DryRunStop) as ctx:
+            self.client(api, Guard(True, self.logs.append)).draft(RUN_ID, RUN_URL, "t", "d", VALUES, created=created)
+        self.assertEqual((ctx.exception.draft["id"], api.saves, self.tokens), ("req-7", [], []))
 
 
 if __name__ == "__main__":

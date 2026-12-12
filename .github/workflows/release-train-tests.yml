@@ -7,6 +7,11 @@ on:
       - 'tools/release-train/**'
       # test_gating checks the conductor's ignored modules against dependabot.yml.
       - '.github/dependabot.yml'
+      # test_timeline_verdict checks the conductor's required verdict checks against these skills.
+      - '.github/skills/create-release-version-pr/SKILL.md'
+      - '.github/skills/upgrade-me-mdsd/SKILL.md'
+      - '.github/skills/validate-release-ready-image-ci-dev/SKILL.md'
+      - '.github/skills/validate-release-ready-image-ci-prod/SKILL.md'
       - '.github/workflows/release-train-tests.yml'
   push:
     branches:
@@ -14,6 +19,10 @@ on:
     paths:
       - 'tools/release-train/**'
       - '.github/dependabot.yml'
+      - '.github/skills/create-release-version-pr/SKILL.md'
+      - '.github/skills/upgrade-me-mdsd/SKILL.md'
+      - '.github/skills/validate-release-ready-image-ci-dev/SKILL.md'
+      - '.github/skills/validate-release-ready-image-ci-prod/SKILL.md'
       - '.github/workflows/release-train-tests.yml'
   workflow_dispatch:
 permissions:

@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 from release_train import releasenotes
 from release_train import state as state_mod
+from release_train import verdict as verdict_mod
 from release_train.ado import Ado
 from release_train.github import GitHub
 from release_train.guard import Guard
@@ -1160,11 +1161,14 @@ class SkillBot:
         if key == "bump":
             echo.setdefault("candidateTag", inputs.get("version"))
         ready = verdict == "READY"
+        evidence = f"{FakeAdo.BASE}/_build/results?buildId=1"
+        required = (verdict_mod.memdsd_required(inputs.get("targets")) if key == "memdsd"
+                    else verdict_mod.REQUIRED[key])
         doc = {
             "schemaVersion": 1, "skill": name, "verdict": verdict, "inputs": echo,
             "summary": f"{key}: {verdict}",
-            "checks": [{"name": f"{key} check", "status": "pass" if ready else "fail",
-                        "evidence": f"{FakeAdo.BASE}/_build/results?buildId=1"}],
+            "checks": ([{"name": check, "status": "pass", "evidence": evidence} for check in required] if ready
+                       else [{"name": f"{key} check", "status": "fail", "evidence": evidence}]),
             "blockers": [] if ready else [f"{key} found a problem"],
             "unblockSteps": [] if ready else ["Fix the problem, then comment /release retry"],
         }
@@ -1222,6 +1226,7 @@ class World:
         self.ado = FakeAdo(lambda: self.now, git=self.gh, alias=self.cfg["ado"]["pipelineResourceAlias"])
         self.skills = SkillBot(self)
         self.emails: list = []
+        self._email_faults: list = []
         self.logs: list = []
         self.mcr: set = set()
         self.env: dict = {}
@@ -1235,7 +1240,15 @@ class World:
         self.logs.append(str(msg))
 
     def post(self, payload: dict):
+        for i, text in enumerate(self._email_faults):
+            if text in payload.get("subject", ""):
+                del self._email_faults[i]
+                raise HttpError(502, "POST", "https://logic.example/x", "the relay failed")
         self.emails.append(_json(payload))
+
+    def fail_email(self, text: str = "", times: int = 1):
+        """The relay rejects the next `times` emails whose subject contains `text`."""
+        self._email_faults += [text] * times
 
     def fetch(self, url: str, headers: dict | None = None) -> bytes:
         base = self.cfg["releaseNotes"]["mcrManifestBase"]

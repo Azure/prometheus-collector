@@ -74,11 +74,15 @@
     "candidateJobs": {
       "devDeploy": "Deploy.Deploy_AKS_Chart.Deploy_AKS_Chart",
       "testClusterDeploy": "Deploy.Deploy_AKS_Chart_Test_Cluster.Deploy_AKS_Chart_Test_Cluster",
+      "otelClusterDeploy": "Deploy.Deploy_AKS_Chart_OTel_Cluster.Deploy_AKS_Chart_OTel_Cluster",
+      "arcDeploy": "Deploy.Deploy_Chart_ARC.Deploy_Chart_ARC",
       "testkube": "Deploy.Testkube.Testkube"
     },
     "devClusters": {
       "ci-dev-aks-mac-eus": {"job": "devDeploy", "branches": ["refs/heads/main", "refs/heads/sre-agent/*"]},
-      "ci-dev-aks-tests": {"job": "testClusterDeploy", "branches": ["refs/heads/main"]}
+      "ci-dev-aks-tests": {"job": "testClusterDeploy", "branches": ["refs/heads/main"]},
+      "ciprom-dev-aks-otlp": {"job": "otelClusterDeploy", "branches": ["refs/heads/main"]},
+      "ci-dev-arc-wcus": {"job": "arcDeploy", "branches": ["refs/heads/main"]}
     },
     "releaseTrainPipelineId": null,
     "releaseProdStage": "Deploy_to_Prod_Clusters",

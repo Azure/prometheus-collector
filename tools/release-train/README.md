@@ -40,10 +40,10 @@ Design rules:
 
 - **Idempotent.** A tick derives everything from the issues plus live GitHub and ADO data, so a failed or cancelled tick is safe to repeat. Every email has a dedup key.
 - **One tick at a time.** The tick stage holds the exclusive lock of the `release-train` environment with `lockBehavior: runLatest`, so waiting ticks collapse into the newest one. Stop/resume runs and skill runs take no lock.
-- **Guarded writes.** Every GitHub, ADO, SafeFly and email write goes through `guard.py`. The guard re-checks the stop state first; under `--dry-run` it only logs the write.
+- **Guarded writes.** Every GitHub, ADO, SafeFly and email write goes through `guard.py`. The guard re-checks the stop state first; under `--dry-run` it only logs the write. A branch commit or a SafeFly draft takes several requests, and each one is checked: a stop part-way leaves the branch as it was, or leaves the SafeFly draft without its answers until the train resumes.
 - **No long work in a tick.** Copilot CLI skills run in separate `action=skill` runs of the same pipeline, and a later tick reads their artifact.
 - **Humans merge and approve.** The train opens PRs, enables auto-merge and requests reviews. It never merges a PR, approves a gate or submits a SafeFly request.
-- **Fail closed.** A missing or inconsistent skill verdict counts as NOT_READY. A stop label the train can't read never resumes it.
+- **Fail closed.** A missing or inconsistent skill verdict counts as NOT_READY. A stop label the train can't read never resumes it. While the stop label or commands can't be read, the train changes nothing: it emails a conductor error and tries again on the next tick.
 - **Public by default.** Issues and comments carry only summaries and links. Transcripts and evidence stay in private ADO artifacts.
 - **Python 3.9+ standard library only.** A tick installs nothing.
 
@@ -56,7 +56,7 @@ Each cycle targets an AKS canary on Tuesday T. Targets are 14 days apart, anchor
 | `PREP` | • Opens the tracking issue<br>• Runs the ME/mdsd/MA upgrade check<br>• Labels gating PRs `release-gating`, enables their auto-merge and requests reviews<br>• Comments the cutoff time on other non-draft PRs to `main` | Prep time (Tue T-7 06:00 PT), once the digest email is sent |
 | `PREGATE` | • Re-checks gating PRs every tick and emails new ones<br>• At Thu T-5 13:00 PT, posts final reminders and freezes the non-CVE gating set | The cutoff (Fri T-4 13:00 PT) |
 | `GATE` | Blocks while gating PRs are open, or while an earlier cycle is between its version bump and 978. Emails daily while blocked | • The gate clears → `BUMP_SKILL`<br>• Nothing merged since the last bump → `SKIPPED` |
-| `BUMP_SKILL` | Queues a `create-release-version-pr` skill run, checks its patch against the guardrail, then pushes `bot/release-<version>` and opens the PR | • The PR is open → `BUMP_PR`<br>• `otelcollector/VERSION` was already bumped by hand → `CANDIDATE` |
+| `BUMP_SKILL` | Queues a `create-release-version-pr` skill run, checks its patch against the guardrail, then pushes `bot/release-<version>` and opens the PR. PRs merged after the skill read `main` are added to the release notes | • The PR is open → `BUMP_PR`<br>• `otelcollector/VERSION` was already bumped by hand → `CANDIDATE` |
 | `BUMP_PR` | Emails for approval | The PR is merged |
 | `CANDIDATE` | Finds the 440 run of the bump merge commit and waits for its dev-cluster deploys | The candidate is deployed |
 | `CONFIG_TESTS` | Queues 979 | 979 succeeded or partially succeeded, or `/release override-validation` |
@@ -69,7 +69,7 @@ Each cycle targets an AKS canary on Tuesday T. Targets are 14 days apart, anchor
 | `ROLLOUT_AKS` | Approval emails and reminders for `PROD_Managed_SDP`, then for the six sovereign-cloud stages | 1196 succeeded |
 | `ROLLOUT_ARC` | Queues 1205 pinned to the candidate; approval emails and reminders | 1205 succeeded. The train posts a summary → `DONE` |
 
-The release-notes PR is opened as a draft. It fills this release's `<TBD>` image tags from the candidate's tag, and backfills older releases' `<TBD>` tags from their 978 runs. Once MCR serves all four image tags, the train:
+The release-notes PR is opened as a draft. It fills this release's `<TBD>` image tags from the candidate's tag, and backfills older releases' `<TBD>` tags from their 978 runs. It also lists every PR the candidate ships that the bump skill didn't see: PRs merged after the skill's base commit, including those merged while the bump PR was open or after a `/release retarget`. They go under **AKS and Arc Container Images**. Once MCR serves all four image tags, the train:
 - marks the PR ready
 - enables auto-merge
 - requests review
@@ -231,14 +231,14 @@ The three stages are selected at compile time from `action`:
 | `calendar.anchorTarget`, `cadenceDays` | The grid of target canary Tuesdays. Changing the anchor leaves open cycles off the new grid |
 | `calendar.prep`, `finalReminder`, `cutoff` | Days before T, and a PT time of day |
 | `calendar.releaseOffsetDays`, `queueSlotUTC` | When 978 is queued (T-1), and the business-day slot after a weekend or holiday |
-| `calendar.soakHours` | The prod soak |
-| `calendar.nightlyBlackoutUTC` | The nightly test window (pipeline 1127); dev validation doesn't start inside it |
+| `calendar.soakHours` | The prod soak, in whole hours (the prod validation skill takes an integer) |
+| `calendar.nightlyBlackoutUTC` | The nightly test window (pipeline 1127); dev validation doesn't start inside it, and the dev skill gets it as `avoidWindowUtc` |
 | `calendar.reminders` | Approval reminder interval, minimum gap between reminders, weekdays (0 = Monday) and PT window |
 | `calendar.holidays`, `holidaysCoverThrough`, `holidayWarningDays` | Holidays. The prep digest, `calendar` and `validate-config` warn when `holidaysCoverThrough` is less than `holidayWarningDays` (90) days away |
 | `calendar.projectionHours` | Step durations for the projected canary day in at-risk emails |
 | `ado.pipelines`, `pipelineNames` | Pipeline definition IDs and display names |
 | `ado.rolloutParameters` | Template parameters for 1196 and 1205 |
-| `ado.candidateJobs`, `devClusters` | Which 440 jobs deploy to which dev cluster, and which branches deploy there; used for the helm revision window |
+| `ado.candidateJobs`, `devClusters` | Which 440 jobs deploy to which dev cluster (ci-dev-aks-mac-eus, ci-dev-aks-tests, ciprom-dev-aks-otlp and ci-dev-arc-wcus), and which branches deploy there. The dev skill gets one deploy window per cluster as `deployWindows`; Arc has no helm history, so its window comes only from these jobs |
 | `ado.releaseTrainPipelineId` | This pipeline's definition ID. When null, `SYSTEM_DEFINITIONID` is used |
 | `ado.releaseProdStage`, `releasePushStage`, `aksProdStage` | Stage names the train watches |
 | `skills`, `guardrails` | Skill names, and the paths each PR-producing skill may change |
@@ -258,7 +258,7 @@ The three stages are selected at compile time from `action`:
 
 The conductor queues an `action=skill` run pinned to a `main` commit, with `skillName` and `skillInputsB64` (base64 JSON). The skill stage:
 
-- Installs the pinned Copilot CLI (`RT_COPILOT_CLI_VERSION`) from the npm feed, plus kubectl, kubelogin and helm.
+- Installs the pinned Copilot CLI (`RT_COPILOT_CLI_VERSION`) from the npm feed, plus kubectl, kubelogin and helm. The feed login writes the job access token into an `.npmrc` file, so the install deletes that file before Copilot runs.
 - Runs `skills/run_skill.sh <skill> <inputs.json> <out-dir>`, which:
   - uses the prompt in `skills/prompt-template.md`
   - runs with `--no-ask-user` and a deny list. The deny list blocks:
@@ -301,14 +301,18 @@ A verdict looks like this:
 - an expected echo is missing or different. An echo counts at the top level or under `inputs`.
 - `verdict` isn't READY, NOT_READY or UNVERIFIED
 - a READY verdict has no passing check, has a failing check, or lists blockers
+- a READY verdict lacks a required check, or reports one as skipped
+
+The required checks are the `REQUIRED` list in each skill's verdict command, mirrored in `verdict.REQUIRED`; `test_timeline_verdict` keeps the two in sync. For `upgrade-me-mdsd` the list depends on the components being upgraded. The other checks are optional: dev validation's `testkube-summary` and `grafana-dashboards`, and prod validation's `grafana-dashboards`.
 
 A check's outcome comes from its first `status`, `result`, `outcome` or `state` field, compared case-insensitively. A check with none of these is read from a boolean `passed`, and otherwise fails.
 
-| Kind | Values |
-|---|---|
-| Pass | `pass`, `passed`, `ok`, `success`, `succeeded`, `ready`, `green` |
-| Neutral | `skip`, `skipped`, `n/a`, `na`, `not_applicable`, `notapplicable`, `info`, `warn`, `warning` |
-| Fail | Anything else |
+| Kind | Values | Allowed in a READY verdict |
+|---|---|---|
+| Pass | `pass`, `passed`, `ok`, `success`, `succeeded`, `ready`, `green` | Yes |
+| Warn | `warn`, `warning` | Yes |
+| Skip | `skip`, `skipped`, `n/a`, `na`, `not_applicable`, `notapplicable`, `info` | Only for optional checks |
+| Fail | Anything else | No |
 
 A skill run whose result isn't succeeded or partially succeeded never counts as READY.
 
@@ -327,7 +331,7 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, ME/
 - `tests/fakes.py` answers the real GitHub and ADO clients' HTTP calls in memory. The end-to-end tests in `test_machine.py` therefore exercise URLs, pagination and payloads along with the state machine.
 - Fixtures come from real PRs and from real runs of 440, 978 and 1196, plus PMC repodata and NuGet indexes. The Dependabot alerts are synthetic, so the repo's open alerts are never published.
 
-[`.github/workflows/release-train-tests.yml`](../../.github/workflows/release-train-tests.yml) runs the suites on Python 3.9, 3.10 and 3.14, and checks `run_skill.sh` with `bash -n` and shellcheck. It runs for changes to `tools/release-train/**` or `.github/dependabot.yml`.
+[`.github/workflows/release-train-tests.yml`](../../.github/workflows/release-train-tests.yml) runs the suites on Python 3.9, 3.10 and 3.14, and checks `run_skill.sh` with `bash -n` and shellcheck. It runs for changes to `tools/release-train/**`, `.github/dependabot.yml` or the four release-train skills' `SKILL.md` files.
 
 ## Known limitations
 
@@ -351,7 +355,7 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, ME/
 - Control runs take no lock. A control run writes a higher `controlRev`, which ticks adopt.
 - `--cancel-pending` can cancel a 1196 run that is waiting for sovereign-cloud approvals after its PROD stage finished.
 - The train reopens tracking and control issues that a human closed. Use `/release skip` to drop a cycle.
-- `/release retry` of a failed 978 queues the new run at once, even on a weekend.
+- `/release retry` of 978 or 1196 on a weekend or holiday waits for the next business day 06:00 UTC, like the first run. A 1205 retry is queued at once.
 - `/release restart` stops following the cycle's runs, so they get no more approval reminders.
 - 979 `partiallySucceeded` counts as passed.
 - If a tick dies between queueing a run and saving state, the next tick can queue a duplicate.

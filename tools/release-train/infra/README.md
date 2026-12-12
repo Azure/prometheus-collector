@@ -100,6 +100,7 @@ Azure DevOps github-private/azure: pipeline prometheus-collector-release-train
 Separation rules. Keep them when editing the pipeline YAML; a secret reaches a step only through that step's `env:` mapping.
 - Tick and control steps never get cluster credentials.
 - The skill step runs an LLM agent. It must never get the GitHub App, the relay URL or a token that can queue pipelines. It needs no job access token, because skills read ADO with the validation identity's own Entra token.
+- The skill job's npm feed login (`npmAuthenticate`) writes the job access token into `copilot.npmrc`, which the agent could read. The Copilot CLI install step deletes that file, so keep the install and the deletion together, before any step that runs Copilot.
 - Neither managed identity gets write access to any Azure resource.
 
 ## 2. Email relay

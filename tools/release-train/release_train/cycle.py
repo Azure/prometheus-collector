@@ -19,12 +19,13 @@ from . import commands as commands_mod
 from . import gating, memdsd, releasenotes
 from . import skills as skills_mod
 from . import state as state_mod
+from . import verdict as verdict_mod
 from .config import safefly_ready
-from .guard import DryRunStop, Stopped
+from .guard import DryRunStop, Stopped, StopUnknown
 from .net import HttpError
 from .notifier import Email, Link, Table, subject
 from .safefly import SafeFlyError, fmt_time, window
-from .tz import UTC, as_utc, fmt_date, fmt_pt, iso, pacific_date, parse_iso
+from .tz import UTC, fmt_date, fmt_pt, iso, pacific_date, parse_iso
 
 VERSION_PATH = "otelcollector/VERSION"
 NOTES_PATH = "RELEASENOTES.md"
@@ -214,7 +215,10 @@ class CycleRunner:
     def email(self, kind: str, text: str, *, key: str | None = None, repeat: timedelta | None = None,
               title: str | None = None, what: str = "", steps=None, links=None, sections=None,
               importance: str = "High", resume: str | None = None) -> bool:
-        """Email the alias. With a key and no repeat the email goes out once per cycle."""
+        """Email the alias. With a key and no repeat the email goes out once per cycle.
+
+        Raises when the relay fails. Callers set the flag that ends their step only after this returns, so the
+        next tick builds and sends the email again (PR changes get their own flag, set right after them)."""
         sent_once = self.st.setdefault("sent", {})
         if key and repeat is None and key in sent_once:
             return False
@@ -230,6 +234,17 @@ class CycleRunner:
         if sent and key and repeat is None:
             sent_once[key] = iso(self.now)
         return sent
+
+    def side_email(self, where: str, *args, **kwargs) -> bool | None:
+        """email() for a step the release doesn't wait on: a relay failure is reported as a tick error instead of
+        stopping the phase, and returns None so the caller leaves its flag unset and the next tick retries."""
+        try:
+            return self.email(*args, **kwargs)
+        except _CONTROL:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            self.train._error(f"cycle {self.cyc.id}: {where}", exc)
+            return None
 
     # --- cached reads -----------------------------------------------------------
     def main_sha(self) -> str:
@@ -555,6 +570,9 @@ class CycleRunner:
             g["frozenSet"] = gating.freeze_set(res)
             self.event(f"gating set frozen with {len(g['frozenSet'])} PR(s); later non-CVE PRs gate the next cycle")
             if res["gating"]:
+                g["freezeEmail"] = True
+        if g.get("freezeEmail"):
+            if res["gating"]:
                 self.email("ACTION REQUIRED", f"{len(res['gating'])} gating PR(s) open before the cutoff", key="freeze",
                            what=(f"Release v{self.version} is cut at {fmt_pt(self.cyc.cutoff)}. These PRs are still "
                                  "open and block the version bump. Their owners got a final reminder."),
@@ -562,6 +580,7 @@ class CycleRunner:
                                   f"To stop a PR from gating, a maintainer removes its `{label}` label."],
                            sections=[("Open gating PRs", Table(self.GATING_HEADERS, self.gating_rows(scan, res["gating"])))],
                            resume="The version bump PR is opened at the cutoff once no gating PR is open.")
+            g.pop("freezeEmail", None)
         if self.now >= self.cyc.cutoff or self.forced("GATE"):
             return self.goto("GATE", "cutoff reached")
         return self.note(f"gating PRs are re-checked every tick until the cutoff ({fmt_pt(self.cyc.cutoff)})")
@@ -621,6 +640,49 @@ class CycleRunner:
         return len(commits) == ahead and all(
             ((c.get("commit") or {}).get("message") or "").startswith(NOTES_FILL_PREFIX) for c in commits)
 
+    def merged_prs(self, cmp: dict, skip=()) -> tuple[list, int, int]:
+        """The PRs merged to main by a compare result's commits, except the train's own PRs and ``skip``.
+
+        Returns (prs, checked, unchecked): how many commits were looked at (the first ``limits.maxRetargetCommits``)
+        and how many of those couldn't be (GitHub API errors).
+        """
+        limit = int((self.cfg.get("limits") or {}).get("maxRetargetCommits", 100))
+        commits = (cmp.get("commits") or [])[:limit]
+        prs, seen, unchecked = [], set(skip), 0
+        for c in commits:
+            try:
+                pulls = self.gh.pulls_for_commit(c["sha"])
+            except HttpError as exc:
+                self.log(f"WARN: can't list the PRs of commit {c['sha'][:8]}: {exc}")
+                unchecked += 1
+                continue
+            for p in pulls:
+                head, base = (p.get("head") or {}).get("ref") or "", (p.get("base") or {}).get("ref") or ""
+                if (not p.get("merged_at") or base != self.base_branch or p["number"] in seen
+                        or head.startswith(OWN_PREFIXES)):
+                    continue
+                seen.add(p["number"])
+                prs.append({"number": p["number"], "title": (p.get("title") or "").strip()[:200],
+                            "url": p.get("html_url")})
+        return prs, len(commits), unchecked
+
+    def list_late_prs(self, text: str, since: str, until: str) -> tuple[str, int, list]:
+        """List the PRs merged in ``since..until`` in this version's section of ``text``, unless already listed.
+
+        The bump skill lists the PRs merged through its ``baseSha``; PRs merged after that still ship when the
+        candidate contains them. Returns (text, how many were added, what couldn't be checked).
+        """
+        cmp = self.gh.compare(since, until) or {}
+        prs, checked, unchecked = self.merged_prs(cmp, skip={(self.st.get("bump") or {}).get("pr")})
+        text, added = releasenotes.add_entries(text, self.version, [(p["title"], p["url"]) for p in prs])
+        problems = []
+        ahead = int(cmp.get("ahead_by") or 0)
+        if ahead > checked:
+            problems.append(f"only the first {checked} of the {ahead} commits after {since[:8]} were checked for PRs")
+        if unchecked:
+            problems.append(f"{unchecked} commit(s) after {since[:8]} couldn't be checked for PRs (GitHub API errors)")
+        return text, added, problems
+
     # --- ME / mdsd / MA upgrade ----------------------------------------------------
     def memdsd_step(self):
         md = self.st.setdefault("memdsd", {})
@@ -667,15 +729,18 @@ class CycleRunner:
             self.checkpoint()
 
     def _memdsd_fail(self, md: dict, status: str, error: str, link=None):
+        sent = self.side_email("ME/mdsd/MA failure email", "FAILED", "ME/mdsd/MA upgrade step",
+                               key=f"memdsd:{status}:{md.get('retries', 0)}",
+                               what=str(error)[:1000],
+                               links=[link] if link else [],
+                               steps=["Check the error and the linked run; fix feed access or the pins as needed.",
+                                      "Before the cutoff, comment `/release retry` on the tracking issue to rerun this "
+                                      "step, or run the upgrade-me-mdsd skill by hand."],
+                               resume="This step doesn't block the release; the cycle continues on schedule.")
+        if sent is None:
+            return
         md.update(status=status, error=str(error)[:500])
         self.event(f"ME/mdsd/MA upgrade: {str(error)[:200]}")
-        self.email("FAILED", "ME/mdsd/MA upgrade step", key=f"memdsd:{status}:{md.get('retries', 0)}",
-                   what=str(error)[:1000],
-                   links=[link] if link else [],
-                   steps=["Check the error and the linked run; fix feed access or the pins as needed.",
-                          "Before the cutoff, comment `/release retry` on the tracking issue to rerun this step, or "
-                          "run the upgrade-me-mdsd skill by hand."],
-                   resume="This step doesn't block the release; the cycle continues on schedule.")
 
     def _rehost(self, component: str, version: str, base: str) -> dict:
         """Re-host a Windows ME/MA package, bytes unchanged, as a GitHub prerelease with its SHA-256."""
@@ -697,7 +762,8 @@ class CycleRunner:
                 "url": f"{self.gh.repo_url}/releases/download/{names['tag']}/{names['asset']}"}
 
     def _memdsd_poll(self, md: dict):
-        out = self.train.skills.poll(md["runId"], "memdsd", {"baseSha": md["baseSha"]})
+        out = self.train.skills.poll(md["runId"], "memdsd", {"baseSha": md["baseSha"]},
+                                     required=verdict_mod.memdsd_required(md["targets"]))
         if out is None:
             return
         link = Link(f"Skill run {out.run_id}", out.link)
@@ -792,14 +858,14 @@ class CycleRunner:
         return self._open_bump_pr(bump, out, link)
 
     def _bump_failed(self, bump: dict, run_id, error: str, link) -> bool:
-        bump["failed"] = str(error)[:500]
-        self.event(f"bump skill run {run_id} failed: {str(error)[:200]}")
         self.email("FAILED", "version bump PR could not be prepared", key=f"bump:failed:{run_id}", what=str(error)[:1500],
                    links=[link],
                    steps=["Read the skill transcript and verdict in the linked run.",
                           "Comment `/release retry` on the tracking issue to run the skill again, or",
                           f"open the bump PR by hand: set {VERSION_PATH} to {self.version} and add the v{self.version} "
                           f"section to {NOTES_PATH}. The train adopts the bump once it merges."])
+        bump["failed"] = str(error)[:500]
+        self.event(f"bump skill run {run_id} failed: {str(error)[:200]}")
         return self.note("the version bump skill failed")
 
     def _open_bump_pr(self, bump: dict, out, link) -> bool:
@@ -827,12 +893,23 @@ class CycleRunner:
                 raise ValueError(f"the patch doesn't add a v{self.version} section with <TBD> image tags to {NOTES_PATH}")
         except (ValueError, skills_mod.PatchError) as exc:
             return self._bump_failed(bump, out.run_id, f"the skill's change was rejected: {exc}", link)
+        # The skill listed the PRs merged through its base commit; the PR is opened on a newer main.
+        late = 0
+        if base != bump["baseSha"]:
+            try:
+                files[NOTES_PATH], late, _ = self.list_late_prs(files[NOTES_PATH], bump["baseSha"], base)
+            except (HttpError, ValueError) as exc:
+                self.log(f"WARN: can't list the PRs merged after {bump['baseSha'][:8]} in the bump PR: {exc}")
         title = _first_line(out.text("pr-title.txt"))
         if not title or self.version not in title:
             title = f"chore: release {self.version}"
         footer = (f"Opened by the release train ({self.issue_ref()}) from skill run [{out.run_id}]({out.link}). "
                   "Merging this PR starts the release: the train uses the 440 build of the merge commit as the "
-                  "release candidate. PRs merged after it ship in the next release.")
+                  "release candidate. PRs merged before it ship in this release too; the release-notes PR lists any "
+                  "that are missing here. PRs merged after it ship in the next release.")
+        if late:
+            footer += (f" The train listed {late} PR(s) merged after the skill's base commit "
+                       f"{bump['baseSha'][:8]} in {NOTES_PATH}.")
         body = fill_template(self.file_at(TEMPLATE_PATH, base), out.text("pr-body.md") or f"Release {self.version}.",
                              footer)
         branch = BUMP_BRANCH.format(self.version)
@@ -1030,7 +1107,7 @@ class CycleRunner:
         def inputs():
             return {"candidateTag": cand["tag"], "buildRunId": cand["buildId"], "buildSha": cand["sha"],
                     "configTestsRunId": (self.st.get("configTests") or {}).get("runId"),
-                    "deployWindows": self.deploy_windows(), "avoidWindowUtc": self.next_blackout()}
+                    "deployWindows": self.deploy_windows(), "avoidWindowUtc": self.nightly_window()}
         if self._run_validation(dv, "devValidation", "dev validation", inputs, self.DEV_OPTIONS):
             return self.goto("RELEASE_HOLD", "dev validation READY")
         return False
@@ -1056,8 +1133,6 @@ class CycleRunner:
             slot["readyAt"] = iso(self.now)
             self.event(f"{label} READY (skill run {out.run_id})")
             return True
-        slot["doneRunId"] = slot["runId"]
-        self.event(f"{label} skill run {out.run_id}: {v.summary()}")
         sections = []
         if v.failing_checks():
             sections.append(("Failing checks", Table(["Check", "Detail"],
@@ -1070,20 +1145,22 @@ class CycleRunner:
                    what=f"Skill run {out.run_id} returned {v.summary()}. Projected canary: {self.projected()}.",
                    links=[Link(f"Skill run {out.run_id} (transcript and verdict)", out.link)],
                    steps=list(v.unblock_steps) + options, sections=sections)
+        slot["doneRunId"] = slot["runId"]
+        self.event(f"{label} skill run {out.run_id}: {v.summary()}")
         return self.note(f"{label} returned {v.status}; see the email for the options")
 
-    def deploy_windows(self) -> list:
-        """Per dev cluster: when the candidate's helm release went in and when a later build replaced it."""
+    def deploy_windows(self) -> dict:
+        """Per dev cluster name: when the candidate's helm release went in and when a later build replaced it."""
         ado_cfg, cand, pid = self.cfg["ado"], self.st["candidate"], self.pid("build")
         tl = self.ado.timeline(pid, cand["buildId"])
         later = [b for b in self.ado.builds(pid, top=100, min_time=cand.get("queuedAt"), order="queueTimeAscending")
                  if int(b["id"]) != int(cand["buildId"]) and b.get("reason") != "pullRequest"]
-        budget, fetched, windows = int(ado_cfg.get("maxWindowBuilds", 15)), set(), []
+        budget, fetched, windows = int(ado_cfg.get("maxWindowBuilds", 15)), set(), {}
         for cluster, spec in ado_cfg["devClusters"].items():
             job = ado_cfg["candidateJobs"][spec["job"]]
             start = tl.finish_time(job) if tl.succeeded(tl.job(job)) else None
-            entry = {"cluster": cluster, "job": job, "from": iso(start) if start else None, "to": None,
-                     "replacedBy": None, "complete": True}
+            entry = {"from": iso(start) if start else None, "to": None, "job": job, "replacedBy": None,
+                     "complete": True}
             for b in later if start else []:
                 if not any(fnmatch.fnmatchcase(b.get("sourceBranch") or "", p) for p in spec["branches"]):
                     continue
@@ -1095,26 +1172,34 @@ class CycleRunner:
                 if began and began >= start:
                     entry.update(to=iso(began), replacedBy={"buildId": int(b["id"]), "tag": b.get("buildNumber")})
                     break
-            windows.append(entry)
+            windows[cluster] = entry
         return windows
 
-    def next_blackout(self) -> dict | None:
-        """The next (or current) nightly test window, when pods on the dev clusters restart."""
+    def nightly_window(self) -> dict | None:
+        """The daily UTC window (HH:MM) of the nightly test run, when pods on the dev clusters restart."""
         if not self.cal.blackout:
             return None
         first, last = self.cal.blackout
-        day = as_utc(self.now).date()
-        if self.now >= datetime.combine(day, last, UTC):
-            day += timedelta(days=1)
-        return {"start": iso(datetime.combine(day, first, UTC)), "end": iso(datetime.combine(day, last, UTC))}
+        return {"start": f"{first:%H:%M}", "end": f"{last:%H:%M}"}
 
     # --- RELEASE_HOLD, RELEASE, SOAK, VALIDATE_PROD --------------------------------------
+    def queued_when(self, at: datetime) -> str:
+        return "on the next tick" if at <= self.now else f"at {fmt_pt(at)}"
+
+    def release_queue_at(self) -> datetime:
+        """When 978 may be queued. Held from this tick too, so a retry or resume on a weekend still waits."""
+        ready = parse_iso((self.st.get("devValidation") or {}).get("readyAt")) or self.now
+        return self.cal.release_queue_at(self.cyc, max(ready, self.now))
+
+    def canary_queue_at(self) -> datetime:
+        """When 1196 may be queued: like release_queue_at, without the cycle's release slot."""
+        return self.cal.hold(max(parse_iso(self.st.get("canaryReadyAt")) or self.now, self.now))
+
     def h_release_hold(self) -> bool:
         rel = self.st.get("release") or {}
         if rel.get("runId"):
             return self.goto("RELEASE", f"following release run {rel['runId']}")
-        ready = parse_iso((self.st.get("devValidation") or {}).get("readyAt")) or self.now
-        at = self.cal.release_queue_at(self.cyc, ready)
+        at = self.release_queue_at()
         if self.now < at and not self.forced("RELEASE_HOLD"):
             return self.note(f"the release pipeline is queued at {fmt_pt(at)}")
         cand, pid = self.st["candidate"], self.pid("release")
@@ -1183,7 +1268,7 @@ class CycleRunner:
 
         def inputs():
             return {"candidateTag": cand["tag"], "releaseRunId": rel["runId"], "deployedAt": rel["prodDeployedAt"],
-                    "soakHours": self.cal.soak.total_seconds() / 3600,
+                    "soakHours": self.cal.soak_hours,
                     "configTestsRunId": (self.st.get("configTests") or {}).get("runId")}
         if self._run_validation(pv, "prodValidation", "prod validation", inputs, self.PROD_OPTIONS):
             self.st["canaryReadyAt"] = iso(self.now)
@@ -1210,7 +1295,7 @@ class CycleRunner:
         aks = self.st.get("aks") or {}
         if aks.get("runId"):
             return self.goto("ROLLOUT_AKS", f"following AKS rollout run {aks['runId']}")
-        at = self.cal.hold(parse_iso(self.st.get("canaryReadyAt")) or self.now)
+        at = self.canary_queue_at()
         if self.now < at and not self.forced("CANARY_HOLD"):
             return self.note(f"the AKS rollout is queued at {fmt_pt(at)} (next business day)")
         slot = self._queue_rollout("aks", "aksRollout")
@@ -1237,14 +1322,18 @@ class CycleRunner:
             return
         self._memo["safefly"] = True
         sf = aks.setdefault("safefly", {})
-        if sf.get("id") or sf.get("final") or int(sf.get("attempts") or 0) >= 3:
+        # A draft that still has its form's questions was created, but a stop came before its answers were saved.
+        created = sf if sf.get("id") and sf.get("questions") else None
+        if not created and (sf.get("id") or sf.get("final") or int(sf.get("attempts") or 0) >= 3):
             return
         if self.train.safefly is None or not safefly_ready(self.cfg):
+            sf.pop("questions", None)
             sf.update(final=True, error="SafeFly drafting isn't configured (safefly.serviceId and changeTypeId in "
                                         "tools/release-train/config.json)")
             self.event("SafeFly draft skipped: not configured")
             return
-        sf["attempts"] = int(sf.get("attempts") or 0) + 1
+        if not created:
+            sf["attempts"] = int(sf.get("attempts") or 0) + 1
         start, end = window(parse_iso(aks["queuedAt"]), float(self.cfg["safefly"].get("windowHours", 240)))
         notes = self.file_at(NOTES_PATH, self.main_sha()) or ""
         description = (releasenotes.section(notes, self.version) or f"prometheus-collector v{self.version}")[:3000]
@@ -1254,19 +1343,23 @@ class CycleRunner:
         title = f"prometheus-collector v{self.version}: AKS extension rollout (run {aks['runId']})"
         try:
             draft = self.train.safefly.draft(aks["runId"], self.ado.results_url(aks["runId"]), title, description,
-                                             values)
-        except _CONTROL:
+                                             values, created=created)
+        except _CONTROL as exc:
+            sf.update(getattr(exc, "draft", None) or {})  # created before the stop: the resume saves just its answers
             raise
         except SafeFlyError as exc:
+            sf.pop("questions", None)
             sf.update(exc.draft or {})
             sf["error"] = str(exc)[:500]
             self.event(f"SafeFly draft attempt {sf['attempts']} failed: {str(exc)[:200]}")
             return
         except Exception as exc:  # token or network errors: drafting never blocks the rollout
+            sf.pop("questions", None)
             sf["error"] = f"{type(exc).__name__}: {exc}"[:500]
             self.event(f"SafeFly draft attempt {sf['attempts']} failed: {sf['error'][:200]}")
             return
         if draft:
+            sf.pop("questions", None)
             sf.update(draft)
             sf.pop("error", None)
             self.event(f"SafeFly draft {draft['displayId']} saved for AKS rollout run {aks['runId']}")
@@ -1366,14 +1459,16 @@ class CycleRunner:
             self.event(f"release-notes PR #{number} merged")
             return
         if pr.get("state") == "closed":
+            if self.side_email("release-notes email", "ACTION REQUIRED", f"release-notes PR #{number} was closed",
+                               key=f"notes:closed:{number}", importance="Normal", links=[self.pr_link(number)],
+                               what=f"The PR that fills the v{self.version} image tags in {NOTES_PATH} was closed "
+                                    "unmerged.",
+                               steps=[f"Fill the v{self.version} `<TBD>` image tags in {NOTES_PATH} by hand with "
+                                      f"`{cand['tag']}`.", "The release itself isn't affected."],
+                               resume="The train doesn't reopen the PR.") is None:
+                return
             rn["final"] = True
             self.event(f"release-notes PR #{number} was closed without merging")
-            self.email("ACTION REQUIRED", f"release-notes PR #{number} was closed", key=f"notes:closed:{number}",
-                       importance="Normal", links=[self.pr_link(number)],
-                       what=f"The PR that fills the v{self.version} image tags in {NOTES_PATH} was closed unmerged.",
-                       steps=[f"Fill the v{self.version} `<TBD>` image tags in {NOTES_PATH} by hand with "
-                              f"`{cand['tag']}`.", "The release itself isn't affected."],
-                       resume="The train doesn't reopen the PR.")
             return
         stale = bool(rn.get("stale"))
         if stale or (pr.get("mergeable") is False and rn.get("regeneratedFor") != self.main_sha()):
@@ -1382,29 +1477,32 @@ class CycleRunner:
             return
         if rn.get("ready"):
             return
-        present = releasenotes.mcr_tags_present(cand["tag"], self.train.fetch)
-        missing = [f"{cand['tag']}{s}" for s, ok in present.items() if not ok]
-        if missing:
-            rn["mcr"] = missing
+        if not rn.get("prepared"):
+            present = releasenotes.mcr_tags_present(cand["tag"], self.train.fetch)
+            missing = [f"{cand['tag']}{s}" for s, ok in present.items() if not ok]
+            if missing:
+                rn["mcr"] = missing
+                return
+            rn.pop("mcr", None)
+            if pr.get("draft") and rn.get("nodeId"):
+                self.gh.mark_ready(rn["nodeId"], number)
+            self.gh.comment(number, f"All four `{cand['tag']}` images resolve on MCR, so the tags in this PR are final.")
+            try:
+                if rn.get("nodeId"):
+                    self.gh.enable_auto_merge(rn["nodeId"], number)
+                self.gh.request_team_review(number, self.cfg["reviewTeam"])
+            except HttpError as exc:
+                self.log(f"WARN: could not enable auto-merge or request review on #{number}: {exc}")
+            rn["prepared"] = True
+        if self.side_email("release-notes email", "APPROVAL NEEDED", f"release-notes PR #{number}",
+                           key=f"notes:approval:{number}:{(rn.get('headSha') or '')[:8]}", importance="Normal",
+                           links=[self.pr_link(number)],
+                           what=(f"The v{self.version} images (`{cand['tag']}`) are on MCR. PR #{number} updates "
+                                 f"{NOTES_PATH}: " + "; ".join(rn.get("filled") or []) + "."),
+                           steps=[["Review and approve ", self.pr_link(number), "; auto-merge is on."]],
+                           resume="Nothing else in the release waits on this PR.") is None:
             return
-        rn.pop("mcr", None)
-        if pr.get("draft") and rn.get("nodeId"):
-            self.gh.mark_ready(rn["nodeId"], number)
-        self.gh.comment(number, f"All four `{cand['tag']}` images resolve on MCR, so the tags in this PR are final.")
-        try:
-            if rn.get("nodeId"):
-                self.gh.enable_auto_merge(rn["nodeId"], number)
-            self.gh.request_team_review(number, self.cfg["reviewTeam"])
-        except HttpError as exc:
-            self.log(f"WARN: could not enable auto-merge or request review on #{number}: {exc}")
         rn["ready"] = iso(self.now)
-        self.email("APPROVAL NEEDED", f"release-notes PR #{number}",
-                   key=f"notes:approval:{number}:{(rn.get('headSha') or '')[:8]}", importance="Normal",
-                   links=[self.pr_link(number)],
-                   what=(f"The v{self.version} images (`{cand['tag']}`) are on MCR. PR #{number} fills their tags "
-                         f"in {NOTES_PATH}: " + "; ".join(rn.get("filled") or []) + "."),
-                   steps=[["Review and approve ", self.pr_link(number), "; auto-merge is on."]],
-                   resume="Nothing else in the release waits on this PR.")
         self.checkpoint()
 
     @staticmethod
@@ -1420,23 +1518,34 @@ class CycleRunner:
         return text, changes
 
     def _notes_create(self, rn: dict, why: str = ""):
-        main, cand = self.main_sha(), self.st["candidate"]
+        main, cand, bump = self.main_sha(), self.st["candidate"], self.st.get("bump") or {}
         text = self.file_at(NOTES_PATH, main) or ""
+        late, problems = 0, []
         try:
             new, changes = self._fill_notes(text, self.version, cand["tag"])
             extra = [(p["title"], p["url"]) for p in cand.get("extraPrs") or []]
             if extra:
-                new, added = releasenotes.add_entries(new, self.version, extra)
-                if added:
-                    changes.append(f"v{self.version}: listed {added} PR(s) merged after the version bump")
+                new, late = releasenotes.add_entries(new, self.version, extra)
+            # The candidate ships every PR merged after the bump skill's base commit: while the skill ran, while
+            # the bump PR was open, and (after a retarget) after the bump merged.
+            if bump.get("baseSha") and not bump.get("human") and cand.get("sha"):
+                try:
+                    new, more, problems = self.list_late_prs(new, bump["baseSha"], cand["sha"])
+                    late += more
+                except HttpError as exc:
+                    self.log(f"WARN: can't list the PRs merged after {bump['baseSha'][:8]}: {exc}")
+                    problems = [f"the PRs merged after {bump['baseSha'][:8]} couldn't be listed (HTTP {exc.status})"]
+            if late:
+                changes.append(f"v{self.version}: listed {late} PR(s) that ship in this release but were merged "
+                               "after its release notes were written")
         except ValueError as exc:
             rn["error"] = str(exc)[:300]
-            self.email("ACTION REQUIRED", f"can't fill the image tags in {NOTES_PATH}", key=f"notes:invalid:{main[:12]}",
-                       importance="Normal",
-                       what=f"{NOTES_PATH} on {self.base_branch} can't be updated automatically: {exc}",
-                       steps=[f"Fix {NOTES_PATH} on {self.base_branch}, or fill the v{self.version} image tags with "
-                              f"`{cand['tag']}` by hand."],
-                       resume=f"The train retries on every tick and emails again if {self.base_branch} changes.")
+            self.side_email("release-notes email", "ACTION REQUIRED", f"can't fill the image tags in {NOTES_PATH}",
+                            key=f"notes:invalid:{main[:12]}", importance="Normal",
+                            what=f"{NOTES_PATH} on {self.base_branch} can't be updated automatically: {exc}",
+                            steps=[f"Fix {NOTES_PATH} on {self.base_branch}, or fill the v{self.version} image tags "
+                                   f"with `{cand['tag']}` by hand."],
+                            resume=f"The train retries on every tick and emails again if {self.base_branch} changes.")
             return
         rn.pop("error", None)
         for version, tag in sorted(self._backfill_tags(new).items(), key=lambda kv: version_key(kv[0]), reverse=True):
@@ -1456,7 +1565,13 @@ class CycleRunner:
             return
         version, branch = self.version, NOTES_BRANCH.format(self.version)
         title = NOTES_TITLE.format(version)
-        description = "\n".join([f"Fills released image tags in `{NOTES_PATH}`:", ""] + [f"- {c}" for c in changes])
+        description = "\n".join([f"Updates `{NOTES_PATH}`:", ""] + [f"- {c}" for c in changes])
+        if late:
+            description += ("\n\nThe train lists PRs under **AKS and Arc Container Images**; move docs- or CI-only "
+                            "ones to **Pipeline/Docs/Templates Updates**.")
+        if problems:
+            description += (f"\n\n**Check by hand:** {'; '.join(problems)}. Add any PRs missing from the "
+                            f"v{version} section.")
         footer = (f"Opened by the release train ({self.issue_ref()}). Tags come from the builds pinned by the "
                   f"release runs; the v{version} tags are verified on MCR before this PR leaves draft.")
         body = fill_template(self.file_at(TEMPLATE_PATH, main), description, footer)
@@ -1468,6 +1583,7 @@ class CycleRunner:
         if rn.get("pr"):
             self.gh.update_pull(rn["pr"], body=body)
             rn.pop("ready", None)
+            rn.pop("prepared", None)
             self.event(f"regenerated release-notes PR #{rn['pr']} on {main[:8]}" + (f" ({why})" if why else ""))
         else:
             existing = self.gh.pulls_for_head(branch)
@@ -1582,6 +1698,8 @@ class CycleRunner:
                 return ""
             self.gh.comment(number, why)
             self.gh.update_pull(number, state="closed")
+        except StopUnknown:
+            raise  # the whole command is retried once the stop state can be read
         except Stopped:
             return f" PR #{number} stays open because the train is stopped; close it by hand."
         return f" Closed PR #{number}."
@@ -1712,7 +1830,8 @@ class CycleRunner:
         self.st.pop("prodValidation", None)
         self.st.pop("canaryReadyAt", None)
         self.goto("RELEASE_HOLD", by)
-        return f"A new {name} run pinned to build {cand['buildId']} (`{cand['tag']}`) is queued on the next tick."
+        return (f"A new {name} run pinned to build {cand['buildId']} (`{cand['tag']}`) is queued "
+                f"{self.queued_when(self.release_queue_at())}.")
 
     def _retry_rollout(self, phase: str, by: str) -> str:
         slot_name, pipeline = ("aks", "aksRollout") if phase == "ROLLOUT_AKS" else ("arc", "arcRollout")
@@ -1727,8 +1846,9 @@ class CycleRunner:
         self._reset(slot_name)
         if slot_name == "aks":
             self.goto("CANARY_HOLD", by)
-        return (f"A new {name} run pinned to build {self.st['candidate']['buildId']} is queued on the next tick"
-                + (", with a new SafeFly draft." if slot_name == "aks" else "."))
+            return (f"A new {name} run pinned to build {self.st['candidate']['buildId']} is queued "
+                    f"{self.queued_when(self.canary_queue_at())}, with a new SafeFly draft.")
+        return f"A new {name} run pinned to build {self.st['candidate']['buildId']} is queued on the next tick."
 
     VALIDATION_SLOTS = {"CONFIG_TESTS": ("configTests", "Config tests"),
                         "VALIDATE_DEV": ("devValidation", "Dev validation"),
@@ -1789,24 +1909,7 @@ class CycleRunner:
                 problems.append(f"its commit {sha[:8]} doesn't contain the version bump commit {merged[:8]}")
         if problems:
             return f"Build {run_id} can't be the release candidate: " + "; ".join(problems) + "."
-        limit = int((self.cfg.get("limits") or {}).get("maxRetargetCommits", 100))
-        commits = (cmp.get("commits") or [])[:limit]
-        extra, seen, unchecked = [], {bump.get("pr")}, 0
-        for c in commits:
-            try:
-                pulls = self.gh.pulls_for_commit(c["sha"])
-            except HttpError as exc:
-                self.log(f"WARN: can't list the PRs of commit {c['sha'][:8]}: {exc}")
-                unchecked += 1
-                continue
-            for p in pulls:
-                head, base = (p.get("head") or {}).get("ref") or "", (p.get("base") or {}).get("ref") or ""
-                if (not p.get("merged_at") or base != self.base_branch or p["number"] in seen
-                        or head.startswith(OWN_PREFIXES)):
-                    continue
-                seen.add(p["number"])
-                extra.append({"number": p["number"], "title": (p.get("title") or "").strip()[:200],
-                              "url": p.get("html_url")})
+        extra, checked, unchecked = self.merged_prs(cmp, skip={bump.get("pr")})
         previous = list(cand.get("previousBuilds") or []) + ([int(cand["buildId"])] if cand.get("buildId") else [])
         self.st["candidate"] = {"buildId": run_id, "tag": tag, "sha": sha, "queuedAt": b.get("queueTime"),
                                 "previousBuilds": previous, "extraPrs": extra,
@@ -1823,8 +1926,8 @@ class CycleRunner:
             reply += (f" {len(extra)} PR(s) merged after the version bump ship with it and go into the release "
                       f"notes: {_pr_refs(extra)}.")
         ahead = int(cmp.get("ahead_by") or 0)
-        if ahead > len(commits):
-            reply += (f" Only the first {len(commits)} of its {ahead} commits after the version bump were checked for "
+        if ahead > checked:
+            reply += (f" Only the first {checked} of its {ahead} commits after the version bump were checked for "
                       f"PRs; add the rest to {NOTES_PATH} by hand.")
         if unchecked:
             reply += (f" {unchecked} commit(s) couldn't be checked for PRs (GitHub API errors); add their PRs to "
@@ -1901,7 +2004,8 @@ class CycleRunner:
         aks = st.get("aks") or {}
         sf = aks.get("safefly") or {}
         if aks.get("runId") and sf.get("url"):
-            unsaved = " (its answers couldn't be saved; fill in the form)" if sf.get("error") else ""
+            unsaved = (" (its answers couldn't be saved; fill in the form)" if sf.get("error")
+                       else " (its answers are saved when the train resumes)" if sf.get("questions") else "")
             lines.append(f"SafeFly draft [{sf.get('displayId') or 'request'}]({sf['url']}) for AKS rollout run "
                          f"{aks['runId']}{unsaved}: a human submits it; it doesn't gate the EV2 approval")
         elif aks.get("runId") and (sf.get("final") or int(sf.get("attempts") or 0) >= 3):
@@ -1911,7 +2015,7 @@ class CycleRunner:
         if rn.get("pr") and not (rn.get("merged") or rn.get("final")):
             if rn.get("mcr"):
                 lines.append(f"Release-notes PR #{rn['pr']}: waiting for {len(rn['mcr'])} image tag(s) on MCR")
-            elif rn.get("ready"):
+            elif rn.get("ready") or rn.get("prepared"):
                 lines.append(f"Release-notes PR #{rn['pr']}: ready for review")
         if st.get("restarts"):
             lines.append(f"Restarted {st['restarts']} time(s), last at {fmt_pt(parse_iso(st.get('restartedAt')))}")

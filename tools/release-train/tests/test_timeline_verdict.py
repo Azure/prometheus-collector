@@ -1,12 +1,16 @@
 import copy
 import json
 import os
+import re
 import unittest
+from pathlib import Path
 
+from release_train.memdsd import COMPONENTS
 from release_train.timeline import Timeline
 from release_train import verdict
 
 FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "timelines")
+SKILLS = Path(__file__).resolve().parents[3] / ".github" / "skills"
 BASE = "https://dev.azure.com/github-private/azure"
 
 
@@ -140,6 +144,37 @@ class VerdictTests(unittest.TestCase):
         self.assertEqual(v.status, "NOT_READY")
         self.assertEqual(len(v.failing_checks()), 1)
         self.assertEqual(v.unblock_steps, ["rerun TestKube"])
+
+    def test_a_ready_verdict_needs_every_required_check_passed_or_warned(self):
+        required = ("pods healthy", "metrics ingestion")
+        checks = [{"name": "pods healthy", "status": "pass"}, {"name": "metrics ingestion", "status": "warn"},
+                  {"name": "grafana", "status": "skipped"}]
+        v = verdict.parse(good_verdict(checks=checks), required=required)
+        self.assertTrue(v.ready, v.problems)
+        for changed, problem in (
+                ([checks[0], checks[2]], "READY verdict lacks required check(s): metrics ingestion"),
+                ([checks[0], {"name": "metrics ingestion", "status": "n/a"}],
+                 "READY verdict skipped required check(s): metrics ingestion")):
+            v = verdict.parse(good_verdict(checks=changed), required=required)
+            self.assertEqual((v.status, v.problems), ("NOT_READY", [problem]))
+
+    def test_required_checks_match_the_skills_verdict_commands(self):
+        def required_lists(skill):
+            text = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
+            return text, [json.loads(m) for m in re.findall(r"REQUIRED=(?:\$\(jq -c )?'(\[[^\]']*\])", text)]
+
+        for key, skill in (("bump", "create-release-version-pr"),
+                           ("devValidation", "validate-release-ready-image-ci-dev"),
+                           ("prodValidation", "validate-release-ready-image-ci-prod")):
+            self.assertEqual(required_lists(skill)[1], [list(verdict.REQUIRED[key])], skill)
+        text, (always, every) = required_lists("upgrade-me-mdsd")
+        self.assertEqual(list(verdict.memdsd_required({})), always)
+        conditions = re.findall(r'has\("(\w+)"\) or has\("(\w+)"\) then (\[[^\]]*\])', text)
+        self.assertEqual(len(conditions), 2)
+        for first, second, extra in conditions:
+            for target in (first, second):
+                self.assertEqual(list(verdict.memdsd_required({target: "1"})), always + json.loads(extra), target)
+        self.assertEqual(set(verdict.memdsd_required(dict.fromkeys(COMPONENTS, "1"))), set(every))
 
 
 if __name__ == "__main__":

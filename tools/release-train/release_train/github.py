@@ -290,31 +290,33 @@ class GitHub:
                      modes: dict | None = None) -> str | None:
         """Create a commit on top of base_sha with full-file contents and point `branch` at it.
 
-        Existing files keep their git mode; new files use `modes[path]` or 100644.
+        Existing files keep their git mode; new files use `modes[path]` or 100644. Every write goes through
+        mutate(), so a stop that lands mid-commit leaves the branch as it was. Objects already written stay
+        unreferenced, and the next attempt starts again from base_sha.
         """
-        if not self.guard.permit(f"commit {len(files) + len(deletions)} file(s) to {branch}: {message.splitlines()[0]}",
-                                 needs_result=True):
-            return None
+        what = f"{branch} ({message.splitlines()[0]})"
         base_tree = self.get_commit(base_sha)["tree"]["sha"]
         tree = []
         for path, content in sorted(files.items()):
             data = content if isinstance(content, bytes) else content.encode("utf-8")
-            blob = self._request("POST", self._url(self.rp("/git/blobs")), self._headers(),
-                                 {"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"})
+            blob = self.mutate("POST", self.rp("/git/blobs"),
+                               {"content": base64.b64encode(data).decode("ascii"), "encoding": "base64"},
+                               f"upload {path} for {what}", needs_result=True)
             mode = self.path_mode(base_tree, path) or (modes or {}).get(path) or "100644"
             tree.append({"path": path, "mode": mode, "type": "blob", "sha": blob["sha"]})
         for path in deletions:
             tree.append({"path": path, "mode": self.path_mode(base_tree, path) or "100644", "type": "blob", "sha": None})
-        new_tree = self._request("POST", self._url(self.rp("/git/trees")), self._headers(),
-                                 {"base_tree": base_tree, "tree": tree})
-        commit = self._request("POST", self._url(self.rp("/git/commits")), self._headers(),
-                               {"message": message, "tree": new_tree["sha"], "parents": [base_sha]})
+        new_tree = self.mutate("POST", self.rp("/git/trees"), {"base_tree": base_tree, "tree": tree},
+                               f"create the tree for {what}", needs_result=True)
+        commit = self.mutate("POST", self.rp("/git/commits"),
+                             {"message": message, "tree": new_tree["sha"], "parents": [base_sha]},
+                             f"create the commit for {what}", needs_result=True)
         if self.ref_exists(branch):
-            self._request("PATCH", self._url(self.rp(f"/git/refs/heads/{branch}")), self._headers(),
-                          {"sha": commit["sha"], "force": True})
+            self.mutate("PATCH", self.rp(f"/git/refs/heads/{branch}"), {"sha": commit["sha"], "force": True},
+                        f"move branch {what} to {commit['sha'][:8]}", needs_result=True)
         else:
-            self._request("POST", self._url(self.rp("/git/refs")), self._headers(),
-                          {"ref": f"refs/heads/{branch}", "sha": commit["sha"]})
+            self.mutate("POST", self.rp("/git/refs"), {"ref": f"refs/heads/{branch}", "sha": commit["sha"]},
+                        f"create branch {what} at {commit['sha'][:8]}", needs_result=True)
         return commit["sha"]
 
     # --- misc -------------------------------------------------------------------

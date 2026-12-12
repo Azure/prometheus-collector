@@ -296,10 +296,15 @@ extends:
             displayName: Authenticate npm feed
             inputs:
               workingFile: $(Agent.TempDirectory)/copilot.npmrc
+          # npmAuthenticate wrote the job access token, which can queue and cancel 978/1196/1205, into
+          # copilot.npmrc. The skill's agent can read any path, so the file goes before Copilot first runs.
           - bash: |
               set -euo pipefail
-              npm install --global --userconfig "$(Agent.TempDirectory)/copilot.npmrc" --no-audit --no-fund \
+              npmrc="$(Agent.TempDirectory)/copilot.npmrc"
+              trap 'rm -f "$npmrc"' EXIT
+              npm install --global --userconfig "$npmrc" --no-audit --no-fund \
                 "@github/copilot@$(RT_COPILOT_CLI_VERSION)"
+              rm -f "$npmrc"
               timeout 120 copilot --version
             displayName: Install Copilot CLI $(RT_COPILOT_CLI_VERSION)
             env:

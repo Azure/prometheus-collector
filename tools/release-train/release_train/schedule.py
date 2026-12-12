@@ -41,7 +41,11 @@ class Calendar:
         self.cutoff_time = _hhmm(cfg["cutoff"]["timePT"])
         self.release_offset = int(cfg.get("releaseOffsetDays", -1))
         self.slot = _hhmm(cfg.get("queueSlotUTC", "06:00"))
-        self.soak = timedelta(hours=float(cfg.get("soakHours", 24)))
+        soak = cfg.get("soakHours", 24)
+        if isinstance(soak, bool) or not isinstance(soak, int) or soak < 1:
+            raise ValueError(f"soakHours must be a positive whole number of hours, not {soak!r}")
+        self.soak_hours = soak
+        self.soak = timedelta(hours=soak)
         blackout = cfg.get("nightlyBlackoutUTC") or {}
         self.blackout = (_hhmm(blackout["start"]), _hhmm(blackout["end"])) if blackout else None
         rem = cfg.get("reminders") or {}

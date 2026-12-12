@@ -6,7 +6,33 @@ from dataclasses import dataclass, field
 
 STATUSES = ("READY", "NOT_READY", "UNVERIFIED")
 _PASS = {"pass", "passed", "ok", "success", "succeeded", "ready", "green"}
-_NEUTRAL = {"skip", "skipped", "n/a", "na", "not_applicable", "notapplicable", "info", "warn", "warning"}
+_WARN = {"warn", "warning"}
+_SKIP = {"skip", "skipped", "n/a", "na", "not_applicable", "notapplicable", "info"}
+
+# Checks a READY verdict must report as pass or warn, from the REQUIRED list in each skill's SKILL.md, keyed like
+# config.json "skills". Any other check is optional and may be skipped.
+_MEMDSD_ALWAYS = ("inputs", "embedded-libs", "release-notes", "guardrail-paths", "patch-written")
+REQUIRED = {
+    "bump": ("inputs", "previous-release-boundary", "commit-inventory", "release-notes-format", "guardrail-paths",
+             "patch-written"),
+    "devValidation": ("inputs", "candidate-build", "deploy-window", "deploy-ci-dev-aks-mac-eus",
+                      "deploy-ci-dev-aks-tests", "deploy-ciprom-dev-aks-otlp", "deploy-ci-dev-arc-wcus",
+                      "testkube-aks", "testkube-otel", "testkube-arc", "config-processing-979", "pod-status",
+                      "pod-restarts", "container-logs", "probes", "config-sources", "replicaset-config",
+                      "daemonset-config", "metrics-ingestion", "grafana-data"),
+    "prodValidation": ("inputs", "release-run-978", "deploy-window", "soak-window", "config-processing-979",
+                       "pod-status", "pod-restarts", "container-logs", "probes", "config-sources",
+                       "replicaset-config", "daemonset-config", "metrics-ingestion", "amw-platform-metrics",
+                       "grafana-data"),
+    "memdsd": _MEMDSD_ALWAYS,
+}
+
+
+def memdsd_required(targets) -> tuple:
+    """upgrade-me-mdsd's required checks, which depend on the components it upgrades."""
+    targets = set(targets or ())
+    return (_MEMDSD_ALWAYS + (("pmc-packages", "dt-needed") if targets & {"mdsd", "metricsext2"} else ())
+            + (("windows-assets",) if targets & {"meWindows", "maWindows"} else ()))
 
 
 @dataclass
@@ -39,8 +65,10 @@ def _check_outcome(check: dict) -> str:
             value = str(check[key]).strip().lower()
             if value in _PASS:
                 return "pass"
-            if value in _NEUTRAL:
-                return "neutral"
+            if value in _WARN:
+                return "warn"
+            if value in _SKIP:
+                return "skip"
             return "fail"
     if isinstance(check.get("passed"), bool):
         return "pass" if check["passed"] else "fail"
@@ -66,8 +94,9 @@ def _strings(value) -> list:
     return [str(value)]
 
 
-def parse(data, expected_skill: str | None = None, expected: dict | None = None) -> Verdict:
-    """Parse verdict JSON (text or object). Anything malformed or inconsistent is NOT_READY."""
+def parse(data, expected_skill: str | None = None, expected: dict | None = None, required=()) -> Verdict:
+    """Parse verdict JSON (text or object). Anything malformed or inconsistent is NOT_READY, and so is a READY
+    verdict that lacks a `required` check or reports one as skipped."""
     problems: list = []
     if isinstance(data, (bytes, str)):
         try:
@@ -121,6 +150,15 @@ def parse(data, expected_skill: str | None = None, expected: dict | None = None)
             problems.append("READY verdict contains failing checks")
         if blockers:
             problems.append("READY verdict lists blockers")
+        outcomes: dict = {}
+        for c in checks:
+            outcomes.setdefault(c["name"], set()).add(c["outcome"])
+        missing = [name for name in required or () if name not in outcomes]
+        skipped = [name for name in required or () if "skip" in outcomes.get(name, ())]
+        if missing:
+            problems.append(f"READY verdict lacks required check(s): {', '.join(missing)}")
+        if skipped:
+            problems.append(f"READY verdict skipped required check(s): {', '.join(skipped)}")
     if problems:
         status = "NOT_READY"
     return Verdict(status, checks, blockers, unblock, problems, data)

@@ -90,9 +90,9 @@ Times are Pacific unless marked UTC. `python3 tools/release-train/conductor.py c
 |---|---|
 | Tue 06:00, a week before the canary | **Prep.** Opens the tracking issue, and opens an ME/mdsd/MA upgrade PR if newer packages exist. Labels gating PRs `release-gating`, enables their auto-merge and requests reviews. Comments the cutoff time on the other open PRs. Emails a digest |
 | Thu 13:00 | **Final reminder and freeze.** Comments on gating PRs that are still open. PRs opened later gate the next cycle, except CVE fixes and PRs a maintainer labels |
-| Fri 13:00 | **Cutoff.** Once no gating PR is open, opens the version bump PR and asks for approval. Later merges go to the next release |
+| Fri 13:00 | **Cutoff.** Once no gating PR is open, opens the version bump PR and asks for approval. PRs merged before the bump PR merges ship in this release; later merges go to the next release |
 | Friday evening and the weekend | The bump commit's build deploys to the dev clusters. The train runs the config tests (979) and the dev validation skill |
-| Mon 06:00 UTC (Sunday night) | **Release.** Queues 978 pinned to the candidate build, and opens the release-notes PR. Asks for both 978 approvals: deploy to prod clusters, and `Push_Images` |
+| Mon 06:00 UTC (Sunday night) | **Release.** Queues 978 pinned to the candidate build, and opens the release-notes PR. That PR fills the `<TBD>` image tags and lists PRs that ship in this release but are missing from its notes. Asks for both 978 approvals: deploy to prod clusters, and `Push_Images` |
 | Mon to Tue | 24-hour soak on the prod CI cluster, then the prod validation skill |
 | Tue, early afternoon | **Rollout.** Queues 1196 and drafts the SafeFly request. The email asks you to approve the EV2 request, which starts the canary, and to submit the SafeFly draft |
 | 5–9 days later | 1196's PROD stage finishes, and the sovereign-cloud stages ask for approval |

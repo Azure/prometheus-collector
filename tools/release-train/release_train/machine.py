@@ -21,7 +21,7 @@ from . import commands as commands_mod
 from . import net
 from . import state as state_mod
 from .cycle import _CONTROL, _OK, DAILY, SLOTS, CycleRunner, issue_title, new_state, version_key
-from .guard import DryRunStop, Stopped
+from .guard import DryRunStop, Stopped, StopUnknown
 from .net import HttpError
 from .notifier import ApprovalTracker, Email, Link, Notifier, Table, approval_email, subject
 from .releasenotes import parse_image_tag
@@ -251,7 +251,11 @@ class Train:
             resume="The conductor retries on every tick (every 15 minutes); this email repeats daily while the "
                    "error persists.")
         try:
-            self.notifier.send(mail, key=f"error:{key}", repeat=DAILY)
+            try:
+                self.notifier.send(mail, key=f"error:{key}", repeat=DAILY)
+            except StopUnknown:
+                # The stop state can't be read (often the same outage): the alias still needs to hear about it.
+                self.notifier.send(mail, key=f"error:{key}", repeat=DAILY, bypass=True)
         except _CONTROL:
             pass
         except Exception as exc2:  # noqa: BLE001 - never let the error email hide the error
@@ -452,9 +456,15 @@ class Train:
             was = bool(self.gstate.get("stopped"))
         if want == was:
             if was:
-                self.guard.mark_stopped(self.gstate["stopped"].get("reason") or "stopped")
+                rec = self.gstate["stopped"]
+                self.guard.mark_stopped(rec.get("reason") or "stopped")
+                if rec.get("noticePending"):
+                    self._stop_notice(rec, None, comment=False)
             else:
                 self.guard.clear_stopped()
+                notice = self.gstate.get("resumeNotice")
+                if notice:
+                    self._resume_notice(notice, notice.get("by") or "a maintainer", [], comment=False)
         elif want:
             self._do_stop(env_off)
         else:
@@ -536,6 +546,7 @@ class Train:
             if meta.get(flag):
                 rec[flag] = True
         self.gstate["stopped"] = rec
+        self.gstate.pop("resumeNotice", None)
         self.guard.mark_stopped(rec["reason"])
         self.log(f"train STOPPED by {rec['by']}: {rec['reason']}")
         cancel = self.cancel_pending() if rec.get("cancelPending") else None
@@ -548,9 +559,11 @@ class Train:
             how += " RELEASE_TRAIN_ENABLED is false: set the pipeline variable back to true as well."
         return how
 
-    def _stop_notice(self, rec: dict, cancel: dict | None, requester: str | None = None, note: str | None = None):
+    def _stop_notice(self, rec: dict, cancel: dict | None, requester: str | None = None, note: str | None = None,
+                     comment: bool = True):
         """The stop confirmation: one email listing everything in flight, and a control-issue comment.
-        `requester` and `note` go to the email only (they may name people)."""
+        `requester` and `note` go to the email only (they may name people), so they aren't kept for a retry: a failed
+        email sets `noticePending` on the stop record, and later ticks resend it (without the comment)."""
         when, by, reason = fmt_pt(_ts(rec.get("since"))), rec.get("by") or "a maintainer", rec.get("reason") or ""
         inflight, prs = [], []
         for runner in self.open_runners():
@@ -582,6 +595,9 @@ class Train:
                        for s in cancel["skipped"]])
             sections.append(("--cancel-pending", Table(["Cycle", "Pipeline", "Run", "Result"], rows) if rows else
                              "No train-queued run was waiting for an approval; nothing was cancelled."))
+        elif rec.get("cancelPending"):
+            sections.append(("--cancel-pending", f"The stop comment on {self._control_ref()} lists the runs that "
+                                                 "were cancelled."))
         steps = ["Ship the emergency release by hand as usual (release 978, then the AKS and Arc rollouts). A 978 run "
                  "queued while the train is stopped is recorded; on resume, any cycle it supersedes is closed.",
                  "To cancel an EV2 rollout that is already deploying: open the run's 'Ev2 RA - Deploy' log for the EV2 "
@@ -606,8 +622,12 @@ class Train:
                     "run history: cycles an emergency release superseded are closed; the others continue."))
         try:
             self.notifier.send(mail, key=f"control:stopped:{rec.get('since')}", bypass=True)
+            rec.pop("noticePending", None)
         except Exception as exc:  # noqa: BLE001 - the stop itself already happened
+            rec["noticePending"] = True
             self._error("stop email", exc)
+        if not comment:
+            return
         lines = [f"**Release train stopped** at {when} by {_neutralize(by)}: {_neutralize(reason)}", "",
                  "Every automated action is halted for all open cycles, including approval emails and reminders. "
                  "The tracking issues keep updating."]
@@ -636,6 +656,9 @@ class Train:
         superseded = []
         try:
             superseded = self.supersede()
+        except StopUnknown as exc:
+            self._stopped_mid_tick = True
+            self._error("stop check", exc)
         except Stopped as exc:
             self._stopped_mid_tick = True
             self.log(f"stopped again while re-syncing: {exc}")
@@ -648,7 +671,12 @@ class Train:
             runner.event(f"train resumed by {by}")
             runner.st.pop("stopNoted", None)
 
-    def _resume_notice(self, rec: dict, by: str, superseded: list, requester: str | None = None):
+    def _resume_notice(self, rec: dict, by: str, superseded: list, requester: str | None = None,
+                       comment: bool = True):
+        """The resume confirmation email and control-issue comment. A failed email is kept as `resumeNotice` in the
+        control state (without the requester or the superseded list, which get their own emails), and later ticks
+        resend it (without the comment) until it goes out or the train stops again."""
+        resumed = _ts(rec.get("resumedAt")) or self.now
         open_runners = self.open_runners()
         sections = []
         if superseded:
@@ -676,13 +704,18 @@ class Train:
         mail = Email(
             subject=subject(None, "RESUMED", f"release train resumed by {by}"[:150]),
             title="Release train resumed",
-            what=f"The release train was resumed at {fmt_pt(self.now)} by {who}; it was stopped since "
+            what=f"The release train was resumed at {fmt_pt(resumed)} by {who}; it was stopped since "
                  f"{fmt_pt(_ts(rec.get('since')))} ({rec.get('reason') or 'no reason recorded'}).",
             steps=steps, sections=sections, importance="Normal", resume="")
         try:
             self.notifier.send(mail, key=f"control:resumed:{since}", bypass=True)
+            self.gstate.pop("resumeNotice", None)
         except Exception as exc:  # noqa: BLE001
+            self.gstate["resumeNotice"] = {"since": since, "reason": rec.get("reason"), "by": by,
+                                           "resumedAt": iso(resumed)}
             self._error("resume email", exc)
+        if not comment:
+            return
         lines = [f"**Release train resumed** by {_neutralize(by)} (stopped since {fmt_pt(_ts(rec.get('since')))})."]
         if superseded:
             lines += ["", "Closed as superseded: " + ", ".join(
@@ -710,7 +743,8 @@ class Train:
         return commands_mod.parse(comment)
 
     def _stop_check(self) -> str | None:
-        """Guard hook run before mutations (throttled): the reason the train must stop right now, else None."""
+        """Guard hook run before mutations (throttled): the reason the train must stop right now, else None.
+        Raises StopUnknown when the stop label or commands can't be read: an unreadable stop never permits a write."""
         try:
             if self.env_disabled():
                 return "RELEASE_TRAIN_ENABLED is false"
@@ -730,8 +764,10 @@ class Train:
                     latest = cmd
             if latest is not None and latest.name == "stop":
                 return f"/release stop by @{latest.author}: {latest.reason or 'no reason given'}"
-        except HttpError as exc:
-            self.log(f"WARN: stop check failed: {exc}")
+        except Exception as exc:  # noqa: BLE001 - HTTP, network or malformed responses all fail closed
+            what = f"HTTP {exc.status}" if isinstance(exc, HttpError) else type(exc).__name__
+            raise StopUnknown(f"the stop label and commands can't be read ({what}); no automated change is made "
+                              "until they can") from exc
         return None
 
     def cancel_pending(self) -> dict:
@@ -812,7 +848,7 @@ class Train:
             allowed = commands_mod.authorized(self.gh.permission(cmd.author))
         except HttpError as exc:
             self._error("command permission check", exc)
-            return
+            return  # not marked processed: retried on the next tick
         try:
             if not allowed:
                 self._reply(cmd, "Only maintainers (write access or above) can run release-train commands, so this "
@@ -823,7 +859,7 @@ class Train:
                 self.cmd_resume(cmd)
             else:
                 self._cycle_command(cmd)
-        except HttpError as exc:
+        except (HttpError, StopUnknown) as exc:
             self._error(f"/release {cmd.name}", exc)  # not marked processed: retried on the next tick
             return
         self._mark_processed(cmd.comment_id, processed)
@@ -924,6 +960,8 @@ class Train:
         reaction = "+1"
         try:
             text = runner.apply_command(cmd)
+        except StopUnknown:
+            raise  # the stop state couldn't be read: _handle retries the command on a later tick
         except Stopped:
             if not self.gstate.get("stopped"):
                 self._stopped_mid_tick = True
@@ -1330,6 +1368,10 @@ class Train:
         """Run one tick step. False when the train was stopped during it (the remaining steps are skipped)."""
         try:
             fn()
+        except StopUnknown as exc:
+            self._stopped_mid_tick = True
+            self._error("stop check", exc)
+            return False
         except Stopped as exc:
             self._stopped_mid_tick = True
             self.log(f"train stopped during {name}: {exc}")

@@ -8,6 +8,10 @@ class Stopped(Exception):
     """The train was stopped; no further automated mutations this tick."""
 
 
+class StopUnknown(Stopped):
+    """The stop state couldn't be read: mutations are blocked (fail closed) and retried on a later tick."""
+
+
 class DryRunStop(Exception):
     """Dry-run reached a creating operation whose result later steps depend on."""
 
@@ -21,25 +25,33 @@ class Guard:
         self.clock = clock
         self._last_check = None
         self._stopped_reason = None
+        self._stop_unknown = False
         self.actions: list = []
 
     def mark_stopped(self, reason: str):
         self._stopped_reason = reason
+        self._stop_unknown = False
 
     def clear_stopped(self):
         self._stopped_reason = None
+        self._stop_unknown = False
         self._last_check = None
 
     def _check_stop(self):
         if self._stopped_reason:
-            raise Stopped(self._stopped_reason)
+            raise (StopUnknown if self._stop_unknown else Stopped)(self._stopped_reason)
         if self.stop_check is None:
             return
         now = self.clock()
         if self._last_check is not None and now - self._last_check < self.recheck_seconds:
             return
         self._last_check = now
-        reason = self.stop_check()
+        try:
+            reason = self.stop_check()
+        except StopUnknown as exc:
+            # Sticky until the stop state is re-evaluated: a throttled recheck must not let a later mutation through.
+            self._stopped_reason, self._stop_unknown = str(exc), True
+            raise
         if reason:
             self._stopped_reason = reason
             raise Stopped(reason)

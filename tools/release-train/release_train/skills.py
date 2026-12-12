@@ -61,8 +61,9 @@ class SkillRunner:
         run = self.ado.queue(self.pipeline_id, desc, ref="refs/heads/main", version=base_sha, params=params)
         return int(run["id"]) if run else None
 
-    def poll(self, run_id: int, key: str, expected: dict | None = None) -> SkillOutput | None:
-        """None while the run is in progress; otherwise its parsed (fail-closed) output."""
+    def poll(self, run_id: int, key: str, expected: dict | None = None, required=None) -> SkillOutput | None:
+        """None while the run is in progress; otherwise its parsed (fail-closed) output. `required` defaults to the
+        skill's REQUIRED checks."""
         build = self.ado.build(run_id)
         if build.get("status") != "completed":
             return None
@@ -73,7 +74,8 @@ class SkillRunner:
             v = verdict_mod.Verdict("NOT_READY", problems=[
                 f"skill run {run_id} finished ({build.get('result')}) without a verdict.json artifact"])
         else:
-            v = verdict_mod.parse(raw, expected_skill=self.name(key), expected=expected)
+            v = verdict_mod.parse(raw, expected_skill=self.name(key), expected=expected,
+                                  required=verdict_mod.REQUIRED.get(key, ()) if required is None else required)
         # 1ES steps that run after the skill (SBOM, scans, publish) can fail the job after a READY
         # verdict was written; a run that didn't succeed never counts as READY.
         if v.ready and build.get("result") not in ("succeeded", "partiallySucceeded"):
