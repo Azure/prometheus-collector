@@ -243,6 +243,7 @@ func InitializeTelemetryClient(agentVersion string) (int, error) {
 	CommonProperties["operatorTargetsHttpsEnabledChartSetting"] = os.Getenv("AZMON_OPERATOR_HTTPS_ENABLED_CHART_SETTING")
 	CommonProperties["operatorTargetsHttpsEnabled"] = os.Getenv("AZMON_OPERATOR_HTTPS_ENABLED")
 	CommonProperties["denyFSAccessThroughSMs"] = strconv.FormatBool(os.Getenv("AZMON_DENY_FS_ACCESS_THROUGH_SMS") == "true")
+	CommonProperties["kubeletScrapeTLSVerify"] = strconv.FormatBool(os.Getenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY") == "true")
 	CommonProperties["ksmConfigEnabled"] = os.Getenv("AZMON_KSM_CONFIG_ENABLED")
 
 	isMacMode := os.Getenv("MAC")
