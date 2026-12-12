@@ -52,6 +52,11 @@ extends:
       image: ci-1es-managed-ubuntu-2204
       os: linux
     sdl:
+      severity: Warning
+      tsa:
+        enabled: ${{ and(ne(variables['Build.Reason'], 'PullRequest'), eq(variables['Build.SourceBranch'], 'refs/heads/main')) }}
+      credscan:
+        enabled: true
       sourceAnalysisPool:
         name: Azure-Pipelines-CI-Test-EO
         image: ci-1es-managed-windows-2022
@@ -1182,6 +1187,14 @@ extends:
             GdnBreakGdnToolGosecSeverity: 'Warning'
             GdnBreakGdnToolSemmle: true
             GdnBreakGdnToolSemmleSeverity: 'Warning'
+        - task: TSAUpload@2
+          displayName: 'SDL: upload supported findings through TSA'
+          condition: and(succeededOrFailed(), eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true))
+          inputs:
+            GdnPublishTsaConfigFile: '$(Build.SourcesDirectory)/.config/tsaoptions.json'
+            GdnPublishTsaOnboard: true
+            GdnPublishTsaPolicy: MicrosoftCanary
+            GdnPublishTsaPolicyMinimumSeverity: Warning
       - job: Linux_CCP_Prometheus_Collector
         displayName: "Build: linux CCP prometheus-collector image"
         pool:
@@ -1366,6 +1379,14 @@ extends:
             GdnBreakGdnToolGosecSeverity: 'Warning'
             GdnBreakGdnToolSemmle: true
             GdnBreakGdnToolSemmleSeverity: 'Warning'
+        - task: TSAUpload@2
+          displayName: 'SDL: upload supported findings through TSA'
+          condition: and(succeededOrFailed(), eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true))
+          inputs:
+            GdnPublishTsaConfigFile: '$(Build.SourcesDirectory)/.config/tsaoptions.json'
+            GdnPublishTsaOnboard: true
+            GdnPublishTsaPolicy: MicrosoftCanary
+            GdnPublishTsaPolicyMinimumSeverity: Warning
       - job: Linux_Target_Allocator_AMD64
         displayName: "Build: AMD64 target allocator image"
         pool:
