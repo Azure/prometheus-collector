@@ -14,12 +14,14 @@ spec:
     spec:
       containers:
         - name: win-prometheus-reference-app-golang
-          image: mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:6.7.5-main-09-12-2023-8fbde9ca-win-ref-app-golang
+          image: ${REFAPP_WIN_GO}
           resources:
             limits:
               cpu: 2
               memory: 2Gi
           env:
+            - name: BASIC_AUTH_PORT
+              value: "2115"
             - name: RUN_PERF_TEST
               value: "true"
             - name: SCRAPE_INTERVAL
@@ -32,7 +34,7 @@ spec:
             - containerPort: 2113
               protocol: TCP
         - name: win-prometheus-reference-app-python
-          image: mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:6.7.5-main-09-12-2023-8fbde9ca-win-ref-app-python
+          image: ${REFAPP_WIN_PYTHON}
           resources:
             limits:
               cpu: 200m
@@ -42,6 +44,7 @@ spec:
             protocol: TCP
       nodeSelector:
         kubernetes.io/os: windows
+        kubernetes.azure.com/os-sku: Windows2022
 ---
 apiVersion: v1
 kind: Service

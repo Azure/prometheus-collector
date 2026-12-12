@@ -32,7 +32,7 @@ WORKDIR /dist
 # Copy binary from build to main folder
 RUN cp /build/main .
 
-FROM mcr.microsoft.com/cbl-mariner/distroless/base:2.0
+FROM mcr.microsoft.com/azurelinux/distroless/base:3.0
 
 # Copy the binary from the builder stage
 COPY --from=builder /dist/main /dist/main

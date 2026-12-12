@@ -1,0 +1,53 @@
+parameters:
+- name: resourceGroup
+  type: string
+- name: clusterName
+  type: string
+
+steps:
+- task: AzureCLI@2
+  displayName: "Apply reference apps: ${{ parameters.clusterName }}"
+  condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+  inputs:
+    azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
+    scriptType: bash
+    scriptLocation: inlineScript
+    inlineScript: |
+      set -euo pipefail
+      export KUBECONFIG="$(Agent.TempDirectory)/refapp-$(System.JobId).kubeconfig"
+      trap 'rm -f "$KUBECONFIG"' EXIT
+      az aks get-credentials --subscription 9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb \
+        --resource-group "$REFAPP_RESOURCE_GROUP" --name "$REFAPP_CLUSTER_NAME" --file "$KUBECONFIG"
+
+      repository="mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images"
+      for value in "$REFAPP_GO" "$REFAPP_PYTHON" "$REFAPP_WIN_GO" "$REFAPP_WIN_PYTHON"; do
+        [[ "$value" =~ ^${repository}@sha256:[0-9a-f]{64}$ ]] || {
+          echo "Missing or invalid same-build reference app image: $value" >&2
+          exit 1
+        }
+      done
+      linux_manifest=$(sed \
+        -e "s|[$]{REFAPP_GO}|$REFAPP_GO|g" \
+        -e "s|[$]{REFAPP_PYTHON}|$REFAPP_PYTHON|g" \
+        "$(Pipeline.Workspace)/reference-app/prometheus-reference-app.yaml")
+      [[ "$linux_manifest" == *"$REFAPP_GO"* && "$linux_manifest" == *"$REFAPP_PYTHON"* ]] || {
+        echo "Failed to update Linux reference app images" >&2; exit 1
+      }
+      kubectl apply -f - <<< "$linux_manifest"
+      windows_manifest=$(sed \
+        -e "s|[$]{REFAPP_WIN_GO}|$REFAPP_WIN_GO|g" \
+        -e "s|[$]{REFAPP_WIN_PYTHON}|$REFAPP_WIN_PYTHON|g" \
+        "$(Pipeline.Workspace)/reference-app/win-prometheus-reference-app.yaml")
+      [[ "$windows_manifest" == *"$REFAPP_WIN_GO"* && "$windows_manifest" == *"$REFAPP_WIN_PYTHON"* ]] || {
+        echo "Failed to update Windows reference app images" >&2; exit 1
+      }
+      kubectl apply -f - <<< "$windows_manifest"
+      kubectl rollout status deployment/prometheus-reference-app -n default --timeout=20m
+      kubectl rollout status deployment/win-prometheus-reference-app -n default --timeout=20m
+  env:
+    REFAPP_RESOURCE_GROUP: ${{ parameters.resourceGroup }}
+    REFAPP_CLUSTER_NAME: ${{ parameters.clusterName }}
+    REFAPP_GO: $(REFAPP_GO)
+    REFAPP_PYTHON: $(REFAPP_PYTHON)
+    REFAPP_WIN_GO: $(REFAPP_WIN_GO)
+    REFAPP_WIN_PYTHON: $(REFAPP_WIN_PYTHON)
