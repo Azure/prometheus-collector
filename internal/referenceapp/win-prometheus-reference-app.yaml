@@ -44,6 +44,7 @@ spec:
             protocol: TCP
       nodeSelector:
         kubernetes.io/os: windows
+        node.kubernetes.io/windows-build: "10.0.20348"
 ---
 apiVersion: v1
 kind: Service
