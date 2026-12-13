@@ -19,7 +19,11 @@ func TestCheckContainerLogsForErrors(t *testing.T) {
 	startedAt := time.Date(2026, 12, 10, 21, 37, 5, 0, time.UTC)
 	connectionError := `Get "https://ama-metrics-operator-targets.kube-system.svc.cluster.local:443/scrape_configs": dial tcp 10.0.139.152:443: connect: connection refused`
 	logLine := func(offset time.Duration, message, detail string) string {
-		entry, err := json.Marshal(map[string]string{"level": "error", "msg": message, "error": detail})
+		fields := map[string]string{"level": "error", "msg": message}
+		if detail != "" {
+			fields["error"] = detail
+		}
+		entry, err := json.Marshal(fields)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -27,6 +31,8 @@ func TestCheckContainerLogsForErrors(t *testing.T) {
 	}
 	startupError := logLine(103*time.Second, "Failed to retrieve job list", connectionError)
 	runtimeError := logLine(5*time.Minute+time.Nanosecond, "Failed to retrieve job list", connectionError)
+	startupMessageError := logLine(103*time.Second, connectionError, "")
+	runtimeMessageError := logLine(5*time.Minute+time.Nanosecond, connectionError, "")
 
 	for _, tt := range []struct {
 		name           string
@@ -39,6 +45,13 @@ func TestCheckContainerLogsForErrors(t *testing.T) {
 		wantError      bool
 	}{
 		{name: "allocator startup race", logs: startupError},
+		{name: "allocator startup race in message", logs: startupMessageError},
+		{name: "runtime allocator failure in message", logs: runtimeMessageError, wantError: true},
+		{name: "startup message followed by runtime failure", logs: startupMessageError + "\n" + runtimeMessageError, wantError: true},
+		{name: "message error in container not ready", logs: startupMessageError, notReady: true, wantError: true},
+		{name: "message error in other container", logs: startupMessageError, container: "addon-token-adapter", wantError: true},
+		{name: "different endpoint in message", logs: logLine(time.Minute, strings.ReplaceAll(connectionError, "ama-metrics-operator-targets", "other-service"), ""), wantError: true},
+		{name: "different connection failure in message", logs: logLine(time.Minute, strings.ReplaceAll(connectionError, "connect: connection refused", "i/o timeout"), ""), wantError: true},
 		{name: "runtime allocator failure", logs: runtimeError, wantError: true},
 		{name: "startup followed by runtime failure", logs: startupError + "\n" + runtimeError, wantError: true},
 		{name: "unrelated startup error", logs: logLine(time.Minute, "Failed to export metrics", connectionError), wantError: true},
@@ -98,6 +111,9 @@ func TestCheckContainerLogsForErrors(t *testing.T) {
 				t.Fatalf("CheckContainerLogsForErrors() = %v, wantError %v", err, tt.wantError)
 			}
 			if tt.name == "startup followed by runtime failure" && !strings.Contains(err.Error(), runtimeError) {
+				t.Fatalf("expected the runtime error, got %v", err)
+			}
+			if tt.name == "startup message followed by runtime failure" && !strings.Contains(err.Error(), runtimeMessageError) {
 				t.Fatalf("expected the runtime error, got %v", err)
 			}
 		})
