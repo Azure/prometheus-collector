@@ -78,7 +78,9 @@ extends:
             rolloutInfra: Prod
             serviceRootPath: deploy/ServiceGroupRoot
             rolloutSpecPath: RolloutSpec.json
-            select: regions(eastus2euap)
+            # This selects where the Ev2 shell runs; the global push target
+            # (containerinsights.azurecr.io) and published artifacts are unchanged.
+            select: regions(uksouth)
             skipRegistrationIfExists: true
             forceRegistration: true
             configurationOverrides:
