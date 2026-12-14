@@ -220,6 +220,9 @@ class Commands:
 
 RBAC_MONITORING_DATA_READER = "b0d8363b-8ddd-447d-831f-62ca05bff136"
 RBAC_READER = "acdd72a7-3385-48ef-bd42-f606fba81ae7"
+RBAC_ACR_PULL = "7f951dda-4ed3-4680-a7ca-43fe172d538d"
+MINIO_REGISTRY_ID = ("/subscriptions/9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb/resourceGroups/ci-oss-test-image-acr-mirror"
+                     "/providers/Microsoft.ContainerRegistry/registries/ciosstestimageacrmirror")
 SRE_PRINCIPAL = "e2bd6e9c-e75e-438b-8f57-2bb62327f346"
 RBAC_AUTH_RETRY_TIMEOUT = 600
 
@@ -1822,6 +1825,16 @@ def bootstrap_testkube(host, outputs, package, principal, principal_type):
     issuer = (cluster.get("oidcIssuerProfile") or {}).get("issuerUrl")
     if not issuer or not (cluster.get("securityProfile", {}).get("workloadIdentity") or {}).get("enabled"):
         raise RuntimeError("The host must enable OIDC and workload identity")
+    # ponytail: the pipeline identity can't assign roles on the mirror registry, so AcrPull stays a manual grant.
+    kubelet = ((cluster.get("identityProfile") or {}).get("kubeletidentity") or {}).get("objectId")
+    if not kubelet:
+        raise RuntimeError("The host has no kubelet identity to pull the TestKube MinIO image")
+    pulls = host.az("role", "assignment", "list", "--assignee-object-id", kubelet, "--scope", MINIO_REGISTRY_ID,
+                    "--include-inherited", "--fill-principal-name", "false", json_output=True, private=True)
+    if not any(row.get("roleDefinitionId", "").rsplit("/", 1)[-1].casefold() == RBAC_ACR_PULL
+               and not row.get("condition") for row in pulls):
+        raise RuntimeError(f"Kubelet identity {kubelet} lacks AcrPull on {MINIO_REGISTRY_ID}; TestKube MinIO "
+                           "cannot pull. Grant it (otelcollector/test/README.md) and rerun.")
     host.az("identity", "federated-credential", "create", "--resource-group", group,
             "--identity-name", identity["name"], "--name", "testkube",
             "--issuer", issuer, "--subject", "system:serviceaccount:testkube:testkube-api-server-tests-job",
