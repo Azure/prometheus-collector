@@ -79,12 +79,16 @@ func getKubeletScrapePods(labelKey, labelValue string, keep func(kubeletScrapePo
 	if err != nil {
 		return nil, err
 	}
-	pods, err := utils.GetPodsWithLabel(K8sClient, "kube-system", labelKey, labelValue)
+	// List pods directly rather than using utils.GetPodsWithLabel, which returns an error when no pod matches: an
+	// empty selection (e.g. no Windows DaemonSet pods on a Linux-only cluster) must lead to a Skip, not a failure.
+	pods, err := K8sClient.CoreV1().Pods("kube-system").List(context.TODO(), metav1.ListOptions{
+		LabelSelector: labelKey + "=" + labelValue,
+	})
 	if err != nil {
 		return nil, err
 	}
 	result := []kubeletScrapePod{}
-	for _, pod := range pods {
+	for _, pod := range pods.Items {
 		node, ok := nodes[pod.Spec.NodeName]
 		if !ok {
 			continue
@@ -262,12 +266,17 @@ var _ = Describe("kubelet_scrape_tls_verify setting", Label(utils.ConfigProcessi
 
 		jobsFound := 0
 		Eventually(func(g Gomega) {
-			jobsFound = 0
+			// configuredJobs: kubelet/cadvisor jobs configured on any ReplicaSet pod.
+			// checkedJobs: jobs with at least one target on a known node whose scrape outcome was checked.
+			configuredJobs := map[string]bool{}
+			checkedJobs := map[string]bool{}
 			for _, p := range pods {
 				jobs, err := kubeletScrapeJobsOnPod(p)
 				g.Expect(err).NotTo(HaveOccurred())
 				expectVerifiedJobs(g, p, jobs, nil)
-				jobsFound += len(jobs)
+				for jobName := range jobs {
+					configuredJobs[jobName] = true
+				}
 
 				targets, err := kubeletScrapeTargetsOnPod(p, jobs)
 				g.Expect(err).NotTo(HaveOccurred())
@@ -281,8 +290,15 @@ var _ = Describe("kubelet_scrape_tls_verify setting", Label(utils.ConfigProcessi
 					} else {
 						expectTargetFailsClosed(g, p, target)
 					}
+					checkedJobs[target.ScrapePool] = true
 				}
 			}
+			// Every configured job must have had at least one target checked across all ReplicaSet pods, so the spec
+			// cannot pass when discovery returns no targets or no target's node can be resolved.
+			for jobName := range configuredJobs {
+				g.Expect(checkedJobs).To(HaveKey(jobName), "expected at least one %s target on a known node to be checked across the ama-metrics replicaset pods", jobName)
+			}
+			jobsFound = len(configuredJobs)
 		}, 10*time.Minute, 30*time.Second).Should(Succeed())
 
 		if jobsFound == 0 {
