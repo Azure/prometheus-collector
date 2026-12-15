@@ -71,9 +71,9 @@ without ACL pools and on Arc. For example:
 
 ```yaml
 global:
-	commonGlobals:
-		AzureContainerLinux:
-			useForSystemAddons: true
+  commonGlobals:
+    AzureContainerLinux:
+      useForSystemAddons: true
 ```
 
 This emits separate native and ACL Linux node DaemonSets, including each sizing
