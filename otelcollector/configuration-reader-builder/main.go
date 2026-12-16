@@ -287,6 +287,15 @@ func taHealthCheck(targetURL string) (int, string) {
 	return status, message
 }
 
+// newHealthServeMux serves only the liveness endpoints. A dedicated mux is used instead of
+// http.DefaultServeMux so debug handlers (expvar /debug/vars, pprof) are not exposed on the pod IP.
+func newHealthServeMux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/health", healthHandler)
+	mux.HandleFunc("/health-ta", taHealthHandler)
+	return mux
+}
+
 func taHealthHandler(w http.ResponseWriter, r *http.Request) {
 	status, message := taHealthCheck("http://localhost:8080/metrics")
 	if status != http.StatusOK {
@@ -667,9 +676,6 @@ func main() {
 		}
 	}
 
-	http.HandleFunc("/health", healthHandler)
-	http.HandleFunc("/health-ta", taHealthHandler)
-
-	http.ListenAndServe(":8081", nil)
+	http.ListenAndServe(":8081", newHealthServeMux())
 
 }

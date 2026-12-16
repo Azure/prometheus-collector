@@ -132,6 +132,11 @@ const (
 	prometheusCollectorHealthPort     = ":2234"
 )
 
+// HealthServeMux is shared by the :8080 health listener in main.go and the :2234 health metrics
+// listener so both keep serving /health and /metrics. It is used instead of http.DefaultServeMux
+// so the expvar (/debug/vars) and pprof (/debug/pprof/) handlers are not exposed on the pod IP.
+var HealthServeMux = http.NewServeMux()
+
 // ExposePrometheusCollectorHealthMetrics exposes Prometheus metrics about the health of the agent
 // This can be called from both CCP mode (main.go) and non-CCP mode (fluent-bit plugin)
 func ExposePrometheusCollectorHealthMetrics() {
@@ -156,7 +161,7 @@ func ExposePrometheusCollectorHealthMetrics() {
 	r.MustRegister(invalidSettingsConfigMetric)
 
 	handler := promhttp.HandlerFor(r, promhttp.HandlerOpts{})
-	http.Handle("/metrics", handler)
+	HealthServeMux.Handle("/metrics", handler)
 
 	go func() {
 		TimeseriesVolumeTicker = time.NewTicker(time.Second * time.Duration(prometheusCollectorHealthInterval))
@@ -212,7 +217,7 @@ func ExposePrometheusCollectorHealthMetrics() {
 	}()
 
 	log.Printf("Starting Prometheus Collector Health metrics endpoint on %s\n", prometheusCollectorHealthPort)
-	err := http.ListenAndServe(prometheusCollectorHealthPort, nil)
+	err := http.ListenAndServe(prometheusCollectorHealthPort, HealthServeMux)
 	if err != nil {
 		log.Printf("Error for Prometheus Collector Health endpoint: %s\n", err.Error())
 	}
