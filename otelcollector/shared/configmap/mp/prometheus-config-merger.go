@@ -257,7 +257,130 @@ func AppendRelabelConfig(yamlConfigFile string, relabelConfig []map[string]inter
 	}
 }
 
+// kubeletScrapeTLSFiles are the default scrape configs that authenticate to the kubelet endpoint (port 10250)
+// with the collector's ServiceAccount bearer token.
+var kubeletScrapeTLSFiles = []string{
+	kubeletDefaultFileRsSimple,
+	kubeletDefaultFileRsAdvanced,
+	kubeletDefaultFileDs,
+	kubeletDefaultFileRsAdvancedWindowsDaemonset,
+	cadvisorDefaultFileRsSimple,
+	cadvisorDefaultFileRsAdvanced,
+	cadvisorDefaultFileDs,
+}
+
+// nodeHTTPBearerFiles are the default scrape configs that send the collector's ServiceAccount bearer token over plain
+// HTTP to node addresses (windows-exporter :9182, Windows kube-proxy :10249). Those endpoints do not authenticate the
+// bearer (the DaemonSet variants of the same jobs send none), so when the opt-in is enabled the bearer is removed.
+var nodeHTTPBearerFiles = []string{
+	windowsExporterDefaultRsSimpleFile,
+	windowsKubeProxyDefaultFileRsSimpleFile,
+}
+
+// The Windows image ships the default scrape configs with CRLF line endings, and in Go (?m)$ only matches before \n,
+// so the skip-verify pattern captures an optional trailing \r and the rewrite keeps it.
+var (
+	insecureSkipVerifyTrueRegex = regexp.MustCompile(`(?mi)^([ \t]*insecure_skip_verify:[ \t]*)true([ \t]*\r?)$`)
+	bearerTokenFileLineRegex    = regexp.MustCompile(`(?m)^[ \t]*bearer_token_file:.*(\r?\n|$)`)
+)
+
+func kubeletScrapeTLSVerifyEnabled() bool {
+	return strings.ToLower(strings.TrimSpace(os.Getenv("AZMON_KUBELET_SCRAPE_TLS_VERIFY"))) == "true"
+}
+
+// verifyKubeletScrapeHardened parses a rewritten default scrape config and returns an error if any scrape config still
+// skips server certificate verification or, when noBearer is set, still sends a bearer token.
+func verifyKubeletScrapeHardened(contents string, noBearer bool) error {
+	var cfg map[interface{}]interface{}
+	if err := yaml.Unmarshal([]byte(contents), &cfg); err != nil {
+		return fmt.Errorf("unable to parse scrape config: %v", err)
+	}
+	scrapeConfigs, ok := cfg["scrape_configs"].([]interface{})
+	if !ok || len(scrapeConfigs) == 0 {
+		return fmt.Errorf("no scrape_configs found")
+	}
+	for _, sc := range scrapeConfigs {
+		scrapeConfig, ok := sc.(map[interface{}]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected scrape config format")
+		}
+		if tlsConfig, ok := scrapeConfig["tls_config"].(map[interface{}]interface{}); ok {
+			if skip, ok := tlsConfig["insecure_skip_verify"].(bool); ok && skip {
+				return fmt.Errorf("job %v still sets insecure_skip_verify: true", scrapeConfig["job_name"])
+			}
+		}
+		if noBearer {
+			if _, ok := scrapeConfig["bearer_token_file"]; ok {
+				return fmt.Errorf("job %v still sets bearer_token_file", scrapeConfig["job_name"])
+			}
+		}
+	}
+	return nil
+}
+
+// applyKubeletScrapeTLSVerify is a no-op unless the opt-in setting kubelet_scrape_tls_verify is enabled
+// (AZMON_KUBELET_SCRAPE_TLS_VERIFY=true), so the default behavior is unchanged. When enabled it turns on kubelet
+// serving-certificate verification (against the cluster CA already configured in ca_file) in tlsFiles and removes the
+// bearer token from httpBearerFiles. It returns the files it could not harden; callers must not scrape them (fail closed).
+func applyKubeletScrapeTLSVerify(tlsFiles []string, httpBearerFiles []string) map[string]bool {
+	unhardened := map[string]bool{}
+	if !kubeletScrapeTLSVerifyEnabled() {
+		return unhardened
+	}
+	harden := func(file string, stripBearer bool) error {
+		contents, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		updated := insecureSkipVerifyTrueRegex.ReplaceAllString(string(contents), "${1}false${2}")
+		if stripBearer {
+			updated = bearerTokenFileLineRegex.ReplaceAllString(updated, "")
+		}
+		if err := verifyKubeletScrapeHardened(updated, stripBearer); err != nil {
+			return err
+		}
+		if updated == string(contents) {
+			return nil
+		}
+		return os.WriteFile(file, []byte(updated), 0644)
+	}
+	for _, file := range tlsFiles {
+		if err := harden(file, false); err != nil {
+			log.Printf("kubelet_scrape_tls_verify: unable to enable certificate verification in %s, this job will not be scraped: %v\n", file, err)
+			unhardened[file] = true
+			continue
+		}
+		log.Printf("kubelet_scrape_tls_verify: enabled kubelet serving certificate verification in %s\n", file)
+	}
+	for _, file := range httpBearerFiles {
+		if err := harden(file, true); err != nil {
+			log.Printf("kubelet_scrape_tls_verify: unable to remove the bearer token from %s, this job will not be scraped: %v\n", file, err)
+			unhardened[file] = true
+			continue
+		}
+		log.Printf("kubelet_scrape_tls_verify: removed the bearer token from plain-HTTP job %s\n", file)
+	}
+	return unhardened
+}
+
+// dropUnhardenedConfigs removes default scrape configs that the opt-in could not harden, so they fail closed.
+func dropUnhardenedConfigs(defaultConfigs []string, unhardened map[string]bool) []string {
+	if len(unhardened) == 0 {
+		return defaultConfigs
+	}
+	kept := make([]string, 0, len(defaultConfigs))
+	for _, file := range defaultConfigs {
+		if unhardened[file] {
+			log.Printf("kubelet_scrape_tls_verify: not scraping default job %s because it could not be hardened\n", file)
+			continue
+		}
+		kept = append(kept, file)
+	}
+	return kept
+}
+
 func populateDefaultPrometheusConfig() {
+	unhardened := applyKubeletScrapeTLSVerify(kubeletScrapeTLSFiles, nodeHTTPBearerFiles)
 	defaultConfigs := []string{}
 	currentControllerType := strings.TrimSpace(strings.ToLower(os.Getenv("CONTROLLER_TYPE")))
 
@@ -811,6 +934,7 @@ func populateDefaultPrometheusConfig() {
 		}
 	}
 
+	defaultConfigs = dropUnhardenedConfigs(defaultConfigs, unhardened)
 	mergedDefaultConfigs = mergeDefaultScrapeConfigs(defaultConfigs)
 	// if mergedDefaultConfigs != nil {
 	// 	fmt.Printf("Merged default scrape targets: %v\n", mergedDefaultConfigs)
@@ -818,6 +942,7 @@ func populateDefaultPrometheusConfig() {
 }
 
 func populateDefaultPrometheusConfigWithOperator() {
+	unhardened := applyKubeletScrapeTLSVerify(kubeletScrapeTLSFiles, nodeHTTPBearerFiles)
 	defaultConfigs := []string{}
 
 	envControllerType := os.Getenv("CONTROLLER_TYPE")
@@ -1389,6 +1514,7 @@ func populateDefaultPrometheusConfigWithOperator() {
 		}
 	}
 
+	defaultConfigs = dropUnhardenedConfigs(defaultConfigs, unhardened)
 	mergedDefaultConfigs = mergeDefaultScrapeConfigs(defaultConfigs)
 	// if mergedDefaultConfigs != nil {
 	// 	fmt.Printf("Merged default scrape targets: %v\n", mergedDefaultConfigs)
