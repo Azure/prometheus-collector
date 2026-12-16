@@ -33,15 +33,6 @@ rules:
     resources: ["secrets"]
     verbs: ["get", "list", "watch"]
 {{- end }}
-{{- if .Values.AzureMonitorMetrics.OperatorTargetsHttpsEnabled }}
-  - apiGroups: [""]
-    resources: ["secrets"]
-    resourceNames: ["ama-metrics-operator-targets-client-tls-secret", "ama-metrics-operator-targets-server-tls-secret"]
-    verbs: ["get", "update"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["create"]
-{{- end }}
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch"]
