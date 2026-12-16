@@ -1,0 +1,37 @@
+# Custom scrape config used to test deny_arbitrary_fs_access = true.
+# fs-guard-safe must be kept. The jobs that read local files, the top-level
+# scrape_config_files list and the job it would load must all be dropped.
+# Targets are unused local ports; the jobs are never expected to scrape successfully.
+kind: ConfigMap
+apiVersion: v1
+data:
+  prometheus-config: |-
+    scrape_config_files:
+    - /etc/config/settings/prometheus/extra-scrape-jobs
+    scrape_configs:
+    - job_name: fs-guard-safe
+      scrape_interval: 30s
+      static_configs:
+      - targets: ['localhost:65530']
+    - job_name: fs-guard-credentials-file
+      scrape_interval: 30s
+      authorization:
+        credentials_file: /etc/hostname
+      static_configs:
+      - targets: ['localhost:65531']
+    - job_name: fs-guard-header-file
+      scrape_interval: 30s
+      http_headers:
+        X-Fs-Guard:
+          files: [/etc/hostname]
+      static_configs:
+      - targets: ['localhost:65532']
+  extra-scrape-jobs: |-
+    scrape_configs:
+    - job_name: fs-guard-included
+      scrape_interval: 30s
+      static_configs:
+      - targets: ['localhost:65533']
+metadata:
+  name: ama-metrics-prometheus-config-node
+  namespace: kube-system

@@ -1356,3 +1356,88 @@ var _ = Describe("deny_fs_access_through_sms setting", Label(utils.ConfigProcess
 		}, 5*time.Minute, 15*time.Second).Should(ContainSubstring("deny_fs_access_through_sms: true"))
 	})
 })
+
+/*
+ * readFileInContainer returns the contents of a file in the first pod with the given label.
+ * Windows paths are read with PowerShell.
+ */
+func readFileInContainer(labelName, labelValue, containerName, linuxPath, windowsPath string) (string, error) {
+	pods, err := utils.GetPodsWithLabel(K8sClient, "kube-system", labelName, labelValue)
+	if err != nil {
+		return "", err
+	}
+	command := []string{"cat", linuxPath}
+	if windowsPath != "" {
+		command = []string{"powershell", "-Command", "Get-Content -Raw " + windowsPath}
+	}
+	stdout, _, err := utils.ExecCmd(K8sClient, Cfg, pods[0].Name, containerName, "kube-system", command)
+	return stdout, err
+}
+
+/*
+ * When the settings configmap sets deny_arbitrary_fs_access = true, custom scrape configuration that
+ * reads files from the collector filesystem must be dropped from every custom config source before it
+ * is merged: *_file keys, http_headers files and the top-level scrape_config_files list. Jobs without
+ * file references are kept. The setting also turns on the ServiceMonitor/PodMonitor restriction
+ * (deny_fs_access_through_sms is false in the test settings configmap).
+ */
+var _ = Describe("deny_arbitrary_fs_access setting", Label(utils.ConfigProcessingDenyArbitraryFSAccess), func() {
+	DescribeTable("drops custom scrape configuration that reads local files",
+		func(labelName, labelValue, containerName, linuxPath, windowsPath string) {
+			Eventually(func() (string, error) {
+				return readFileInContainer(labelName, labelValue, containerName, linuxPath, windowsPath)
+			}, 5*time.Minute, 15*time.Second).Should(SatisfyAll(
+				ContainSubstring("fs-guard-safe"),
+				Not(ContainSubstring("fs-guard-credentials-file")),
+				Not(ContainSubstring("fs-guard-header-file")),
+				Not(ContainSubstring("fs-guard-included")),
+				Not(ContainSubstring("scrape_config_files")),
+			))
+		},
+		Entry("in the ama-metrics replicaset merged config", "rsName", "ama-metrics", "prometheus-collector", "/opt/promMergedConfig.yml", ""),
+		Entry("in the targetallocator config written by the config-reader", "rsName", "ama-metrics-operator-targets", "config-reader", "/ta-configuration/targetallocator.yaml", ""),
+		Entry("in the ama-metrics-node daemonset merged config", "dsName", "ama-metrics-node", "prometheus-collector", "/opt/promMergedConfig.yml", ""),
+		Entry("in the ama-metrics-win-node daemonset merged config", "dsName", "ama-metrics-win-node", "prometheus-collector", "", `C:\opt\promMergedConfig.yml`),
+	)
+
+	DescribeTable("logs each dropped item",
+		func(labelName, labelValue string) {
+			Eventually(func() error {
+				return utils.CheckContainerLogsContainString(K8sClient, "kube-system", labelName, labelValue, "prometheus-collector",
+					"deny_arbitrary_fs_access is enabled and it reads files from the collector filesystem")
+			}, 5*time.Minute, 15*time.Second).Should(Succeed())
+		},
+		Entry("for the ama-metrics replicaset", "rsName", "ama-metrics"),
+		Entry("for the ama-metrics-node daemonset", "dsName", "ama-metrics-node"),
+		Entry("for the ama-metrics-win-node daemonset", "dsName", "ama-metrics-win-node"),
+	)
+
+	It("turns on the ServiceMonitor/PodMonitor file restriction in the TargetAllocator config", func() {
+		Eventually(func() (string, error) {
+			return readFileInContainer("rsName", "ama-metrics-operator-targets", "config-reader", "/ta-configuration/targetallocator.yaml", "")
+		}, 5*time.Minute, 15*time.Second).Should(ContainSubstring("deny_fs_access_through_sms: true"))
+	})
+})
+
+/*
+ * When the settings configmap sets restrict_prometheus_config_providers = true, a custom scrape config
+ * that uses an env provider reference must be rejected by the config validator, so only the default
+ * scrape configuration is used.
+ */
+var _ = Describe("restrict_prometheus_config_providers setting", Label(utils.ConfigProcessingRestrictConfigProviders), func() {
+	DescribeTable("rejects custom config that uses file or env providers",
+		func(labelName, labelValue string) {
+			for _, text := range []string{
+				"tenant Prometheus configuration may not use file or env providers",
+				"prom-config-validator::Prometheus custom config validation failed. The custom config will not be used",
+			} {
+				Eventually(func() error {
+					return utils.CheckContainerLogsContainString(K8sClient, "kube-system", labelName, labelValue, "prometheus-collector", text)
+				}, 5*time.Minute, 15*time.Second).Should(Succeed())
+			}
+		},
+		Entry("for the ama-metrics replicaset", "rsName", "ama-metrics"),
+		Entry("for the ama-metrics-node daemonset", "dsName", "ama-metrics-node"),
+		Entry("for the ama-metrics-win-node daemonset", "dsName", "ama-metrics-win-node"),
+	)
+})
