@@ -246,6 +246,7 @@ Azure:
             cpu: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).cpuRequest) | default "20m" }}
             memory: {{ ((.Values.AzureMonitorMetrics.msiTokenAdapterLinux | default dict).memoryRequest) | default "30Mi" }}
         securityContext:
+          allowPrivilegeEscalation: false
           capabilities:
             drop:
               - ALL

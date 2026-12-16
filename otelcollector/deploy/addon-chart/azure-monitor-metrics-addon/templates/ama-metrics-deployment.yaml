@@ -211,6 +211,7 @@ spec:
                   fieldPath: metadata.uid
           securityContext:
             privileged: false
+            allowPrivilegeEscalation: false
             capabilities:
               drop:
                 - ALL
