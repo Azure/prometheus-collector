@@ -289,18 +289,31 @@ for wf in "${workflows[@]}"; do
     # Watch until the testworkflow finishes
     kubectl testkube watch testworkflowexecution $execution_id
 
-    # Get the results as a formatted json file
-    kubectl testkube get testworkflowexecution $execution_id --output json > "testkube-results-${TARGET_ENV}-${wf}.json"
+    # The watch can return before the execution is finalized (for example while
+    # artifacts are still uploading), so poll until the result status is terminal.
+    # A status that is still non-terminal after the last attempt is reported as not passed.
+    for ((status_attempt = 1; status_attempt <= 60; status_attempt++)); do
+        # Get the results as a formatted json file
+        kubectl testkube get testworkflowexecution $execution_id --output json > "testkube-results-${TARGET_ENV}-${wf}.json"
 
-    # Verify the JSON is valid
-    if ! jq empty "testkube-results-${TARGET_ENV}-${wf}.json" 2>/dev/null; then
-        echo "Error: Failed to get valid JSON results from testkube for $wf"
-        echo "Contents of testkube-results-${TARGET_ENV}-${wf}.json:"
-        cat "testkube-results-${TARGET_ENV}-${wf}.json"
-        exit 1
-    fi
+        # Verify the JSON is valid
+        if ! jq empty "testkube-results-${TARGET_ENV}-${wf}.json" 2>/dev/null; then
+            echo "Error: Failed to get valid JSON results from testkube for $wf"
+            echo "Contents of testkube-results-${TARGET_ENV}-${wf}.json:"
+            cat "testkube-results-${TARGET_ENV}-${wf}.json"
+            exit 1
+        fi
 
-    workflow_status=$(jq -r '.result.status' "testkube-results-${TARGET_ENV}-${wf}.json")
+        workflow_status=$(jq -r '.result.status' "testkube-results-${TARGET_ENV}-${wf}.json")
+        case "$workflow_status" in
+            queued|assigned|starting|scheduling|running|pausing|paused|resuming|stopping)
+                echo "$wf execution status is $workflow_status; waiting for a final status (attempt $status_attempt/60)..."
+                sleep 5
+                ;;
+            *) break ;;
+        esac
+    done
+
     if [[ "$workflow_status" != "passed" ]]; then
 
         echo "$wf TestWorkflow did not pass (status: $workflow_status). Execution ID: $execution_id"
