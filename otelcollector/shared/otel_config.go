@@ -20,6 +20,7 @@ type PrometheusCRConfig struct {
 	ProbeNamespaceSelector          *metav1.LabelSelector `yaml:"probe_namespace_selector,omitempty"`
 	ScrapeInterval                  model.Duration        `yaml:"scrape_interval,omitempty"`
 	DenyFSAccessThroughSMs          bool                  `yaml:"deny_fs_access_through_sms,omitempty"`
+	DenyOAuth2ThroughSMs            bool                  `yaml:"deny_oauth2_through_sms,omitempty"`
 }
 
 type Config struct {

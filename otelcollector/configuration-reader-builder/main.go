@@ -161,6 +161,9 @@ func updateTAConfigFile(configFilePath string, httpsEnabled bool) {
 	denyFSAccessThroughSMs := os.Getenv("AZMON_DENY_FS_ACCESS_THROUGH_SMS") == "true"
 	log.Printf("DenyFSAccessThroughSMs: %t\n", denyFSAccessThroughSMs)
 
+	denyOAuth2ThroughSMs := os.Getenv("AZMON_DENY_OAUTH2_THROUGH_SMS") == "true"
+	log.Printf("DenyOAuth2ThroughSMs: %t\n", denyOAuth2ThroughSMs)
+
 	if os.Getenv("AZMON_OPERATOR_HTTPS_ENABLED") == "true" && httpsEnabled {
 		fmt.Println("AZMON_OPERATOR_HTTPS_ENABLED is true, setting tls config in TargetAllocator")
 		targetAllocatorConfig = shared.Config{
@@ -178,6 +181,7 @@ func updateTAConfigFile(configFilePath string, httpsEnabled bool) {
 				PodMonitorSelector:      &metav1.LabelSelector{},
 				SecretsAccessNamespaces: secretsAccessNamespaces,
 				DenyFSAccessThroughSMs:  denyFSAccessThroughSMs,
+				DenyOAuth2ThroughSMs:    denyOAuth2ThroughSMs,
 			},
 			HTTPS: shared.HTTPSServerConfig{
 				Enabled:         true,
@@ -204,6 +208,7 @@ func updateTAConfigFile(configFilePath string, httpsEnabled bool) {
 				PodMonitorSelector:      &metav1.LabelSelector{},
 				SecretsAccessNamespaces: secretsAccessNamespaces,
 				DenyFSAccessThroughSMs:  denyFSAccessThroughSMs,
+				DenyOAuth2ThroughSMs:    denyOAuth2ThroughSMs,
 			},
 		}
 	}

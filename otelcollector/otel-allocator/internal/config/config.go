@@ -184,6 +184,14 @@ type PrometheusCRConfig struct {
 	// Prometheus Operator.
 	// +optional
 	DenyFSAccessThroughSMs bool `yaml:"deny_fs_access_through_sms,omitempty"`
+	// DenyOAuth2ThroughSMs causes the Target Allocator to drop scrape configs
+	// generated from ServiceMonitor, PodMonitor, Probe or ScrapeConfig resources
+	// that contain an oauth2 block, at the scrape level or inside a service
+	// discovery config. The oauth2 client fetches a token from a resource-supplied
+	// URL and attaches it to scrape requests, so resource authors must not be able
+	// to choose where the Collector obtains bearer tokens from. Defaults to false.
+	// +optional
+	DenyOAuth2ThroughSMs bool `yaml:"deny_oauth2_through_sms,omitempty"`
 }
 
 type HTTPSServerConfig struct {
