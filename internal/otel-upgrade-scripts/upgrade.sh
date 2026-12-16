@@ -372,6 +372,21 @@ grep -v "// indirect" go.mod > go.mod.tmp && mv go.mod.tmp go.mod
 # Run go mod tidy to update the go.sum file
 go mod tidy
 
+# Tidy resolves indirect deps (e.g. golang.org/x/net) to their minimum versions, which can lag
+# the builder's CVE-fixed versions; raise any module the builder pins higher.
+SHARED_UPGRADES=""
+while read -r mod ver; do
+	builder_ver=$(awk -v m="$mod" '$1 == m && $2 ~ /^v/ {print $2; exit}' ../opentelemetry-collector-builder/go.mod)
+	if [ -n "$builder_ver" ] && [ "$builder_ver" != "$ver" ] && [ "$(printf '%s\n%s\n' "$ver" "$builder_ver" | sort -V | tail -n1)" = "$builder_ver" ]; then
+		SHARED_UPGRADES="$SHARED_UPGRADES $mod@$builder_ver"
+	fi
+done < <(awk '/^require \(/ {r=1; next} r && /^\)/ {r=0} r {print $1, $2}' go.mod)
+if [ -n "$SHARED_UPGRADES" ]; then
+	echo "Aligning shared modules with opentelemetry-collector-builder:$SHARED_UPGRADES"
+	go get $SHARED_UPGRADES
+	go mod tidy
+fi
+
 echo "Prometheus UI dependencies updated successfully."
 
 cd "$CURRENT_DIR"
