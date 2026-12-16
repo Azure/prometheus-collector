@@ -26,8 +26,14 @@ var (
 		"http: TLS handshake error",
 		"failed to encode data for http response",
 		"connection reset by peer",
+		// Collector -> target allocator job-list fetch while the TA service is briefly unreachable (e.g. pod restart)
+		"Failed to retrieve job list",
+		// Collector -> target allocator scrape_configs fetch while the TA service is briefly unreachable (same cause as above)
+		"ama-metrics-operator-targets.kube-system.svc.cluster.local:443/scrape_configs",
 		// Config reader
 		"AZMON_OPERATOR_HTTPS_ENABLED is not set/false or error in cert creation",
+		// MDSD - transient server-side HTTP 500 from the ingestion/config endpoint logged to mdsd.err
+		"HTTP/1.1 500 Internal Server Error",
 		// ReplicaSet
 		"Failed to reach Target Allocator endpoint with HTTPS",
 		"tls: failed to verify certificate: x509",
