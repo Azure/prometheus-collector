@@ -53,11 +53,11 @@ spec:
           imagePullPolicy: IfNotPresent
           resources:
             limits:
-              cpu: {{ .Values.AzureMonitorMetrics.RsCPULimit }}
-              memory: {{ .Values.AzureMonitorMetrics.RsMemoryLimit }}
+              cpu: {{ .Values.AzureMonitorMetrics.RsCPULimit | quote }}
+              memory: {{ .Values.AzureMonitorMetrics.RsMemoryLimit | quote }}
             requests:
-              cpu: {{ .Values.AzureMonitorMetrics.RsCPURequest }}
-              memory: {{ .Values.AzureMonitorMetrics.RsMemoryRequest }}
+              cpu: {{ .Values.AzureMonitorMetrics.RsCPURequest | quote }}
+              memory: {{ .Values.AzureMonitorMetrics.RsMemoryRequest | quote }}
           {{- if $arcExtensionSettings.isProxyEnabled }}
           envFrom:
             - secretRef:

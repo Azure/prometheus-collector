@@ -3,6 +3,7 @@ package helmchart_test
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,12 +14,166 @@ import (
 	"text/template"
 
 	sprig "github.com/go-task/slim-sprig/v3"
+	"github.com/google/go-cmp/cmp"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
 	"sigs.k8s.io/yaml"
 )
 
 func chartDirectory() string {
 	_, file, _, _ := runtime.Caller(0)
 	return filepath.Join(filepath.Dir(file), "..", "..", "deploy", "addon-chart", "azure-monitor-metrics-addon")
+}
+
+func TestResourceQuantityScalars(t *testing.T) {
+	chart := t.TempDir()
+	if err := os.Mkdir(filepath.Join(chart, "templates"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{
+		"_ama-metrics-helpers.tpl", "_arc-extension-helpers.tpl",
+		"ama-metrics-daemonset.yaml", "ama-metrics-deployment.yaml",
+		"ama-metrics-targetallocator.yaml", "ama-metrics-ksm-deployment.yaml",
+	} {
+		data, err := os.ReadFile(filepath.Join(chartDirectory(), "templates", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(chart, "templates", name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(chart, "Chart.yaml"), []byte("apiVersion: v2\nname: chart-resource-tests\nversion: 0.1.0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	defaults, err := os.ReadFile(filepath.Join(chartDirectory(), "values-template.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replaceQuantities func(interface{}, interface{})
+	replaceQuantities = func(node, value interface{}) {
+		switch node := node.(type) {
+		case map[string]interface{}:
+			for key, child := range node {
+				lower := strings.ToLower(key)
+				if strings.Contains(lower, "cpulimit") || strings.Contains(lower, "cpurequest") ||
+					strings.Contains(lower, "memorylimit") || strings.Contains(lower, "memoryrequest") {
+					node[key] = value
+				} else {
+					replaceQuantities(child, value)
+				}
+			}
+		case []interface{}:
+			for _, child := range node {
+				replaceQuantities(child, value)
+			}
+		}
+	}
+	render := func(t *testing.T, mode string, quantity interface{}, onlyDaemonSetCPU bool) []byte {
+		t.Helper()
+		var values map[string]interface{}
+		if err := yaml.Unmarshal(defaults, &values); err != nil {
+			t.Fatal(err)
+		}
+		values["AzureMonitorMetrics"].(map[string]interface{})["IncludeDependentCharts"] = false
+		if mode != "arc" {
+			globals := values["global"].(map[string]interface{})["commonGlobals"].(map[string]interface{})
+			globals["Customer"].(map[string]interface{})["AzureResourceID"] = "/subscriptions/test/resourceGroups/test/providers/Microsoft.ContainerService/managedClusters/test"
+		}
+		if mode == "automatic" {
+			values["Azure"].(map[string]interface{})["Cluster"].(map[string]interface{})["Kind"] = "automatic"
+		}
+		if onlyDaemonSetCPU {
+			values["AzureMonitorMetrics"].(map[string]interface{})["DsCPULimitLinux"] = quantity
+		} else if quantity != nil {
+			replaceQuantities(values, quantity)
+		}
+		data, err := yaml.Marshal(values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(t.TempDir(), "values.yaml")
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		rendered, err := exec.Command("helm", "template", "ama-metrics", chart, "--values", path).CombinedOutput()
+		if err != nil {
+			t.Fatalf("helm template: %v\n%s", err, rendered)
+		}
+		return rendered
+	}
+	decode := func(t *testing.T, data []byte) []map[string]interface{} {
+		t.Helper()
+		decoder := k8syaml.NewYAMLOrJSONDecoder(bytes.NewReader(data), 4096)
+		var workloads []map[string]interface{}
+		for {
+			var workload map[string]interface{}
+			if err := decoder.Decode(&workload); err == io.EOF {
+				return workloads
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if len(workload) != 0 {
+				workloads = append(workloads, workload)
+			}
+		}
+	}
+	for _, mode := range []string{"arc", "aks", "automatic"} {
+		t.Run(mode, func(t *testing.T) {
+			baseline := render(t, mode, nil, false)
+			for _, tt := range []struct {
+				name             string
+				value            interface{}
+				onlyDaemonSetCPU bool
+			}{
+				{name: "numeric", value: 1},
+				{name: "fractional", value: "0.5"},
+				{name: "newline", value: "1\n              chartResourceMarker: true"},
+				{name: "CRLF and punctuation", value: "1\r\n              chartResourceMarker: \"quoted\"\\path"},
+				{name: "single daemonset CPU override", value: "200m\n              chartResourceMarker: true", onlyDaemonSetCPU: true},
+			} {
+				t.Run(tt.name, func(t *testing.T) {
+					want := decode(t, baseline)
+					changed := 0
+					for _, workload := range want {
+						spec := workload["spec"].(map[string]interface{})["template"].(map[string]interface{})["spec"].(map[string]interface{})
+						for _, item := range spec["containers"].([]interface{}) {
+							container := item.(map[string]interface{})
+							name := container["name"].(string)
+							if tt.onlyDaemonSetCPU {
+								workloadName := workload["metadata"].(map[string]interface{})["name"].(string)
+								if name != "prometheus-collector" || !strings.HasPrefix(workloadName, "ama-metrics-node") {
+									continue
+								}
+							}
+							switch name {
+							case "prometheus-collector", "targetallocator", "config-reader", "ama-metrics-ksm", "addon-token-adapter", "addon-token-adapter-win":
+								resources := container["resources"].(map[string]interface{})
+								for group, fields := range resources {
+									if (name == "ama-metrics-ksm" || tt.onlyDaemonSetCPU) && group == "requests" {
+										continue
+									}
+									for resource := range fields.(map[string]interface{}) {
+										if tt.onlyDaemonSetCPU && resource != "cpu" {
+											continue
+										}
+										fields.(map[string]interface{})[resource] = fmt.Sprint(tt.value)
+										changed++
+									}
+								}
+							}
+						}
+					}
+					if changed == 0 {
+						t.Fatal("no configurable resource quantities found")
+					}
+					got := decode(t, render(t, mode, tt.value, tt.onlyDaemonSetCPU))
+					if diff := cmp.Diff(want, got); diff != "" {
+						t.Fatalf("resource values must remain strings without changing other workload fields (-want +got):\n%s", diff)
+					}
+				})
+			}
+		})
+	}
 }
 
 type apiVersions []string

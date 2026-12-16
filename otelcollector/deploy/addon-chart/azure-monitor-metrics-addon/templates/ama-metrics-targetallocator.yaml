@@ -47,11 +47,11 @@ spec:
         imagePullPolicy: IfNotPresent
         resources:
           limits:
-            cpu: {{ .Values.AzureMonitorMetrics.TargetAllocatorCPULimit }}
-            memory: {{ .Values.AzureMonitorMetrics.TargetAllocatorMemoryLimit }}
+            cpu: {{ .Values.AzureMonitorMetrics.TargetAllocatorCPULimit | quote }}
+            memory: {{ .Values.AzureMonitorMetrics.TargetAllocatorMemoryLimit | quote }}
           requests:
-            cpu: {{ .Values.AzureMonitorMetrics.TargetAllocatorCPURequest }}
-            memory: {{ .Values.AzureMonitorMetrics.TargetAllocatorMemoryRequest }}
+            cpu: {{ .Values.AzureMonitorMetrics.TargetAllocatorCPURequest | quote }}
+            memory: {{ .Values.AzureMonitorMetrics.TargetAllocatorMemoryRequest | quote }}
         env:
         - name: OTELCOL_NAMESPACE
           value: "kube-system"
@@ -115,11 +115,11 @@ spec:
         imagePullPolicy: IfNotPresent
         resources:
           limits:
-            cpu: {{ .Values.AzureMonitorMetrics.CfgReaderCPULimit }}
-            memory: {{ .Values.AzureMonitorMetrics.CfgReaderMemoryLimit }}
+            cpu: {{ .Values.AzureMonitorMetrics.CfgReaderCPULimit | quote }}
+            memory: {{ .Values.AzureMonitorMetrics.CfgReaderMemoryLimit | quote }}
           requests:
-            cpu: {{ .Values.AzureMonitorMetrics.CfgReaderCPURequest}}
-            memory: {{ .Values.AzureMonitorMetrics.CfgReaderMemoryRequest }}
+            cpu: {{ .Values.AzureMonitorMetrics.CfgReaderCPURequest | quote }}
+            memory: {{ .Values.AzureMonitorMetrics.CfgReaderMemoryRequest | quote }}
         env:
         - name: CLUSTER
           {{- if $arcExtensionSettings.isArcExtension }}
