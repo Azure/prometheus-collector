@@ -112,6 +112,10 @@ try {
     $genevamonitoringagentUri = 'https://github.com/Azure/prometheus-collector/releases/download/Prometheus-MA-Windows-47-15-1/genevamonitoringagent.47.15.1.zip'
     Invoke-WebRequest -Uri $genevamonitoringagentUri -OutFile /installation/genevamonitoringagent.zip -ErrorAction Stop
     Expand-Archive -Path /installation/genevamonitoringagent.zip -Destination /installation/genevamonitoringagent -ErrorAction Stop
+    $troubleshooterPath = '\installation\genevamonitoringagent\Monitoring\Agent\Troubleshooter'
+    if (Test-Path -LiteralPath $troubleshooterPath -ErrorAction Stop) {
+        Remove-Item -LiteralPath $troubleshooterPath -Recurse -Force -ErrorAction Stop
+    }
     # This archive is not NuGet-signed; these checks cover the Microsoft executables we launch, not the entire archive.
     foreach ($relativePath in @('MonAgentLauncher.exe', 'MonAgentCore.exe', 'Extensions\AMACoreAgent\AgentLauncher.exe', 'Extensions\AMACoreAgent\AMACoreAgent.exe')) {
         Test-MicrosoftCodeSignature -LiteralPath (Join-Path '\installation\genevamonitoringagent\Monitoring\Agent' $relativePath)

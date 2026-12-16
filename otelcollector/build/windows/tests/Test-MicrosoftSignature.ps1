@@ -94,6 +94,68 @@ try {
             throw 'Full signature verification arguments were not passed.'
         }
     }
+    $tokens = $null
+    $parseErrors = $null
+    $setupAst = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $PSScriptRoot '..\scripts\setup.ps1'), [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw 'Cannot parse Windows setup.ps1.' }
+    $agentTry = $setupAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.TryStatementAst] -and
+            $node.Body.Extent.Text.Contains('Invoke-WebRequest -Uri $genevamonitoringagentUri')
+    }, $true)
+    if ($null -eq $agentTry) { throw 'Cannot locate Geneva agent installation.' }
+    & {
+        $script:agentPackageFixture = Join-Path $temporaryDirectory 'genevamonitoringagent'
+        $script:troubleshooterFixture = Join-Path $script:agentPackageFixture 'Monitoring\Agent\Troubleshooter'
+        $agentBody = ($agentTry.Body.Statements | ForEach-Object { $_.Extent.Text }) -join "`n"
+        $installAgent = [scriptblock]::Create($agentBody.Replace(
+            '\installation\genevamonitoringagent', $script:agentPackageFixture.Replace("'", "''")))
+        function Invoke-WebRequest {}
+        function Expand-Archive {}
+        function Move-Item {
+            if (Test-Path -LiteralPath $script:troubleshooterFixture) {
+                throw 'Agent was staged with the troubleshooting directory'
+            }
+            $runtime = Join-Path $script:agentPackageFixture 'Monitoring\Agent\MonAgentCore.exe'
+            if ((Get-Content -LiteralPath $runtime -Raw).Trim() -ne 'required agent runtime') {
+                throw 'Required agent runtime was modified'
+            }
+            $script:agentMoved = $true
+        }
+        New-Item -ItemType Directory -Path (Join-Path $script:agentPackageFixture 'Monitoring\Agent') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $script:agentPackageFixture 'Monitoring\Agent\MonAgentCore.exe') -Value 'required agent runtime'
+        foreach ($present in @($true, $false)) {
+            if ($present) {
+                New-Item -ItemType Directory -Path (Join-Path $script:troubleshooterFixture 'nested') -Force | Out-Null
+                foreach ($file in @('AgentTroubleshooter.exe', 'dependency.dll', 'nested\settings.json')) {
+                    Set-Content -LiteralPath (Join-Path $script:troubleshooterFixture $file) -Value 'troubleshooter fixture'
+                }
+                (Get-Item -LiteralPath (Join-Path $script:troubleshooterFixture 'dependency.dll')).Attributes = 'ReadOnly, Hidden'
+            }
+            $script:agentMoved = $false
+            Test-Accepted "Exclude entire troubleshooting directory before staging (present=$present)" {
+                & $installAgent
+                if (-not $script:agentMoved) { throw 'Agent was not staged' }
+            }
+        }
+        & {
+            function Remove-Item {
+                [CmdletBinding()]
+                param([string]$LiteralPath, [switch]$Recurse, [switch]$Force)
+                if ($LiteralPath -ne $script:troubleshooterFixture -or -not $Recurse -or -not $Force) {
+                    throw 'Scoped recursive removal arguments missing'
+                }
+                throw 'Troubleshooter removal failed'
+            }
+            New-Item -ItemType Directory -Path $script:troubleshooterFixture | Out-Null
+            $script:agentMoved = $false
+            Test-Rejected 'Do not stage agent when troubleshooting directory removal fails' {
+                & $installAgent
+            } 'Troubleshooter removal failed'
+            if ($script:agentMoved) { throw 'Agent was staged after removal failed' }
+        }
+    }
     Write-Host "Passed $script:passed signature guard tests."
 }
 finally {
