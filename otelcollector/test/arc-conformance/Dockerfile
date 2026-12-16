@@ -3,9 +3,6 @@ FROM mcr.microsoft.com/oss/go/microsoft/golang:${GOLANG_VERSION}
 
 RUN go install -v github.com/onsi/ginkgo/v2/ginkgo@latest
 
-RUN curl https://raw.githubusercontent.com/helm/helm/master/scripts/get-helm-3 | bash \
-    && helm version
-
 RUN apt-get update && apt-get -y upgrade && \
     apt-get -f -y install curl apt-transport-https lsb-release gnupg python3-pip jq && \
     curl -sL https://packages.microsoft.com/keys/microsoft.asc | gpg --dearmor > /etc/apt/trusted.gpg.d/microsoft.asc.gpg && \
