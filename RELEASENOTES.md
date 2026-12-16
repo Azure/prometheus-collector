@@ -1,5 +1,16 @@
 # Azure Monitor Metrics for AKS clusters
 
+## Release 12-15-2026
+* Linux image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.8.0-main-12-15-2026-<TBD>`
+* Windows image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.8.0-main-12-15-2026-<TBD>-win`
+* TA image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.8.0-main-12-15-2026-<TBD>-targetallocator`
+* cfg sidecar image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.8.0-main-12-15-2026-<TBD>-cfg`
+* AKS and Arc Container Images :
+  + fix(windows): remove bundled AgentTroubleshooter directory (https://github.com/Azure/prometheus-collector/pull/1889)
+
+* Pipeline/Docs/Templates Updates:
+  + Fix/release oras referrer copy (https://github.com/Azure/prometheus-collector/pull/1885)
+
 ## Release 12-13-2026
 * Linux image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.7.0-main-12-13-2026-<TBD>`
 * Windows image - `mcr.microsoft.com/azuremonitor/containerinsights/ciprod/prometheus-collector/images:7.7.0-main-12-13-2026-<TBD>-win`
