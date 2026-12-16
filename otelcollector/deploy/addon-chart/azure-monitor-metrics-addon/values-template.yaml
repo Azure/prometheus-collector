@@ -197,6 +197,7 @@ global:
     Customer:
       AzureResourceID: ${AKS_RESOURCE_ID}
     isAutomaticSKU: false
+    AzureContainerLinux: null
     endpointFQDN: ""
     Versions:
       Kubernetes: "1.33.7"

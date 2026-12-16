@@ -23,6 +23,168 @@ func chartDirectory() string {
 
 type apiVersions []string
 
+func TestAzureContainerLinuxAddonVariants(t *testing.T) {
+	for _, testCase := range []struct {
+		name      string
+		hasACL    bool
+		aclSystem bool
+		sizing    bool
+		arc       bool
+	}{
+		{name: "default"},
+		{name: "mixed-system-pools", hasACL: true},
+		{name: "ACL-system-pools", hasACL: true, aclSystem: true},
+		{name: "default-sizing", sizing: true},
+		{name: "ACL-sizing", hasACL: true, aclSystem: true, sizing: true},
+		{name: "Arc-unchanged", hasACL: true, aclSystem: true, arc: true},
+	} {
+		t.Run(testCase.name, func(t *testing.T) {
+			chart := t.TempDir()
+			if err := os.CopyFS(chart, os.DirFS(chartDirectory())); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(chart, "Chart.yaml"), []byte("apiVersion: v2\nname: acl-regression-tests\nversion: 0.1.0\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			defaults, err := os.ReadFile(filepath.Join(chart, "values-template.yaml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var values map[string]interface{}
+			if err := yaml.Unmarshal(defaults, &values); err != nil {
+				t.Fatal(err)
+			}
+			metrics := values["AzureMonitorMetrics"].(map[string]interface{})
+			metrics["IncludeDependentCharts"] = false
+			azure := values["Azure"].(map[string]interface{})
+			if testCase.sizing {
+				azure["Cluster"].(map[string]interface{})["Kind"] = "automatic"
+				metrics["enableDaemonSetSizing"] = true
+			}
+			identity := azure["Identity"].(map[string]interface{})
+			identity["AADMsiTokenAdapterLinuxYaml"] = "image: example.invalid/token-adapter:test\nsecurityContext:\n  privileged: false\n"
+			identity["AADMsiTokenAdapterWindowsYaml"] = "image: example.invalid/token-adapter:test\n"
+			common := values["global"].(map[string]interface{})["commonGlobals"].(map[string]interface{})
+			common["Customer"].(map[string]interface{})["AzureResourceID"] = "/subscriptions/00000000-0000-0000-0000-000000000000/resourceGroups/test/providers/Microsoft.ContainerService/managedClusters/acl-test"
+			if testCase.arc {
+				common["Customer"].(map[string]interface{})["AzureResourceID"] = ""
+			}
+			if testCase.hasACL {
+				common["AzureContainerLinux"] = map[string]interface{}{"useForSystemAddons": testCase.aclSystem}
+			}
+			data, err := yaml.Marshal(values)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(chart, "values.yaml"), data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			rendered, err := exec.Command("helm", "template", "ama-metrics", chart).CombinedOutput()
+			if err != nil {
+				t.Fatalf("helm template: %v\n%s", err, rendered)
+			}
+			aclCount, nativeCount := 0, 0
+			for _, document := range bytes.Split(rendered, []byte("\n---")) {
+				var workload struct {
+					Kind     string `json:"kind"`
+					Metadata struct {
+						Name string `json:"name"`
+					} `json:"metadata"`
+					Spec struct {
+						Template struct {
+							Spec struct {
+								Containers []struct {
+									Name            string `json:"name"`
+									SecurityContext struct {
+										SELinuxOptions struct {
+											Type string `json:"type"`
+										} `json:"seLinuxOptions"`
+									} `json:"securityContext"`
+								} `json:"containers"`
+								Affinity struct {
+									NodeAffinity struct {
+										Required struct {
+											Terms []struct {
+												Expressions []struct {
+													Key      string   `json:"key"`
+													Operator string   `json:"operator"`
+													Values   []string `json:"values"`
+												} `json:"matchExpressions"`
+											} `json:"nodeSelectorTerms"`
+										} `json:"requiredDuringSchedulingIgnoredDuringExecution"`
+									} `json:"nodeAffinity"`
+								} `json:"affinity"`
+							} `json:"spec"`
+						} `json:"template"`
+					} `json:"spec"`
+				}
+				if err := yaml.Unmarshal(document, &workload); err != nil {
+					t.Fatal(err)
+				}
+				isACL := strings.HasSuffix(workload.Metadata.Name, "-acl")
+				targets := 0
+				for _, container := range workload.Spec.Template.Spec.Containers {
+					if strings.HasPrefix(workload.Metadata.Name, "ama-metrics-win-") || container.Name != "prometheus-collector" && container.Name != "addon-token-adapter" {
+						continue
+					}
+					targets++
+					wantSPC := !testCase.arc && (isACL || workload.Kind == "Deployment" && workload.Metadata.Name == "ama-metrics" && testCase.aclSystem)
+					if (container.SecurityContext.SELinuxOptions.Type == "spc_t") != wantSPC {
+						t.Errorf("%s container %s: expected spc_t=%t", workload.Metadata.Name, container.Name, wantSPC)
+					}
+				}
+				if targets == 0 {
+					for _, container := range workload.Spec.Template.Spec.Containers {
+						if container.SecurityContext.SELinuxOptions.Type != "" {
+							t.Errorf("unexpected SELinux change on %s/%s", workload.Metadata.Name, container.Name)
+						}
+					}
+					continue
+				}
+				if !testCase.arc && targets != 2 {
+					t.Errorf("%s has %d target containers, want both collector and token adapter", workload.Metadata.Name, targets)
+				}
+				if workload.Kind == "DaemonSet" {
+					if isACL {
+						aclCount++
+					} else {
+						nativeCount++
+					}
+				}
+				if testCase.hasACL && !testCase.arc {
+					operator := "NotIn"
+					if isACL || workload.Kind == "Deployment" && testCase.aclSystem {
+						operator = "In"
+					}
+					terms := workload.Spec.Template.Spec.Affinity.NodeAffinity.Required.Terms
+					if len(terms) == 0 {
+						t.Errorf("%s has no required affinity", workload.Metadata.Name)
+					}
+					for _, term := range terms {
+						matched := false
+						for _, expression := range term.Expressions {
+							matched = matched || expression.Key == "kubernetes.azure.com/os-sku" && expression.Operator == operator && slices.Equal(expression.Values, []string{"AzureContainerLinux"})
+						}
+						if !matched {
+							t.Errorf("%s has a term without ACL %s affinity", workload.Metadata.Name, operator)
+						}
+					}
+				}
+			}
+			if nativeCount == 0 || testCase.sizing && nativeCount < 2 {
+				t.Errorf("insufficient native DaemonSets: %d", nativeCount)
+			}
+			wantACL := 0
+			if testCase.hasACL && !testCase.arc {
+				wantACL = nativeCount
+			}
+			if aclCount != wantACL {
+				t.Errorf("ACL DaemonSets=%d, want %d", aclCount, wantACL)
+			}
+		})
+	}
+}
+
 func (versions apiVersions) Has(version string) bool {
 	return slices.Contains(versions, version)
 }

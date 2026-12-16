@@ -1,3 +1,4 @@
+{{- define "ama-metrics.daemonSetManifest" -}}
 {{- $arcExtensionSettings := include "arc-extension-settings" . | fromYaml }}
 {{/* Get sizes */}}
 {{- $useDaemonSetSizing := and (eq .Values.Azure.Cluster.Kind "automatic") .Values.AzureMonitorMetrics.enableDaemonSetSizing -}}
@@ -624,4 +625,13 @@ spec:
             path: C:\ca
       {{- end }}
 {{- end }}
+
+{{- end -}}
+{{- $manifest := include "ama-metrics.daemonSetManifest" . -}}
+{{- $arcExtensionSettings := include "arc-extension-settings" . | fromYaml -}}
+{{- if and (not $arcExtensionSettings.isArcExtension) .Values.global.commonGlobals.AzureContainerLinux -}}
+{{- include "ama-metrics.aclDaemonSets" $manifest -}}
+{{- else -}}
+{{- $manifest -}}
+{{- end -}}
 
