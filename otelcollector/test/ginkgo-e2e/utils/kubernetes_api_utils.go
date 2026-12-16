@@ -107,9 +107,12 @@ func isStartupTargetAllocatorError(line string, status corev1.ContainerStatus) b
 	if err := json.Unmarshal([]byte(payload), &entry); err != nil {
 		return false
 	}
-	return entry.Message == "Failed to retrieve job list" &&
-		strings.HasPrefix(entry.Error, `Get "https://ama-metrics-operator-targets.kube-system.svc.cluster.local:443/scrape_configs": dial tcp `) &&
-		strings.HasSuffix(entry.Error, ": connect: connection refused")
+	detail := entry.Message
+	if entry.Message == "Failed to retrieve job list" {
+		detail = entry.Error
+	}
+	return strings.HasPrefix(detail, `Get "https://ama-metrics-operator-targets.kube-system.svc.cluster.local:443/scrape_configs": dial tcp `) &&
+		strings.HasSuffix(detail, ": connect: connection refused")
 }
 
 /*
