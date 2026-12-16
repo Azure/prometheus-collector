@@ -696,6 +696,7 @@ module roleAssignmentGrafanaAMW './nested_grafana_amw_role_assignment.bicep' = {
   scope: resourceGroup(split(azureMonitorWorkspaceResourceId, '/')[2], split(azureMonitorWorkspaceResourceId, '/')[4])
   params: {
     azureMonitorWorkspaceSubscriptionId: azureMonitorWorkspaceSubscriptionId
+    azureMonitorWorkspaceResourceId: azureMonitorWorkspaceResourceId
     grafanaPrincipalId: reference(grafanaResourceId_8.id, '2025-08-01', 'Full').identity.principalId
   }
 }
