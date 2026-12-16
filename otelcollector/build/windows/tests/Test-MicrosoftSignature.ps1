@@ -94,6 +94,56 @@ try {
             throw 'Full signature verification arguments were not passed.'
         }
     }
+    $tokens = $null
+    $parseErrors = $null
+    $setupAst = [System.Management.Automation.Language.Parser]::ParseFile(
+        (Join-Path $PSScriptRoot '..\scripts\setup.ps1'), [ref]$tokens, [ref]$parseErrors)
+    if ($parseErrors.Count) { throw 'Cannot parse Windows setup.ps1.' }
+    $agentTry = $setupAst.Find({
+        param($node)
+        $node -is [System.Management.Automation.Language.TryStatementAst] -and
+            $node.Body.Extent.Text.Contains('Invoke-WebRequest -Uri $genevamonitoringagentUri')
+    }, $true)
+    if ($null -eq $agentTry) { throw 'Cannot locate Geneva agent installation.' }
+    & {
+        $installAgent = [scriptblock]::Create(($agentTry.Body.Statements | ForEach-Object { $_.Extent.Text }) -join "`n")
+        function Invoke-WebRequest {}
+        function Expand-Archive {}
+        function Get-ChildItem {
+            if ($script:hasTroubleshooter) { 'AgentTroubleshooter.exe' }
+        }
+        function Remove-Item {
+            [CmdletBinding()]
+            param([Parameter(ValueFromPipeline = $true)][string]$Path, [switch]$Force)
+            process {
+                if ($script:removalFails) { throw 'Troubleshooter removal failed' }
+                $script:troubleshooterRemoved = $true
+            }
+        }
+        function Move-Item {
+            if ($script:hasTroubleshooter -and -not $script:troubleshooterRemoved) {
+                throw 'Agent was staged with the troubleshooting executable'
+            }
+            $script:agentMoved = $true
+        }
+        foreach ($present in @($true, $false)) {
+            $script:hasTroubleshooter = $present
+            $script:troubleshooterRemoved = $false
+            $script:removalFails = $false
+            $script:agentMoved = $false
+            Test-Accepted "Exclude troubleshooting executable before staging (present=$present)" {
+                & $installAgent
+                if (-not $script:agentMoved) { throw 'Agent was not staged' }
+            }
+        }
+        $script:hasTroubleshooter = $true
+        $script:removalFails = $true
+        $script:agentMoved = $false
+        Test-Rejected 'Do not stage agent when troubleshooting executable removal fails' {
+            & $installAgent
+        } 'Troubleshooter removal failed'
+        if ($script:agentMoved) { throw 'Agent was staged after removal failed' }
+    }
     Write-Host "Passed $script:passed signature guard tests."
 }
 finally {
