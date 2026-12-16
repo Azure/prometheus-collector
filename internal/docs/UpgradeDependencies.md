@@ -1,4 +1,4 @@
-This document outlines briefly how to upgrade KSM,Node Exporter, Telegraf and other components.
+This document outlines briefly how to upgrade KSM, Node Exporter and other components.
 
 Example PR: https://github.com/Azure/prometheus-collector/pull/418
 
@@ -24,9 +24,6 @@ Below are some links to the packes repo of these dependencies.
 Mariner packages repo
 1. https://packages.microsoft.com/cbl-mariner/2.0/prod/extras/x86_64/Packages/a/
 2. https://packages.microsoft.com/cbl-mariner/2.0/prod/base/x86_64/Packages/a/
-
-Telegraf
-1. https://github.com/influxdata/telegraf/releases
 
 ME and GenevaMonitoringAgent (windows)
 

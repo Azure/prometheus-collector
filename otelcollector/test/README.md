@@ -12,7 +12,6 @@ Run `bash otelcollector/test/testkube/run-testkube-workflow-test.sh` from the re
     - prometheus-node-exporter daemonset `label=arc-extension`
   - All expected processes are running on the containers. Processes for the `prometheus-collector` replicaset and daemonset container are:
     - fluent-bit
-    - telegraf
     - otelcollector
     - mdsd
     - metricsextension

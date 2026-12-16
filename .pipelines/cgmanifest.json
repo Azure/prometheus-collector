@@ -5,16 +5,7 @@
      "type": "git", 
      "git": { 
        "repositoryUrl": "https://github.com/fluent/fluent-bit", 
-       "commitHash": "82f03f8fb7198c82e1ad320d4360b30a8fecac23" 
-       }
-     }
-  },
-  {
-    "component": { 
-     "type": "git", 
-     "git": { 
-       "repositoryUrl": "https://github.com/influxdata/telegraf", 
-       "commitHash": "a60db9ba2fd3260a99856d52e40850ef79bb2778" 
+       "commitHash": "40c2f276057ed518d1b75c184a133afd1a13d61c" 
        }
      }
   },

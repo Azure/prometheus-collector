@@ -3,7 +3,7 @@ module Docker-Provider/source/plugins/go/src
 go 1.26.0
 
 require (
-	github.com/fluent/fluent-bit-go v0.0.0-20220311094233-780004bf5562
+	github.com/fluent/fluent-bit-go v0.0.0-20251010185121-c1675499c0cd
 	github.com/microsoft/ApplicationInsights-Go v0.4.4
 	github.com/mitchellh/mapstructure v1.5.0
 	github.com/prometheus/client_golang v1.25.0

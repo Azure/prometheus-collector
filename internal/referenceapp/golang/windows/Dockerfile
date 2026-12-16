@@ -1,4 +1,6 @@
 FROM mcr.microsoft.com/oss/go/microsoft/golang:1.26.5-1-nanoserver-ltsc2022-amd64
+ARG GOPROXY
+ARG GOPRIVATE
 
 # Set necessary environmet variables needed for our image
 ENV GO111MODULE=on \
