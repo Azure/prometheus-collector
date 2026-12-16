@@ -2346,6 +2346,91 @@ extends:
             git tag "v$(HELM_SEMVER)"
             git push origin "v$(HELM_SEMVER)"
           displayName: Tag commit with semver
+    - stage: Deploy_Test_Cluster
+      # Separate stage so only this deploy shares the Prometheus-Collector-Tests lock with config tests (979).
+      lockBehavior: sequential
+      dependsOn: Build
+      jobs:
+      - deployment: Deploy_AKS_Chart_Test_Cluster
+        displayName: "Deploy/Validate: AKS tests cluster"
+        environment: Prometheus-Collector-Tests
+        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart_Test_Cluster')), eq(variables['System.StageAttempt'], 1))))
+        variables:
+          HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
+          HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
+          IMAGE_TAG: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
+          IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_IMAGE_TAG'] ]
+          HELM_FULL_IMAGE_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_FULL_IMAGE_NAME'] ]
+          IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_IMAGE_TAG'] ]
+          IMAGE_TAG_CONFIG_READER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_IMAGE_TAG'] ]
+          RETINA_VERSION: $[ stageDependencies.Build.DevClusterHelmChartFiles.outputs['setup.RETINA_VERSION'] ]
+          skipComponentGovernanceDetection: true
+        templateContext:
+            type: releaseJob
+            isProduction: false
+            inputs:
+            - input: pipelineArtifact
+              artifactName: dev-cluster-helm-chart
+              targetPath: $(Pipeline.Workspace)
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+              - task: HelmInstaller@1
+                displayName: Install Helm version
+                inputs:
+                  helmVersionToInstall: $(HELM_VERSION)
+              - bash: |
+                  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
+                      do
+                        sleep 30
+                        echo $(IMAGE_TAG)
+                        echo $(IMAGE_TAG_WINDOWS)
+                        echo $(IMAGE_TAG_TARGET_ALLOCATOR)
+                        echo $(IMAGE_TAG_CONFIG_READER)
+                        output=$(curl -s https://$(MCR_REGISTRY)/v2$(MCR_REPOSITORY)/tags/list)
+                        if (echo $output | grep $(IMAGE_TAG_WINDOWS)) && (echo $output | grep $(IMAGE_TAG)) && (echo $output | grep $(IMAGE_TAG_TARGET_ALLOCATOR)) && (echo $output | grep $(IMAGE_TAG_CONFIG_READER))
+                        then
+                          echo "Images are published to mcr"
+                          exit 0
+                        fi
+                      done
+                      echo "Images are not published to mcr within the timeout"
+                      exit 1
+                displayName: "Check images are pushed to dev MCR"
+                condition: eq(variables.IS_PR, false)
+                retryCountOnTaskFailure: 2
+              - bash: |
+                  export AKS_REGION="centralus"
+                  export AKS_RESOURCE_ID="/subscriptions/9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb/resourcegroups/ci-dev-aks-tests/providers/Microsoft.ContainerService/managedClusters/ci-dev-aks-tests"
+                  envsubst < $(Pipeline.Workspace)/azure-monitor-metrics-addon/Chart-template.yaml > $(Pipeline.Workspace)/azure-monitor-metrics-addon/Chart.yaml && envsubst < $(Pipeline.Workspace)/azure-monitor-metrics-addon/values-template.yaml > $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml
+                  ls $(Pipeline.Workspace)/azure-monitor-metrics-addon
+                  cd $(Pipeline.Workspace)/azure-monitor-metrics-addon
+                  helm dependency update
+                displayName: "Build: substitute chart version for 3p in Chart.yaml and values.yaml"
+              - bash: |
+                  if [ "$(IS_PR)" = "True" ]; then
+                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]--dry-run"
+                    echo "PR mode: Will validate charts with --dry-run (no actual deployment)"
+                  else
+                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]"
+                    echo "Main branch: Will perform actual deployment"
+                  fi
+                displayName: "Set dry-run flag based on PR status"
+              - task: HelmDeploy@0
+                displayName: "Deploy/Validate: ci-dev-aks-tests cluster"
+                inputs:
+                  connectionType: 'Azure Resource Manager'
+                  azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
+                  azureResourceGroup: 'ci-dev-aks-tests'
+                  kubernetesCluster: 'ci-dev-aks-tests'
+                  namespace: 'default'
+                  command: 'upgrade'
+                  chartType: 'FilePath'
+                  chartPath: '$(Pipeline.Workspace)/azure-monitor-metrics-addon/'
+                  releaseName: 'ama-metrics'
+                  waitForExecution: false
+                  arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml $(HELM_DRY_RUN_FLAG)
     - stage: Deploy
       lockBehavior: sequential
       dependsOn: Build
@@ -2559,88 +2644,6 @@ extends:
                   releaseName: 'retina'
                   waitForExecution: false
                   arguments: --install --values $(Pipeline.Workspace)/retina/values.yaml --skip-crds --version $(RETINA_VERSION) --set operator.enabled=true --set enabledPlugin_linux="\[dropreason\,packetforward\,linuxutil\,dns\,packetparser\]" --set logLevel=info --set operator.enableRetinaEndpoint=true --set image.tag=$(RETINA_VERSION) --set operator.tag=$(RETINA_VERSION) --set tolerations[0].key=CriticalAddonsOnly --set tolerations[0].operator=Exists --set tolerations[1].operator=Exists --set tolerations[1].effect=NoExecute --set tolerations[2].operator=Exists --set tolerations[2].effect=NoSchedule $(HELM_DRY_RUN_FLAG)
-
-      - deployment: Deploy_AKS_Chart_Test_Cluster
-        displayName: "Deploy/Validate: AKS tests cluster"
-        environment: Prometheus-Collector
-        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart_Test_Cluster')), eq(variables['System.StageAttempt'], 1))))
-        variables:
-          HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
-          HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
-          IMAGE_TAG: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
-          IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_IMAGE_TAG'] ]
-          HELM_FULL_IMAGE_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_FULL_IMAGE_NAME'] ]
-          IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_IMAGE_TAG'] ]
-          IMAGE_TAG_CONFIG_READER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_IMAGE_TAG'] ]
-          RETINA_VERSION: $[ stageDependencies.Build.DevClusterHelmChartFiles.outputs['setup.RETINA_VERSION'] ]
-          skipComponentGovernanceDetection: true
-        templateContext:
-            type: releaseJob
-            isProduction: false
-            inputs:
-            - input: pipelineArtifact
-              artifactName: dev-cluster-helm-chart
-              targetPath: $(Pipeline.Workspace)
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-              - task: HelmInstaller@1
-                displayName: Install Helm version
-                inputs:
-                  helmVersionToInstall: $(HELM_VERSION)
-              - bash: |
-                  for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20
-                      do
-                        sleep 30
-                        echo $(IMAGE_TAG)
-                        echo $(IMAGE_TAG_WINDOWS)
-                        echo $(IMAGE_TAG_TARGET_ALLOCATOR)
-                        echo $(IMAGE_TAG_CONFIG_READER)
-                        output=$(curl -s https://$(MCR_REGISTRY)/v2$(MCR_REPOSITORY)/tags/list)
-                        if (echo $output | grep $(IMAGE_TAG_WINDOWS)) && (echo $output | grep $(IMAGE_TAG)) && (echo $output | grep $(IMAGE_TAG_TARGET_ALLOCATOR)) && (echo $output | grep $(IMAGE_TAG_CONFIG_READER))
-                        then
-                          echo "Images are published to mcr"
-                          exit 0
-                        fi
-                      done
-                      echo "Images are not published to mcr within the timeout"
-                      exit 1
-                displayName: "Check images are pushed to dev MCR"
-                condition: eq(variables.IS_PR, false)
-                retryCountOnTaskFailure: 2
-              - bash: |
-                  export AKS_REGION="centralus"
-                  export AKS_RESOURCE_ID="/subscriptions/9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb/resourcegroups/ci-dev-aks-tests/providers/Microsoft.ContainerService/managedClusters/ci-dev-aks-tests"
-                  envsubst < $(Pipeline.Workspace)/azure-monitor-metrics-addon/Chart-template.yaml > $(Pipeline.Workspace)/azure-monitor-metrics-addon/Chart.yaml && envsubst < $(Pipeline.Workspace)/azure-monitor-metrics-addon/values-template.yaml > $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml
-                  ls $(Pipeline.Workspace)/azure-monitor-metrics-addon
-                  cd $(Pipeline.Workspace)/azure-monitor-metrics-addon
-                  helm dependency update
-                displayName: "Build: substitute chart version for 3p in Chart.yaml and values.yaml"
-              - bash: |
-                  if [ "$(IS_PR)" = "True" ]; then
-                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]--dry-run"
-                    echo "PR mode: Will validate charts with --dry-run (no actual deployment)"
-                  else
-                    echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]"
-                    echo "Main branch: Will perform actual deployment"
-                  fi
-                displayName: "Set dry-run flag based on PR status"
-              - task: HelmDeploy@0
-                displayName: "Deploy/Validate: ci-dev-aks-tests cluster"
-                inputs:
-                  connectionType: 'Azure Resource Manager'
-                  azureSubscription: 'ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)'
-                  azureResourceGroup: 'ci-dev-aks-tests'
-                  kubernetesCluster: 'ci-dev-aks-tests'
-                  namespace: 'default'
-                  command: 'upgrade'
-                  chartType: 'FilePath'
-                  chartPath: '$(Pipeline.Workspace)/azure-monitor-metrics-addon/'
-                  releaseName: 'ama-metrics'
-                  waitForExecution: false
-                  arguments: --dependency-update --values $(Pipeline.Workspace)/azure-monitor-metrics-addon/values.yaml $(HELM_DRY_RUN_FLAG)
-
 
       - deployment: Deploy_AKS_Chart_OTel_Cluster
         displayName: "Deploy/Validate: AKS OTEL cluster"
