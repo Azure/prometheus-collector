@@ -244,6 +244,7 @@ func InitializeTelemetryClient(agentVersion string) (int, error) {
 	CommonProperties["operatorTargetsHttpsEnabled"] = os.Getenv("AZMON_OPERATOR_HTTPS_ENABLED")
 	CommonProperties["denyFSAccessThroughSMs"] = strconv.FormatBool(os.Getenv("AZMON_DENY_FS_ACCESS_THROUGH_SMS") == "true")
 	CommonProperties["ksmConfigEnabled"] = os.Getenv("AZMON_KSM_CONFIG_ENABLED")
+	CommonProperties["ksmAuthFilterEnabled"] = strconv.FormatBool(os.Getenv("AZMON_KSM_AUTH_FILTER_ENABLED") == "true")
 
 	isMacMode := os.Getenv("MAC")
 	if strings.Compare(strings.ToLower(isMacMode), "true") == 0 {

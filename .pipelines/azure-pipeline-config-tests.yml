@@ -879,6 +879,77 @@ stages:
             displayName: "Create TestKube Results Summary"
             condition: always()
 
+          # --- kube-state-metrics auth_filter (ksm-config) ---
+          - bash: |
+              kubectl apply -f ./test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-ksm-auth-filter.yaml
+
+              export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
+              export BUILD_BUILDID="$(Build.BuildId)"
+              export SYSTEM_JOBID="$(System.JobId)"
+              export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
+
+              chmod +x ./testkube/run-testkube-workflow.sh
+              ./testkube/run-testkube-workflow.sh \
+                "${{ parameters.AMW_QUERY_ENDPOINT }}" \
+                "${{ parameters.AZURE_CLIENT_ID }}" \
+                "testkube-config-test-ksm-auth-filter-crs.yaml" \
+                "testkube-config-test-ksm-auth-filter-crs.yaml" \
+                "false" \
+                "900" \
+                "ConfigTests" \
+                "${{ parameters.branch }}"
+            workingDirectory: $(Build.SourcesDirectory)/otelcollector/test
+            displayName: "Run tests for kube-state-metrics auth_filter"
+            continueOnError: true
+
+          - bash: |
+              TESTKUBE_RESULTS_OTEL=$(jq -c '.environment="ksm-auth-filter"' "$(Build.ArtifactStagingDirectory)/testkube-results-ConfigTests.json" | tr -d '\n\r')
+              echo $TESTKUBE_RESULTS_OTEL
+              echo $TESTKUBE_RESULTS_OTEL > "$(Build.ArtifactStagingDirectory)/testkube-results/testkube-results-ksm-auth-filter.json"
+              rm -f "$(Build.ArtifactStagingDirectory)/testkube-results-ConfigTests.json"
+            displayName: "Create TestKube Results Summary"
+            condition: always()
+
+          # Turning the option off with auth_filter: false must reopen the endpoints on reload.
+          - bash: |
+              kubectl apply -f ./test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-ksm-auth-filter-off.yaml
+
+              export BUILD_ARTIFACTSTAGINGDIRECTORY="$(Build.ArtifactStagingDirectory)"
+              export BUILD_BUILDID="$(Build.BuildId)"
+              export SYSTEM_JOBID="$(System.JobId)"
+              export SYSTEM_TASKINSTANCEID="$(System.TaskInstanceId)"
+
+              chmod +x ./testkube/run-testkube-workflow.sh
+              ./testkube/run-testkube-workflow.sh \
+                "${{ parameters.AMW_QUERY_ENDPOINT }}" \
+                "${{ parameters.AZURE_CLIENT_ID }}" \
+                "testkube-config-test-ksm-auth-filter-off-crs.yaml" \
+                "testkube-config-test-ksm-auth-filter-off-crs.yaml" \
+                "false" \
+                "900" \
+                "ConfigTests" \
+                "${{ parameters.branch }}"
+            workingDirectory: $(Build.SourcesDirectory)/otelcollector/test
+            displayName: "Run tests for kube-state-metrics auth_filter turned off"
+            continueOnError: true
+
+          - bash: |
+              TESTKUBE_RESULTS_OTEL=$(jq -c '.environment="ksm-auth-filter-off"' "$(Build.ArtifactStagingDirectory)/testkube-results-ConfigTests.json" | tr -d '\n\r')
+              echo $TESTKUBE_RESULTS_OTEL
+              echo $TESTKUBE_RESULTS_OTEL > "$(Build.ArtifactStagingDirectory)/testkube-results/testkube-results-ksm-auth-filter-off.json"
+              rm -f "$(Build.ArtifactStagingDirectory)/testkube-results-ConfigTests.json"
+            displayName: "Create TestKube Results Summary"
+            condition: always()
+
+          # kube-state-metrics keeps auth_filter on after the key is removed until it restarts, so
+          # drop ksm-config and restart it before later tests rely on unauthenticated defaults.
+          - bash: |
+              kubectl patch configmap ama-metrics-settings-configmap -n kube-system --type json -p '[{"op":"remove","path":"/data/ksm-config"}]' || true
+              kubectl rollout restart deployment/ama-metrics-ksm -n kube-system
+              kubectl rollout status deployment/ama-metrics-ksm -n kube-system --timeout=5m
+            displayName: "Reset kube-state-metrics auth_filter"
+            condition: always()
+
           # --- Partial ConfigMap Tests (no prometheus-collector-settings section) ---
           # v1 control + v2 regression test for the partial-configmap bug. A configmap that
           # omits the optional prometheus-collector-settings section must still have its

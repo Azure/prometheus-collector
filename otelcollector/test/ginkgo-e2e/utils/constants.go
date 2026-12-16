@@ -72,4 +72,6 @@ const (
 	ConfigProcessingBasicAuthSmonV2          = "config-processing-basic-auth-smon-v2"
 	ConfigProcessingBasicAuthSecretUpdateV2  = "config-processing-basic-auth-secret-update-v2"
 	ConfigProcessingDenyFSAccess             = "config-processing-deny-fs-access"
+	ConfigProcessingKSMAuthFilter            = "config-processing-ksm-auth-filter"
+	ConfigProcessingKSMAuthFilterOff         = "config-processing-ksm-auth-filter-off"
 )

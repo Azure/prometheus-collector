@@ -135,6 +135,50 @@ func UpdateScrapeIntervalConfig(yamlConfigFile string, scrapeIntervalSetting str
 	}
 }
 
+// SetBearerTokenFileConfig makes every scrape config in yamlConfigFile authenticate with the
+// token in tokenFile. Used for the kube-state-metrics job when kube-state-metrics runs with
+// auth_filter enabled.
+func SetBearerTokenFileConfig(yamlConfigFile string, tokenFile string) error {
+	data, err := os.ReadFile(yamlConfigFile)
+	if err != nil {
+		return fmt.Errorf("error reading config file %s: %v", yamlConfigFile, err)
+	}
+	var config map[string]interface{}
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		return fmt.Errorf("error unmarshalling YAML for %s: %v", yamlConfigFile, err)
+	}
+	scrapeConfigs, ok := config["scrape_configs"].([]interface{})
+	if !ok || len(scrapeConfigs) == 0 {
+		return fmt.Errorf("no scrape_configs found in %s", yamlConfigFile)
+	}
+	for _, scfg := range scrapeConfigs {
+		scfgMap, ok := scfg.(map[interface{}]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected scrape config format in %s", yamlConfigFile)
+		}
+		scfgMap["bearer_token_file"] = tokenFile
+	}
+	out, err := yaml.Marshal(config)
+	if err != nil {
+		return fmt.Errorf("error marshalling YAML for %s: %v", yamlConfigFile, err)
+	}
+	return os.WriteFile(yamlConfigFile, out, fs.FileMode(0644))
+}
+
+// addKubeStateAuthIfEnabled adds the service account token to the kube-state-metrics job when
+// the ksm-config options turn on kube-state-metrics' auth_filter. Without auth_filter the job
+// is left unchanged.
+func addKubeStateAuthIfEnabled() {
+	if strings.ToLower(os.Getenv("AZMON_KSM_AUTH_FILTER_ENABLED")) != "true" {
+		return
+	}
+	if err := SetBearerTokenFileConfig(kubeStateDefaultFile, serviceAccountTokenFilePath); err != nil {
+		log.Printf("kube-state-metrics auth_filter is enabled but the scrape job could not be updated with credentials; the target will report 401: %v\n", err)
+		return
+	}
+	log.Println("kube-state-metrics auth_filter is enabled; scraping kube-state-metrics with the service account token")
+}
+
 func AppendMetricRelabelConfig(yamlConfigFile, keepListRegex string) error {
 	log.Printf("Starting to append keep list regex or minimal ingestion regex to %s\n", yamlConfigFile)
 
@@ -397,6 +441,7 @@ func populateDefaultPrometheusConfig() {
 		if exists && kubestateMetricsKeepListRegex != "" {
 			AppendMetricRelabelConfig(kubeStateDefaultFile, kubestateMetricsKeepListRegex)
 		}
+		addKubeStateAuthIfEnabled()
 		contents, err := os.ReadFile(kubeStateDefaultFile)
 		if err == nil {
 			contents = []byte(strings.ReplaceAll(string(contents), "$$KUBE_STATE_NAME$$", os.Getenv("KUBE_STATE_NAME")))
@@ -967,6 +1012,7 @@ func populateDefaultPrometheusConfigWithOperator() {
 		if exists && kubestateMetricsKeepListRegex != "" {
 			AppendMetricRelabelConfig(kubeStateDefaultFile, kubestateMetricsKeepListRegex)
 		}
+		addKubeStateAuthIfEnabled()
 		contents, err := os.ReadFile(kubeStateDefaultFile)
 		if err == nil {
 			contents = []byte(strings.ReplaceAll(string(contents), "$$KUBE_STATE_NAME$$", os.Getenv("KUBE_STATE_NAME")))
