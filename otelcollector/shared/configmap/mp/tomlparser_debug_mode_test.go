@@ -11,7 +11,14 @@ import (
 	"gopkg.in/yaml.v2"
 )
 
+var debugEnabledConfig = map[string]map[string]string{"debug-mode": {"enabled": "true"}}
+
 var _ = ginkgo.Describe("When parsing debug mode settings", func() {
+	ginkgo.BeforeEach(func() {
+		os.Setenv("AZMON_AGENT_CFG_SCHEMA_VERSION", "v1")
+		ginkgo.DeferCleanup(os.Unsetenv, "AZMON_AGENT_CFG_SCHEMA_VERSION")
+	})
+
 	ginkgo.Context("when debug mode is enabled", func() {
 
 		ginkgo.BeforeEach(func() {
@@ -24,7 +31,7 @@ var _ = ginkgo.Describe("When parsing debug mode settings", func() {
 			os.Setenv("CONTROLLER_TYPE", "ReplicaSet")
 			os.Setenv("OS_TYPE", "linux")
 
-			err := ConfigureDebugModeSettings()
+			err := ConfigureDebugModeSettings(debugEnabledConfig)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 			// Verify that the environment variable file is created
@@ -47,7 +54,7 @@ var _ = ginkgo.Describe("When parsing debug mode settings", func() {
 			os.Setenv("CONTROLLER_TYPE", "DaemonSet")
 			os.Setenv("OS_TYPE", "linux")
 
-			err := ConfigureDebugModeSettings()
+			err := ConfigureDebugModeSettings(debugEnabledConfig)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 			// Verify that the environment variable file is created
@@ -70,7 +77,7 @@ var _ = ginkgo.Describe("When parsing debug mode settings", func() {
 			os.Setenv("CONTROLLER_TYPE", "DaemonSet")
 			os.Setenv("OS_TYPE", "windows")
 
-			err := ConfigureDebugModeSettings()
+			err := ConfigureDebugModeSettings(debugEnabledConfig)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
 			// Verify that the environment variable file is created
@@ -101,33 +108,9 @@ var _ = ginkgo.Describe("When parsing debug mode settings", func() {
 	})
 
 	ginkgo.It("should handle a missing config map file", func() {
-		os.Setenv("CONTROLLER_TYPE", "ReplicaSet")
-		suffix := createRandomString(5)
-		ginkgo.DeferCleanup(func() {
-			cleanupTempFiles()
-		})
-		err := createTempFiles(suffix, "")
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		err = os.Remove(fmt.Sprintf("temp/debug-mode-%s", suffix))
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-		err = ConfigureDebugModeSettings()
+		err := ConfigureDebugModeSettings(nil)
 		gomega.Expect(err).To(gomega.HaveOccurred())
 		gomega.Expect(err.Error()).To(gomega.ContainSubstring("configmap section not mounted, using defaults"))
-	})
-
-	ginkgo.It("should handle an error while parsing config map", func() {
-		os.Setenv("CONTROLLER_TYPE", "ReplicaSet")
-		suffix := createRandomString(5)
-		ginkgo.DeferCleanup(func() {
-			cleanupTempFiles()
-		})
-		err := createTempFiles(suffix, `		[ invalid_key = true		`)
-		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-		err = ConfigureDebugModeSettings()
-		gomega.Expect(err).To(gomega.HaveOccurred())
-		gomega.Expect(err.Error()).To(gomega.ContainSubstring("exception while parsing config map for debug mode"))
 	})
 
 	ginkgo.It("should handle an error while opening environment variable file", func() {
@@ -140,7 +123,7 @@ var _ = ginkgo.Describe("When parsing debug mode settings", func() {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		debugModeEnvVarPath = "/nonexistant-path/envvarpath"
 
-		err = ConfigureDebugModeSettings()
+		err = ConfigureDebugModeSettings(debugEnabledConfig)
 		gomega.Expect(err).To(gomega.HaveOccurred())
 		gomega.Expect(err.Error()).To(gomega.ContainSubstring("Exception while opening file for writing prometheus-collector config environment variables"))
 	})
@@ -155,9 +138,9 @@ var _ = ginkgo.Describe("When parsing debug mode settings", func() {
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		replicaSetCollectorConfig = "/nonexistant-path/replicasetconfig"
 
-		err = ConfigureDebugModeSettings()
+		err = ConfigureDebugModeSettings(debugEnabledConfig)
 		gomega.Expect(err).To(gomega.HaveOccurred())
-		gomega.Expect(err.Error()).To(gomega.ContainSubstring("Exception while setting otlp in the exporter metrics for service pipeline when debug mode is enabled"))
+		gomega.Expect(err.Error()).To(gomega.ContainSubstring("Exception while setting prometheus in the exporter metrics for service pipeline when debug mode is enabled"))
 	})
 })
 

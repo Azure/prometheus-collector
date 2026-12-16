@@ -870,63 +870,72 @@ var _ = DescribeTable("The Prometheus UI API should respect controlplane-istio c
 // if it is discarded (the v2 bug), the interval falls back to 30s and the PV/PVC metrics
 // are absent from the keep-list regex.
 func assertPartialConfigmapHonored(schemaVersion string, namespace string, controllerLabelName string, controllerLabelValue string, containerName string, isLinux bool, expectedScrapeInterval string, expectedRegexPatterns []string) {
-	time.Sleep(120 * time.Second)
-	var apiResponse utils.APIResponse
-	err := utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
-	Expect(err).NotTo(HaveOccurred())
-	Expect(apiResponse.Data).NotTo(BeNil())
-
-	var prometheusConfigResult v1.ConfigResult
-	json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
-	Expect(prometheusConfigResult).NotTo(BeNil())
-	Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
-
-	prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
-	Expect(err).NotTo(HaveOccurred())
-	Expect(prometheusConfig).NotTo(BeNil())
-	Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
-
-	if controllerLabelValue == "ama-metrics" {
-		var kubeStateJobConfig *config.ScrapeConfig
-		for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
-			if scrapeJob.JobName == "kube-state-metrics" {
-				kubeStateJobConfig = scrapeJob
-				break
-			}
+	// Poll: the restarted pods may still be serving pre-rollout config when the workflow starts.
+	Eventually(func(g Gomega) {
+		// Terminating pods can still serve the previous step's config (v1 and v2 expect the same values).
+		pods, err := utils.GetPodsWithLabel(K8sClient, namespace, controllerLabelName, controllerLabelValue)
+		g.Expect(err).NotTo(HaveOccurred())
+		for _, pod := range pods {
+			g.Expect(pod.DeletionTimestamp).To(BeNil(), "pod %s is terminating", pod.Name)
 		}
-		Expect(kubeStateJobConfig).NotTo(BeNil(), "kube-state-metrics job should be present")
 
-		// The custom scrape interval must survive the partial configmap.
-		// For v2 pre-fix the whole configmap was discarded and this would fall back to the 30s default.
-		actualScrapeInterval := kubeStateJobConfig.ScrapeInterval.String()
-		GinkgoWriter.Printf("[PartialNoPcs-%s] kube-state-metrics scrape interval - expected=%s, actual=%s\n", schemaVersion, expectedScrapeInterval, actualScrapeInterval)
-		Expect(actualScrapeInterval).To(Equal(expectedScrapeInterval), "kube-state-metrics should use the custom scrape interval from the partial %s configmap", schemaVersion)
+		var apiResponse utils.APIResponse
+		err = utils.QueryPromUIFromPod(K8sClient, Cfg, namespace, controllerLabelName, controllerLabelValue, containerName, "/api/v1/status/config", isLinux, &apiResponse)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(apiResponse.Data).NotTo(BeNil())
 
-		// The custom keep-list must survive the partial configmap.
-		Expect(kubeStateJobConfig.MetricRelabelConfigs).NotTo(BeEmpty(), "kube-state-metrics should have metric relabeling")
+		var prometheusConfigResult v1.ConfigResult
+		json.Unmarshal([]byte(apiResponse.Data), &prometheusConfigResult)
+		g.Expect(prometheusConfigResult).NotTo(BeNil())
+		g.Expect(prometheusConfigResult.YAML).NotTo(BeEmpty())
 
-		foundCustomRegex := false
-		for _, relabelConfig := range kubeStateJobConfig.MetricRelabelConfigs {
-			if relabelConfig.Action == "keep" && len(relabelConfig.SourceLabels) > 0 && string(relabelConfig.SourceLabels[0]) == "__name__" {
-				foundCustomRegex = true
-				regex := relabelConfig.Regex.String()
-				GinkgoWriter.Printf("[PartialNoPcs-%s] kube-state-metrics keep regex=%s\n", schemaVersion, regex)
+		prometheusConfig, err := config.Load(prometheusConfigResult.YAML, nil)
+		g.Expect(err).NotTo(HaveOccurred())
+		g.Expect(prometheusConfig).NotTo(BeNil())
+		g.Expect(prometheusConfig.ScrapeConfigs).NotTo(BeNil())
 
-				// The custom PV/PVC metrics (not part of the minimal ingestion profile baseline)
-				// must be present. For v2 pre-fix they would be absent because the configmap was discarded.
-				for _, pattern := range expectedRegexPatterns {
-					Expect(regex).To(ContainSubstring(pattern), "kube-state-metrics regex should contain custom keep-list pattern: %s", pattern)
+		if controllerLabelValue == "ama-metrics" {
+			var kubeStateJobConfig *config.ScrapeConfig
+			for _, scrapeJob := range prometheusConfig.ScrapeConfigs {
+				if scrapeJob.JobName == "kube-state-metrics" {
+					kubeStateJobConfig = scrapeJob
+					break
 				}
-
-				// The minimal ingestion profile baseline (e.g. kube_node_info) should still be unioned in.
-				Expect(regex).To(ContainSubstring("kube_node_info"), "kube-state-metrics regex should still include the minimal ingestion profile baseline")
-				break
 			}
-		}
-		Expect(foundCustomRegex).To(BeTrue(), "kube-state-metrics should have the custom keep-list regex in metric relabeling")
+			g.Expect(kubeStateJobConfig).NotTo(BeNil(), "kube-state-metrics job should be present")
 
-		GinkgoWriter.Printf("[PartialNoPcs-%s] Partial configmap honored: custom interval and keep-list validated successfully\n", schemaVersion)
-	}
+			// The custom scrape interval must survive the partial configmap.
+			// For v2 pre-fix the whole configmap was discarded and this would fall back to the 30s default.
+			actualScrapeInterval := kubeStateJobConfig.ScrapeInterval.String()
+			GinkgoWriter.Printf("[PartialNoPcs-%s] kube-state-metrics scrape interval - expected=%s, actual=%s\n", schemaVersion, expectedScrapeInterval, actualScrapeInterval)
+			g.Expect(actualScrapeInterval).To(Equal(expectedScrapeInterval), "kube-state-metrics should use the custom scrape interval from the partial %s configmap", schemaVersion)
+
+			// The custom keep-list must survive the partial configmap.
+			g.Expect(kubeStateJobConfig.MetricRelabelConfigs).NotTo(BeEmpty(), "kube-state-metrics should have metric relabeling")
+
+			foundCustomRegex := false
+			for _, relabelConfig := range kubeStateJobConfig.MetricRelabelConfigs {
+				if relabelConfig.Action == "keep" && len(relabelConfig.SourceLabels) > 0 && string(relabelConfig.SourceLabels[0]) == "__name__" {
+					foundCustomRegex = true
+					regex := relabelConfig.Regex.String()
+					GinkgoWriter.Printf("[PartialNoPcs-%s] kube-state-metrics keep regex=%s\n", schemaVersion, regex)
+
+					// The custom PV/PVC metrics (not part of the minimal ingestion profile baseline)
+					// must be present. For v2 pre-fix they would be absent because the configmap was discarded.
+					for _, pattern := range expectedRegexPatterns {
+						g.Expect(regex).To(ContainSubstring(pattern), "kube-state-metrics regex should contain custom keep-list pattern: %s", pattern)
+					}
+
+					// The minimal ingestion profile baseline (e.g. kube_node_info) should still be unioned in.
+					g.Expect(regex).To(ContainSubstring("kube_node_info"), "kube-state-metrics regex should still include the minimal ingestion profile baseline")
+					break
+				}
+			}
+			g.Expect(foundCustomRegex).To(BeTrue(), "kube-state-metrics should have the custom keep-list regex in metric relabeling")
+
+			GinkgoWriter.Printf("[PartialNoPcs-%s] Partial configmap honored: custom interval and keep-list validated successfully\n", schemaVersion)
+		}
+	}, 5*time.Minute, 15*time.Second).Should(Succeed())
 }
 
 // v1 partial configmap (control: ParseV1Config was never affected by the bug).
