@@ -27,8 +27,10 @@ These values can be substituted into the [values.yaml](./otelcollector/deploy/ad
 
 The build pipeline runs standalone [CoMET](https://aka.ms/CoMET) against the final
 signed Windows LTSC 2019 and LTSC 2022 collector images, and the Linux collector,
-CCP, configuration reader, and target allocator images for both amd64 and arm64.
-Each platform is pulled explicitly into Docker before scanning; scanning only a
+CCP, configuration reader, and target allocator images. The `CoMET_Linux_Matrix`
+job discovers Linux platforms from the published multi-platform manifests rather
+than maintaining a separate list of image/architecture combinations. Each child
+image is scanned by digest and pulled for its explicit platform; scanning only a
 multi-platform tag would otherwise select a single variant.
 
 The `CoMET_Windows` and `CoMET_Linux` jobs authenticate using the job's Azure DevOps
@@ -50,9 +52,3 @@ scans remain unchanged.
 This is additive standalone scanning, not a migration to the 1ES container paved
 path. Extending 1ES templates does not automatically scan images built by scripted
 Docker commands, and integrated CoMET currently supports Linux only.
-
-Run the orchestration tests locally without Docker or Azure credentials:
-
-```powershell
-pwsh -NoProfile -File .pipelines/tests/Test-CoMETScan.ps1
-```

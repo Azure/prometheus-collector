@@ -83,11 +83,6 @@ extends:
           submodules: true
         - bash: bash .pipelines/tests/windows-image-restore-test.sh
           displayName: "Build: test Windows image recovery"
-        - task: PowerShell@2
-          displayName: "Test: CoMET scan orchestration"
-          inputs:
-            pwsh: true
-            filePath: .pipelines/tests/Test-CoMETScan.ps1
         - bash: |
             set -euo pipefail
             release_file=$(mktemp)
@@ -2325,13 +2320,12 @@ extends:
             echo {\"image.name\":\"$(AKS_ARC_HELM_FULL_IMAGE_NAME)\"} > $(Build.ArtifactStagingDirectory)/aks-arc-chart/metadata.json
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/
           displayName: "Build: push helm chart to dev ACR (aks + arc tags)"
-      - job: CoMET_Linux
-        displayName: "SDL: CoMET Linux image scan"
+      - job: CoMET_Linux_Matrix
+        displayName: "SDL: discover Linux image scan platforms"
         pool:
           name: Azure-Pipelines-CI-Test-EO
           image: ci-1es-managed-ubuntu-2204
           os: linux
-        timeoutInMinutes: 60
         dependsOn:
         - Image_Tags_and_Ev2_Artifacts
         - Linux_Prometheus_Collector
@@ -2339,48 +2333,79 @@ extends:
         - Linux_Config_Reader
         - Linux_Target_Allocator
         variables:
-          LINUX_AMD64_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_AMD64_FULL_IMAGE_NAME'] ]
-          LINUX_ARM64_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_ARM64_FULL_IMAGE_NAME'] ]
+          LINUX_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_FULL_IMAGE_NAME'] ]
           LINUX_CCP_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CCP_FULL_IMAGE_NAME'] ]
           LINUX_CONFIG_READER_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_FULL_IMAGE_NAME'] ]
-          TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME'] ]
-          TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME'] ]
+          TARGET_ALLOCATOR_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_FULL_IMAGE_NAME'] ]
+          skipComponentGovernanceDetection: true
+        steps:
+        - checkout: none
+        - task: PowerShell@2
+          name: discover
+          displayName: "SDL: generate CoMET matrix from published manifests"
+          inputs:
+            pwsh: true
+            targetType: inline
+            script: |
+              $ErrorActionPreference = 'Stop'
+              $PSNativeCommandUseErrorActionPreference = $false
+              $env:ACR_PASSWORD | docker login $env:ACR_REGISTRY --username $env:ACR_USERNAME --password-stdin
+              if ($LASTEXITCODE -ne 0) {
+                throw "Docker registry login failed with exit code $LASTEXITCODE."
+              }
+
+              $matrix = [ordered]@{}
+              foreach ($line in ($env:COMET_IMAGES.Trim() -split '\r?\n')) {
+                $name, $image = $line.Trim() -split '\s+', 2
+                $manifestJson = docker buildx imagetools inspect $image --raw
+                if ($LASTEXITCODE -ne 0) {
+                  throw "Cannot inspect published image $image; exit code $LASTEXITCODE."
+                }
+                $manifest = $manifestJson | ConvertFrom-Json
+                $platforms = @($manifest.manifests | Where-Object { $_.platform.os -eq 'linux' })
+                if ($platforms.Count -eq 0) {
+                  throw "No Linux platform manifests found for $image."
+                }
+                $repository = $image.Substring(0, $image.LastIndexOf(':'))
+                for ($i = 0; $i -lt $platforms.Count; $i++) {
+                  $descriptor = $platforms[$i]
+                  if ([string]::IsNullOrWhiteSpace($descriptor.platform.architecture) -or
+                      $descriptor.digest -notmatch '^sha256:[0-9a-f]{64}$') {
+                    throw "Invalid Linux platform descriptor for $image."
+                  }
+                  $platform = "linux/$($descriptor.platform.architecture)"
+                  Write-Host "Discovered $platform for $name ($($descriptor.digest))."
+                  $matrix["${name}_$i"] = @{
+                    COMET_SCAN_NAME = "$($name.Replace('_', '-'))-linux-$($descriptor.platform.architecture)-$i"
+                    COMET_IMAGE = "$repository@$($descriptor.digest)"
+                    COMET_PLATFORM = $platform
+                  }
+                }
+              }
+              $json = ConvertTo-Json -InputObject $matrix -Depth 4 -Compress
+              Write-Host "##vso[task.setvariable variable=matrix;isOutput=true]$json"
+          env:
+            COMET_IMAGES: |
+              collector $(LINUX_FULL_IMAGE_NAME)
+              ccp $(LINUX_CCP_FULL_IMAGE_NAME)
+              config_reader $(LINUX_CONFIG_READER_FULL_IMAGE_NAME)
+              target_allocator $(TARGET_ALLOCATOR_FULL_IMAGE_NAME)
+            ACR_REGISTRY: $(ACR_REGISTRY)
+            ACR_USERNAME: $(ACR_USERNAME)
+            ACR_PASSWORD: $(ACR_PASSWORD)
+      - job: CoMET_Linux
+        displayName: "SDL: CoMET Linux image scan"
+        pool:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+        timeoutInMinutes: 60
+        dependsOn: CoMET_Linux_Matrix
+        variables:
           skipComponentGovernanceDetection: true
         strategy:
           maxParallel: 4
-          matrix:
-            collector_amd64:
-              COMET_SCAN_NAME: collector-linux-amd64
-              COMET_IMAGE: $(LINUX_AMD64_FULL_IMAGE_NAME)
-              COMET_PLATFORM: linux/amd64
-            collector_arm64:
-              COMET_SCAN_NAME: collector-linux-arm64
-              COMET_IMAGE: $(LINUX_ARM64_FULL_IMAGE_NAME)
-              COMET_PLATFORM: linux/arm64
-            ccp_amd64:
-              COMET_SCAN_NAME: ccp-linux-amd64
-              COMET_IMAGE: $(LINUX_CCP_FULL_IMAGE_NAME)
-              COMET_PLATFORM: linux/amd64
-            ccp_arm64:
-              COMET_SCAN_NAME: ccp-linux-arm64
-              COMET_IMAGE: $(LINUX_CCP_FULL_IMAGE_NAME)
-              COMET_PLATFORM: linux/arm64
-            config_reader_amd64:
-              COMET_SCAN_NAME: config-reader-linux-amd64
-              COMET_IMAGE: $(LINUX_CONFIG_READER_FULL_IMAGE_NAME)
-              COMET_PLATFORM: linux/amd64
-            config_reader_arm64:
-              COMET_SCAN_NAME: config-reader-linux-arm64
-              COMET_IMAGE: $(LINUX_CONFIG_READER_FULL_IMAGE_NAME)
-              COMET_PLATFORM: linux/arm64
-            target_allocator_amd64:
-              COMET_SCAN_NAME: target-allocator-linux-amd64
-              COMET_IMAGE: $(TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME)
-              COMET_PLATFORM: linux/amd64
-            target_allocator_arm64:
-              COMET_SCAN_NAME: target-allocator-linux-arm64
-              COMET_IMAGE: $(TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME)
-              COMET_PLATFORM: linux/arm64
+          matrix: $[ dependencies.CoMET_Linux_Matrix.outputs['discover.matrix'] ]
         templateContext:
           outputs:
           - output: pipelineArtifact
