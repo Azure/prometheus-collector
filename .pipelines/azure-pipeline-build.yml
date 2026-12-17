@@ -2320,6 +2320,166 @@ extends:
             echo {\"image.name\":\"$(AKS_ARC_HELM_FULL_IMAGE_NAME)\"} > $(Build.ArtifactStagingDirectory)/aks-arc-chart/metadata.json
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/
           displayName: "Build: push helm chart to dev ACR (aks + arc tags)"
+      - job: CoMET_Linux_Matrix
+        displayName: "SDL: discover Linux image scan platforms"
+        pool:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+        dependsOn:
+        - Image_Tags_and_Ev2_Artifacts
+        - Linux_Prometheus_Collector
+        - Linux_CCP_Prometheus_Collector
+        - Linux_Config_Reader
+        - Linux_Target_Allocator
+        variables:
+          LINUX_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_FULL_IMAGE_NAME'] ]
+          LINUX_CCP_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CCP_FULL_IMAGE_NAME'] ]
+          LINUX_CONFIG_READER_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_FULL_IMAGE_NAME'] ]
+          TARGET_ALLOCATOR_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_FULL_IMAGE_NAME'] ]
+          skipComponentGovernanceDetection: true
+        steps:
+        - checkout: none
+        - task: PowerShell@2
+          name: discover
+          displayName: "SDL: generate CoMET matrix from published manifests"
+          inputs:
+            pwsh: true
+            targetType: inline
+            script: |
+              $ErrorActionPreference = 'Stop'
+              $PSNativeCommandUseErrorActionPreference = $false
+              $env:ACR_PASSWORD | docker login $env:ACR_REGISTRY --username $env:ACR_USERNAME --password-stdin
+              if ($LASTEXITCODE -ne 0) {
+                throw "Docker registry login failed with exit code $LASTEXITCODE."
+              }
+
+              $matrix = [ordered]@{}
+              foreach ($line in ($env:COMET_IMAGES.Trim() -split '\r?\n')) {
+                $name, $image = $line.Trim() -split '\s+', 2
+                $manifestJson = docker buildx imagetools inspect $image --raw
+                if ($LASTEXITCODE -ne 0) {
+                  throw "Cannot inspect published image $image; exit code $LASTEXITCODE."
+                }
+                $manifest = $manifestJson | ConvertFrom-Json
+                $platforms = @($manifest.manifests | Where-Object { $_.platform.os -eq 'linux' })
+                if ($platforms.Count -eq 0) {
+                  throw "No Linux platform manifests found for $image."
+                }
+                $repository = $image.Substring(0, $image.LastIndexOf(':'))
+                for ($i = 0; $i -lt $platforms.Count; $i++) {
+                  $descriptor = $platforms[$i]
+                  if ([string]::IsNullOrWhiteSpace($descriptor.platform.architecture) -or
+                      $descriptor.digest -notmatch '^sha256:[0-9a-f]{64}$') {
+                    throw "Invalid Linux platform descriptor for $image."
+                  }
+                  $platform = "linux/$($descriptor.platform.architecture)"
+                  Write-Host "Discovered $platform for $name ($($descriptor.digest))."
+                  $matrix["${name}_$i"] = @{
+                    COMET_SCAN_NAME = "$($name.Replace('_', '-'))-linux-$($descriptor.platform.architecture)-$i"
+                    COMET_IMAGE = "$repository@$($descriptor.digest)"
+                    COMET_PLATFORM = $platform
+                  }
+                }
+              }
+              $json = ConvertTo-Json -InputObject $matrix -Depth 4 -Compress
+              Write-Host "##vso[task.setvariable variable=matrix;isOutput=true]$json"
+          env:
+            COMET_IMAGES: |
+              collector $(LINUX_FULL_IMAGE_NAME)
+              ccp $(LINUX_CCP_FULL_IMAGE_NAME)
+              config_reader $(LINUX_CONFIG_READER_FULL_IMAGE_NAME)
+              target_allocator $(TARGET_ALLOCATOR_FULL_IMAGE_NAME)
+            ACR_REGISTRY: $(ACR_REGISTRY)
+            ACR_USERNAME: $(ACR_USERNAME)
+            ACR_PASSWORD: $(ACR_PASSWORD)
+      - job: CoMET_Linux
+        displayName: "SDL: CoMET Linux image scan"
+        pool:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+        timeoutInMinutes: 60
+        dependsOn: CoMET_Linux_Matrix
+        variables:
+          skipComponentGovernanceDetection: true
+        strategy:
+          maxParallel: 4
+          matrix: $[ dependencies.CoMET_Linux_Matrix.outputs['discover.matrix'] ]
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: "SDL: publish CoMET reports"
+            targetPath: '$(Build.ArtifactStagingDirectory)/comet'
+            artifactName: comet-$(COMET_SCAN_NAME)
+            condition: succeededOrFailed()
+        steps:
+        - checkout: self
+        - task: PowerShell@2
+          displayName: "SDL: scan $(COMET_SCAN_NAME) with CoMET"
+          inputs:
+            pwsh: true
+            targetType: inline
+            script: |
+              & (Join-Path $env:BUILD_SOURCESDIRECTORY '.pipelines/scripts/Invoke-CoMETScan.ps1') `
+                -Image $env:COMET_IMAGE -Platform $env:COMET_PLATFORM `
+                -ResultsDirectory (Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'comet')
+          env:
+            COMET_IMAGE: $(COMET_IMAGE)
+            COMET_PLATFORM: $(COMET_PLATFORM)
+            SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+            ACR_USERNAME: $(ACR_USERNAME)
+            ACR_PASSWORD: $(ACR_PASSWORD)
+      - job: CoMET_Windows
+        displayName: "SDL: CoMET signed Windows image scan"
+        pool:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-windows-2022
+          os: windows
+        timeoutInMinutes: 60
+        dependsOn:
+        - Image_Tags_and_Ev2_Artifacts
+        - WindowsMultiArch_Prometheus_Collector
+        condition: and(succeeded(), eq(variables.BUILD_WINDOWS, true))
+        variables:
+          WINDOWS_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_FULL_IMAGE_NAME'] ]
+          WINDOWS_2019_BASE_IMAGE_VERSION: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_2019_BASE_IMAGE_VERSION'] ]
+          WINDOWS_2022_BASE_IMAGE_VERSION: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_2022_BASE_IMAGE_VERSION'] ]
+          skipComponentGovernanceDetection: true
+        strategy:
+          matrix:
+            ltsc2019:
+              COMET_SCAN_NAME: collector-windows-ltsc2019
+              COMET_IMAGE: $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION)
+              COMET_PLATFORM: windows/amd64
+            ltsc2022:
+              COMET_SCAN_NAME: collector-windows-ltsc2022
+              COMET_IMAGE: $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION)
+              COMET_PLATFORM: windows/amd64
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: "SDL: publish CoMET reports"
+            targetPath: '$(Build.ArtifactStagingDirectory)/comet'
+            artifactName: comet-$(COMET_SCAN_NAME)
+            condition: succeededOrFailed()
+        steps:
+        - checkout: self
+        - task: PowerShell@2
+          displayName: "SDL: scan $(COMET_SCAN_NAME) with CoMET"
+          inputs:
+            pwsh: true
+            targetType: inline
+            script: |
+              & (Join-Path $env:BUILD_SOURCESDIRECTORY '.pipelines/scripts/Invoke-CoMETScan.ps1') `
+                -Image $env:COMET_IMAGE -Platform $env:COMET_PLATFORM `
+                -ResultsDirectory (Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'comet')
+          env:
+            COMET_IMAGE: $(COMET_IMAGE)
+            COMET_PLATFORM: $(COMET_PLATFORM)
+            SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+            ACR_USERNAME: $(ACR_USERNAME)
+            ACR_PASSWORD: $(ACR_PASSWORD)
       - job: Tag_Github_Commit
         displayName: "CI/CD: Tag commit with semver"
         pool:
