@@ -83,6 +83,11 @@ extends:
           submodules: true
         - bash: bash .pipelines/tests/windows-image-restore-test.sh
           displayName: "Build: test Windows image recovery"
+        - task: PowerShell@2
+          displayName: "Test: CoMET scan orchestration"
+          inputs:
+            pwsh: true
+            filePath: .pipelines/tests/Test-CoMETScan.ps1
         - bash: |
             set -euo pipefail
             release_file=$(mktemp)
@@ -2320,6 +2325,136 @@ extends:
             echo {\"image.name\":\"$(AKS_ARC_HELM_FULL_IMAGE_NAME)\"} > $(Build.ArtifactStagingDirectory)/aks-arc-chart/metadata.json
           workingDirectory: $(Build.SourcesDirectory)/otelcollector/deploy/addon-chart/
           displayName: "Build: push helm chart to dev ACR (aks + arc tags)"
+      - job: CoMET_Linux
+        displayName: "SDL: CoMET Linux image scan"
+        pool:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+        timeoutInMinutes: 60
+        dependsOn:
+        - Image_Tags_and_Ev2_Artifacts
+        - Linux_Prometheus_Collector
+        - Linux_CCP_Prometheus_Collector
+        - Linux_Config_Reader
+        - Linux_Target_Allocator
+        variables:
+          LINUX_AMD64_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_AMD64_FULL_IMAGE_NAME'] ]
+          LINUX_ARM64_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_ARM64_FULL_IMAGE_NAME'] ]
+          LINUX_CCP_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CCP_FULL_IMAGE_NAME'] ]
+          LINUX_CONFIG_READER_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_FULL_IMAGE_NAME'] ]
+          TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME'] ]
+          TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME'] ]
+          skipComponentGovernanceDetection: true
+        strategy:
+          maxParallel: 4
+          matrix:
+            collector_amd64:
+              COMET_SCAN_NAME: collector-linux-amd64
+              COMET_IMAGE: $(LINUX_AMD64_FULL_IMAGE_NAME)
+              COMET_PLATFORM: linux/amd64
+            collector_arm64:
+              COMET_SCAN_NAME: collector-linux-arm64
+              COMET_IMAGE: $(LINUX_ARM64_FULL_IMAGE_NAME)
+              COMET_PLATFORM: linux/arm64
+            ccp_amd64:
+              COMET_SCAN_NAME: ccp-linux-amd64
+              COMET_IMAGE: $(LINUX_CCP_FULL_IMAGE_NAME)
+              COMET_PLATFORM: linux/amd64
+            ccp_arm64:
+              COMET_SCAN_NAME: ccp-linux-arm64
+              COMET_IMAGE: $(LINUX_CCP_FULL_IMAGE_NAME)
+              COMET_PLATFORM: linux/arm64
+            config_reader_amd64:
+              COMET_SCAN_NAME: config-reader-linux-amd64
+              COMET_IMAGE: $(LINUX_CONFIG_READER_FULL_IMAGE_NAME)
+              COMET_PLATFORM: linux/amd64
+            config_reader_arm64:
+              COMET_SCAN_NAME: config-reader-linux-arm64
+              COMET_IMAGE: $(LINUX_CONFIG_READER_FULL_IMAGE_NAME)
+              COMET_PLATFORM: linux/arm64
+            target_allocator_amd64:
+              COMET_SCAN_NAME: target-allocator-linux-amd64
+              COMET_IMAGE: $(TARGET_ALLOCATOR_AMD64_FULL_IMAGE_NAME)
+              COMET_PLATFORM: linux/amd64
+            target_allocator_arm64:
+              COMET_SCAN_NAME: target-allocator-linux-arm64
+              COMET_IMAGE: $(TARGET_ALLOCATOR_ARM64_FULL_IMAGE_NAME)
+              COMET_PLATFORM: linux/arm64
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: "SDL: publish CoMET reports"
+            targetPath: '$(Build.ArtifactStagingDirectory)/comet'
+            artifactName: comet-$(COMET_SCAN_NAME)
+            condition: succeededOrFailed()
+        steps:
+        - checkout: self
+        - task: PowerShell@2
+          displayName: "SDL: scan $(COMET_SCAN_NAME) with CoMET"
+          inputs:
+            pwsh: true
+            targetType: inline
+            script: |
+              & (Join-Path $env:BUILD_SOURCESDIRECTORY '.pipelines/scripts/Invoke-CoMETScan.ps1') `
+                -Image $env:COMET_IMAGE -Platform $env:COMET_PLATFORM `
+                -ResultsDirectory (Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'comet')
+          env:
+            COMET_IMAGE: $(COMET_IMAGE)
+            COMET_PLATFORM: $(COMET_PLATFORM)
+            SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+            ACR_USERNAME: $(ACR_USERNAME)
+            ACR_PASSWORD: $(ACR_PASSWORD)
+      - job: CoMET_Windows
+        displayName: "SDL: CoMET signed Windows image scan"
+        pool:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-windows-2022
+          os: windows
+        timeoutInMinutes: 60
+        dependsOn:
+        - Image_Tags_and_Ev2_Artifacts
+        - WindowsMultiArch_Prometheus_Collector
+        condition: and(succeeded(), eq(variables.BUILD_WINDOWS, true))
+        variables:
+          WINDOWS_FULL_IMAGE_NAME: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_FULL_IMAGE_NAME'] ]
+          WINDOWS_2019_BASE_IMAGE_VERSION: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_2019_BASE_IMAGE_VERSION'] ]
+          WINDOWS_2022_BASE_IMAGE_VERSION: $[ dependencies.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_2022_BASE_IMAGE_VERSION'] ]
+          skipComponentGovernanceDetection: true
+        strategy:
+          matrix:
+            ltsc2019:
+              COMET_SCAN_NAME: collector-windows-ltsc2019
+              COMET_IMAGE: $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2019_BASE_IMAGE_VERSION)
+              COMET_PLATFORM: windows/amd64
+            ltsc2022:
+              COMET_SCAN_NAME: collector-windows-ltsc2022
+              COMET_IMAGE: $(WINDOWS_FULL_IMAGE_NAME)-$(WINDOWS_2022_BASE_IMAGE_VERSION)
+              COMET_PLATFORM: windows/amd64
+        templateContext:
+          outputs:
+          - output: pipelineArtifact
+            displayName: "SDL: publish CoMET reports"
+            targetPath: '$(Build.ArtifactStagingDirectory)/comet'
+            artifactName: comet-$(COMET_SCAN_NAME)
+            condition: succeededOrFailed()
+        steps:
+        - checkout: self
+        - task: PowerShell@2
+          displayName: "SDL: scan $(COMET_SCAN_NAME) with CoMET"
+          inputs:
+            pwsh: true
+            targetType: inline
+            script: |
+              & (Join-Path $env:BUILD_SOURCESDIRECTORY '.pipelines/scripts/Invoke-CoMETScan.ps1') `
+                -Image $env:COMET_IMAGE -Platform $env:COMET_PLATFORM `
+                -ResultsDirectory (Join-Path $env:BUILD_ARTIFACTSTAGINGDIRECTORY 'comet')
+          env:
+            COMET_IMAGE: $(COMET_IMAGE)
+            COMET_PLATFORM: $(COMET_PLATFORM)
+            SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+            ACR_USERNAME: $(ACR_USERNAME)
+            ACR_PASSWORD: $(ACR_PASSWORD)
       - job: Tag_Github_Commit
         displayName: "CI/CD: Tag commit with semver"
         pool:
