@@ -93,7 +93,7 @@ The other necessary test is if the maximum volume of metrics that the agent can 
 
 ### Building the Reference App
 
-Note: This step is only necessary if making changes to the app. Otherwise, the yamls below will have the latest image.
+Use existing reference-app images or build your own. Replace the image placeholders in the manifests below with full image references before deploying.
 
 To build the reference app, go to the directory `cd internal/referenceapp/<golang or python>` and run `docker build -f ./<linux or windows>/Dockerfile -t <your image tag> .` depending on which OS you want to build.
 

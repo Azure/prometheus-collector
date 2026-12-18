@@ -1,6 +1,10 @@
 ARG GOLANG_VERSION
 FROM mcr.microsoft.com/oss/go/microsoft/golang:${GOLANG_VERSION}
 
+ARG REFAPP_GO
+ARG REFAPP_PYTHON
+ENV REFAPP_GO=${REFAPP_GO} REFAPP_PYTHON=${REFAPP_PYTHON}
+
 RUN go install -v github.com/onsi/ginkgo/v2/ginkgo@latest
 
 RUN curl https://raw.githubusercontent.com/helm/helm/master/scripts/get-helm-3 | bash \

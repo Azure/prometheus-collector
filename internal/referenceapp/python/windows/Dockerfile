@@ -2,10 +2,12 @@
 
 FROM mcr.microsoft.com/windows-cssc/python:3.11-servercore-ltsc2022
 
+ARG PIP_INDEX_URL
+
 # Move to working directory /build
 WORKDIR /build
 
-RUN python -m pip install prometheus-client
+RUN python -m pip install --no-cache-dir --no-binary=opentelemetry-exporter-http-transport prometheus-client opentelemetry-api opentelemetry-sdk opentelemetry-exporter-otlp-proto-http
 
 # Copy the code into the container
 COPY . .

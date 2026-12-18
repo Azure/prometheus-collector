@@ -11,10 +11,15 @@ The Arc team only uses the file [arc-conformance.yaml](./arc-conformance.yaml) t
 ## Building our Sonobuoy plugin image
 From the repository root:
 ```bash
-sudo docker build -f otelcollector/test/arc-conformance/Dockerfile -t containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector:conf-<tag> .
+sudo docker build -f otelcollector/test/arc-conformance/Dockerfile \
+  --build-arg GOLANG_VERSION=<go-version> \
+  --build-arg REFAPP_GO=<linux-go-image> --build-arg REFAPP_PYTHON=<linux-python-image> \
+  -t containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector:conf-<tag> .
 az acr login -n containerinsightsprod -u containerinsightsprod -p <password>
 docker push containerinsightsprod.azurecr.io/public/azuremonitor/containerinsights/cidev/prometheus-collector:conf-<tag>
 ```
+
+Use full reference-app image references, including their tags or digests. CI embeds the same-build image digests.
 
 ## Testing locally
 Use [local-e2e-tests.yaml](./local-e2e-tests.yaml) to setup sonobuoy and run the tests on your cluster. Use the cluster managed identity and give permissions to enable the extension and query the AMW.
