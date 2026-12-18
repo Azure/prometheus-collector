@@ -1189,7 +1189,7 @@ def settings_slot(host, variant, lifecycle):
                 host.commands.deadline = run_deadline
 
 
-def render_chart(commands, evidence, outputs, source_sha, otlp=False):
+def render_chart(commands, evidence, outputs, source_sha, kubernetes_version, otlp=False):
     source = REPO / "otelcollector/deploy/addon-chart/azure-monitor-metrics-addon"
     rendered = evidence / "chart-source"
     shutil.copytree(source, rendered)
@@ -1211,6 +1211,7 @@ def render_chart(commands, evidence, outputs, source_sha, otlp=False):
     }
     values = re.sub(r"\$\{(\w+)\}", lambda m: replacements[m[1]], values)
     values = yaml.safe_load(values)
+    values["global"]["commonGlobals"]["Versions"]["Kubernetes"] = kubernetes_version
     # CI truncates each tag separately, so ${IMAGE_TAG}-suffix may not exist.
     values["AzureMonitorMetrics"].update(
         ImageTagWin=os.environ["IMAGE_TAG_WINDOWS"],
@@ -2013,7 +2014,7 @@ def execute(args, scenario, variants, lifecycle, suites, commands):
         handoff = not host.reused
         enable_addon = not host.reused
         if (ampls and not host.reused) or (
-                not ampls and "http-proxy" in features and "custom-ca" not in features):
+                not ampls and "custom-ca" not in features):
             managed_enabled = bool(((state.get("azureMonitorProfile") or {}).get("metrics") or {}).get("enabled"))
             needs_token = not host.kube("get", "secret/aad-msi-auth-token", "-n", "kube-system",
                                        "--ignore-not-found", "-o", "name", private=True).strip()
@@ -2057,7 +2058,8 @@ def execute(args, scenario, variants, lifecycle, suites, commands):
                 (REPO / "otelcollector/test/test-cluster-yamls/configmaps/ama-metrics-settings-configmap.yaml")
                 .read_text(), lifecycle)
             host.kube("apply", "-f", "-", data=settings, private=True)
-        chart = render_chart(commands, args.evidence, outputs, source, otlp=enable_otlp)
+        chart = render_chart(commands, args.evidence, outputs, source, state["currentKubernetesVersion"],
+                             otlp=enable_otlp)
         commands.run(["helm", "upgrade", "--install", "ama-metrics", str(chart),
                       "--kubeconfig", str(host.kubeconfig), "--namespace", "kube-system",
                       "--wait", "--timeout", "20m"])
