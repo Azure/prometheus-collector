@@ -1,0 +1,11 @@
+using 'aks.bicep'
+import { linuxPools } from 'pools.bicep'
+
+param runName = readEnvironmentVariable('SCENARIO_RUN_NAME')
+param scenarioId = 'proxy'
+param location = readEnvironmentVariable('SCENARIO_LOCATION')
+param owner = readEnvironmentVariable('SCENARIO_OWNER')
+param nodePools = linuxPools
+param privateApi = true
+param proxyEnabled = true
+param proxyAdminSshPublicKey = readEnvironmentVariable('SCENARIO_PROXY_SSH_PUBLIC_KEY')

@@ -9,8 +9,11 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/version"
@@ -513,7 +516,7 @@ func CheckIfAllPodsScheduleOnNodes(clientset *kubernetes.Clientset, namespace, l
  * Check that pods with the specified namespace and label value are scheduled in all the Fips and ARM64 nodes. If a node has no schduled pod on it, return an error.
  * Also check that the containers are scheduled and running on those nodes.
  */
-func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset, namespace, labelKey string, labelValue string, nodeLabelKey string, nodeLabelValue string) error {
+func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset, namespace, labelKey string, labelValue string, nodeLabelKey string, nodeLabelValue string, nodeOS string) error {
 
 	// Get list of all nodes
 	nodes, err := clientset.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
@@ -523,7 +526,7 @@ func CheckIfAllPodsScheduleOnSpecificNodesLabels(clientset *kubernetes.Clientset
 	}
 
 	for _, node := range nodes.Items {
-		if value, ok := node.Labels[nodeLabelKey]; ok && value == nodeLabelValue {
+		if value, ok := node.Labels[nodeLabelKey]; ok && value == nodeLabelValue && node.Labels["kubernetes.io/os"] == nodeOS {
 
 			// Get list of pods scheduled on this node
 			pods, err := clientset.CoreV1().Pods(namespace).List(context.TODO(), metav1.ListOptions{
@@ -619,4 +622,129 @@ func GetRole(clientset *kubernetes.Clientset, namespace string, name string) (*r
  */
 func GetRoleBinding(clientset *kubernetes.Clientset, namespace string, name string) (*rbacv1.RoleBinding, error) {
 	return clientset.RbacV1().RoleBindings(namespace).Get(context.TODO(), name, metav1.GetOptions{})
+}
+
+var K8sClient *kubernetes.Clientset
+
+var Cfg *rest.Config
+
+var settledContainers = []struct {
+	key, label, container string
+	reloads               bool // restarts on every settings change
+	optional              bool // absent on clusters without that node pool or with the operator disabled
+}{
+	{"rsName", "ama-metrics", "prometheus-collector", true, false},
+	{"rsName", "ama-metrics-operator-targets", "config-reader", true, true},
+	{"rsName", "ama-metrics-operator-targets", "targetallocator", false, true},
+	// Windows collectors can reload after the ReplicaSet settles and kill a spec's exec.
+	{"dsName", "ama-metrics-win-node", "prometheus-collector", true, true},
+}
+
+// ValidateContainerSettled returns the running container ID once it is ready and has reloaded since the change.
+func ValidateContainerSettled(pod corev1.Pod, container string, since time.Time) (string, error) {
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name != container {
+			continue
+		}
+		if !status.Ready || status.State.Running == nil {
+			return "", fmt.Errorf("%s/%s is not ready and running", pod.Name, container)
+		}
+		if !since.IsZero() && status.State.Running.StartedAt.Time.Before(since.Truncate(time.Second)) {
+			return "", fmt.Errorf("%s/%s has not reloaded since the settings change at %s", pod.Name, container,
+				since.UTC().Format(time.RFC3339))
+		}
+		return status.ContainerID, nil
+	}
+	return "", fmt.Errorf("%s has no %s container status", pod.Name, container)
+}
+
+const operatorClientCerts = "/etc/operator-targets/client/certs"
+
+// PendingReload reports a liveness restart the product has already queued: a non-empty inotify output, or
+// operator client certs that config-reader rewrote but kubelet has not yet mounted.
+var PendingReload = func(pod corev1.Pod, container string, windows bool) error {
+	probe := func(name, container, namespace string, command []string) (string, string, error) {
+		return ExecCmd(K8sClient, Cfg, name, container, namespace, command)
+	}
+	if windows {
+		// The container reports Ready minutes before otelcollector serves the UI (no readinessProbe).
+		_, _, err := probe(pod.Name, container, pod.Namespace, []string{"powershell", "-Command",
+			`if ((Test-Path C:\filesystemwatcher.txt) -and (Get-Item C:\filesystemwatcher.txt).Length -gt 0) { exit 1 }; $null = curl http://localhost:9090/api/v1/scrape_pools -UseBasicParsing`})
+		return err
+	}
+	if _, _, err := probe(pod.Name, container, pod.Namespace, []string{"sh", "-c",
+		`for f in /opt/inotifyoutput*.txt; do if [ -s "$f" ]; then echo "$f"; exit 1; fi; done`}); err != nil {
+		return fmt.Errorf("%s/%s has a pending config-change restart: %v", pod.Name, container, err)
+	}
+	// Replicas serve :9090 only after the first target-allocator sync, and have no readinessProbe.
+	if container == "prometheus-collector" {
+		if _, _, err := probe(pod.Name, container, pod.Namespace, []string{"sh", "-c",
+			`curl -sf -o /dev/null http://localhost:9090/api/v1/scrape_pools`}); err != nil {
+			return fmt.Errorf("%s/%s is not serving scrape_pools yet: %v", pod.Name, container, err)
+		}
+	}
+	for _, c := range pod.Spec.Containers {
+		for _, mount := range c.VolumeMounts {
+			if c.Name != container || mount.MountPath != operatorClientCerts {
+				continue
+			}
+			secret, err := K8sClient.CoreV1().Secrets(pod.Namespace).Get(context.Background(),
+				"ama-metrics-operator-targets-client-tls-secret", metav1.GetOptions{})
+			// Only config-reader creates the secret; with the operator disabled there is nothing to rotate.
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			for key, value := range secret.Data {
+				mounted, _, err := probe(pod.Name, container, pod.Namespace,
+					[]string{"cat", operatorClientCerts + "/" + key})
+				if err != nil || mounted != string(value) {
+					return fmt.Errorf("%s/%s has not mounted the current operator client %s", pod.Name, container, key)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// WaitForReplicaSetSettled ignores the Windows DaemonSet, which parallel liveness specs restart on purpose.
+func WaitForReplicaSetSettled(since time.Time) { waitForSettled(since, "rsName") }
+
+// WaitForWindowsSettled covers only ama-metrics-win-node, the sole dsName entry in settledContainers.
+func WaitForWindowsSettled(since time.Time) { waitForSettled(since, "dsName") }
+
+func waitForSettled(since time.Time, key string) {
+	// Requiring unchanged container IDs across two polls catches a restart that starts between the checks.
+	var previous map[string]string
+	Eventually(func(g Gomega) {
+		current := map[string]string{}
+		defer func() { previous = current }()
+		for _, source := range settledContainers {
+			if key != "" && source.key != key {
+				continue
+			}
+			pods, err := GetPodsWithLabel(K8sClient, "kube-system", source.key, source.label)
+			if source.optional && err != nil && strings.HasPrefix(err.Error(), "no pods found") {
+				continue
+			}
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(pods).NotTo(BeEmpty(), "no %s pods", source.label)
+			reloadSince := time.Time{}
+			if source.reloads {
+				reloadSince = since
+			}
+			for _, pod := range pods {
+				id, err := ValidateContainerSettled(pod, source.container, reloadSince)
+				g.Expect(err).NotTo(HaveOccurred())
+				if source.reloads {
+					g.Expect(PendingReload(pod, source.container, source.label == "ama-metrics-win-node")).To(Succeed())
+				}
+				current[pod.Name+"/"+source.container] = id
+			}
+		}
+		g.Expect(current).To(Equal(previous), "container identities changed since the previous poll")
+	}, 21*time.Minute, 15*time.Second).Should(Succeed())
+	AddReportEntry("collectors-settled", time.Now().UTC().Format(time.RFC3339Nano))
 }
