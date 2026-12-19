@@ -98,7 +98,7 @@ Times are Pacific unless marked UTC. `python3 tools/release-train/conductor.py c
 | Friday evening and the weekend | The bump commit's build deploys to the dev clusters. The train runs the config tests (979) and the dev validation skill |
 | Mon 06:00 UTC (Sunday night) | **Release.** Queues 978 pinned to the candidate build, and pushes the release-notes branch. Asks for both 978 approvals: deploy to prod clusters, and `Push_Images`. Once MCR serves all four image tags, opens the release-notes PR and asks for its approval. That PR fills the `<TBD>` image tags and lists PRs that ship in this release but are missing from its notes |
 | Mon to Tue | 24-hour soak on the prod CI cluster, then the prod validation skill |
-| Tue, early afternoon | **Rollout.** Queues 1196 and drafts the SafeFly request, and submits it when `safefly.submit` is on in `config.json` (off until SafeFly confirms that the agent's identity can submit). The email asks you to approve the EV2 request, which starts the canary. A submitted request goes to SafeFly's reviewers; otherwise the email asks you to submit the draft |
+| Tue, early afternoon (never before 06:00) | **Rollout.** Queues 1196 and drafts the SafeFly request, and submits it when `safefly.submit` is on in `config.json` (off until SafeFly confirms that the agent's identity can submit). The email asks you to approve the EV2 request, which starts the canary. A submitted request goes to SafeFly's reviewers; otherwise the email asks you to submit the draft |
 | 5–9 days later | 1196's PROD stage finishes, and the sovereign-cloud stages ask for approval |
 | After 1196 | Queues Arc rollout 1205 |
 

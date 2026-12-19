@@ -162,6 +162,33 @@ class ResultTest(Base):
         self.assertEqual((again.verdict.status, again.verdict.problems),
                          ("NOT_READY", [f"the outputs of skill request {RID} were already used"]))
 
+    def test_a_result_handed_in_at_or_after_the_deadline_is_not_used(self):
+        cases = (("at the deadline", dict(attempts=1, deadline=iso(NOW))),
+                 ("live claim, past the deadline", dict(status="claimed", attempts=1,
+                                                        claim=claim(1, NOW + timedelta(minutes=30)),
+                                                        deadline=iso(NOW - timedelta(minutes=1)))))
+        for name, fields in cases:
+            with self.subTest(name):
+                st = bump_state(**fields)
+                directory = self.prepare(st["requests"][RID], attempt=len(self.clones) + 1)
+                self.write(os.path.join(directory, "out"),
+                           {"verdict.json": verdict_json("bump", {"candidateTag": "7.7.0"})})
+                work = self.work(injected={RID: directory})
+                out = work.result(st, RID, "bump", {"candidateTag": "7.7.0"})
+                problem = f"deadline passed: the skill request wasn't completed by {fields['deadline']}"
+                self.assertEqual((out.verdict.status, out.verdict.problems, out.files, work.consumed),
+                                 ("NOT_READY", [problem], {}, {}))
+                self.assertEqual(st["requests"][RID]["status"], "expired")
+
+    def test_an_older_attempts_result_is_used_before_the_deadline_with_no_attempts_left(self):
+        st = bump_state(status="claimed", attempts=3, claim=claim(3, NOW - timedelta(seconds=1)))
+        directory = self.prepare(st["requests"][RID], attempt=1)
+        self.write(os.path.join(directory, "out"), {"verdict.json": verdict_json("bump", {"candidateTag": "7.7.0"})})
+        work = self.work(injected={RID: directory})
+        out = work.result(st, RID, "bump", {"candidateTag": "7.7.0"})
+        self.assertEqual((out.verdict.status, work.consumed, st["requests"][RID]["status"]),
+                         ("READY", {RID: "READY"}, "done"))
+
     def test_outputs_that_fail_their_checks_are_used_as_not_ready(self):
         cases = (
             ("echo", {"candidateTag": "7.6.0"}, None, "verdict candidateTag is '7.6.0', expected '7.7.0'"),

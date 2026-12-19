@@ -710,7 +710,7 @@ resource watchdog 'Microsoft.Logic/workflows@2019-05-01' = {
                     '''@concat('Run: ', string(coalesce(outputs('Parse_heartbeat')?['lastTick']?['run'], 'unknown')))'''
                     '''@concat('Command: ', string(coalesce(outputs('Parse_heartbeat')?['lastTick']?['command'], 'unknown')))'''
                     '''@concat('Status: ', string(coalesce(outputs('Parse_heartbeat')?['lastTick']?['status'], 'unknown')))'''
-                    '''@concat('Error classes: ', if(empty(join(coalesce(outputs('Parse_heartbeat')?['lastTick']?['errors'], createArray()), ', ')), 'none', join(coalesce(outputs('Parse_heartbeat')?['lastTick']?['errors'], createArray()), ', ')))'''
+                    '''@concat('Error classes: ', if(empty(join(coalesce(outputs('Parse_heartbeat')?['lastTick']?['errors'], json('[]')), ', ')), 'none', join(coalesce(outputs('Parse_heartbeat')?['lastTick']?['errors'], json('[]')), ', ')))'''
                     '''@concat('Last error: ', if(equals(outputs('Parse_heartbeat')?['lastError'], null), 'none', concat(string(coalesce(outputs('Parse_heartbeat')?['lastError']?['class'], 'unknown')), ' at ', string(coalesce(outputs('Parse_heartbeat')?['lastError']?['at'], 'unknown')))))'''
                     '''@concat('Stopped: ', if(equals(outputs('Parse_heartbeat')?['stopped'], true), 'yes', 'no'))'''
                   ]

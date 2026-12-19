@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import html
 import io
 import json
 import os
@@ -29,8 +30,9 @@ from release_train.ado import Ado
 from release_train.github import GitHub
 from release_train.machine import Train
 from release_train.net import HttpError
-from release_train.tz import iso
+from release_train.tz import iso, parse_iso
 from tests.fakes import OWNER, REPO, World
+from tests.test_agentwork import FAILED
 from tests.test_lease import BASE, OTHER, FakeClock, FakeRest
 from tests.test_machine import CY, START, Drive
 
@@ -689,6 +691,22 @@ class SkillRequestTest(unittest.TestCase):
         self.assertEqual((r.code, r.doc["status"], r.doc["request"]),
                          (0, "stopped", {"id": rid, "consumed": False, "outcome": None}))
         self.assertEqual(h.w.requests("bump")[0]["status"], "claimed")
+
+    def test_outputs_handed_in_at_the_deadline_expire_the_request_instead(self):
+        d, h, rec = at_the_bump(self)
+        rid = rec["id"]
+        directory = h.run("claim-skill", "--json").doc["request"]["dir"]
+        h.write_outputs(directory, h.w.skills.outputs("bump", rec["skill"], rec["inputs"]))
+        d.new_subjects()
+        h.w.at(parse_iso(rec["deadline"]))  # no tick expired the request first
+        r = h.run("skill-result", "--json", "--id", rid, "--dir", directory)
+        self.assertEqual((r.code, r.doc["status"], r.doc["errors"], r.doc["request"]),
+                         (0, "stale", [], {"id": rid, "consumed": False, "outcome": None}))
+        self.assertEqual((h.w.requests("bump")[0]["status"], h.patch_checks, d.phase()), ("expired", [], "BUMP_SKILL"))
+        problem = f"deadline passed: the skill request wasn't completed by {rec['deadline']}"
+        self.assertTrue(d.st()["bump"]["failed"].startswith("NOT_READY"))
+        self.assertEqual(d.new_subjects(), [FAILED])
+        self.assertIn(html.escape(problem), h.w.emails[-1]["htmlBody"])
 
     def test_a_request_in_an_issue_the_train_didnt_open_is_never_claimed(self):
         h = Harness(self)

@@ -41,6 +41,10 @@ class Calendar:
         self.cutoff_time = _hhmm(cfg["cutoff"]["timePT"])
         self.release_offset = int(cfg.get("releaseOffsetDays", -1))
         self.slot = _hhmm(cfg.get("queueSlotUTC", "06:00"))
+        canary = cfg.get("canary", {})
+        if not isinstance(canary, dict):
+            raise ValueError(f'canary must be an object like {{"timePT": "06:00"}}, not {canary!r}')
+        self.canary_time = _hhmm(canary.get("timePT", "06:00"))
         soak = cfg.get("soakHours", 24)
         if isinstance(soak, bool) or not isinstance(soak, int) or soak < 1:
             raise ValueError(f"soakHours must be a positive whole number of hours, not {soak!r}")
@@ -150,6 +154,14 @@ class Calendar:
         """978 is never queued before the cycle's release slot (Mon T-1 06:00 UTC)."""
         return max(cycle.release_target, self.hold(dev_ready))
 
+    def canary_start(self, cycle: Cycle) -> datetime:
+        """The cycle's canary day (a business day) at canary.timePT."""
+        return from_pacific(datetime.combine(cycle.canary_date, self.canary_time))
+
+    def canary_queue_at(self, cycle: Cycle, ready: datetime) -> datetime:
+        """1196 is never queued before the cycle's canary start; later readiness is held like 978's."""
+        return max(self.canary_start(cycle), self.hold(ready))
+
     def in_nightly_blackout(self, now: datetime) -> bool:
         if not self.blackout:
             return False
@@ -211,4 +223,4 @@ class Calendar:
                     queued = self.release_queue_at(cycle, max(dev_ready, now))
                 deployed = nxt(max(queued, now)) + p["deployAfterApproval"]
             ready = max(deployed + self.soak, now) + p["prodValidation"]
-        return pacific_date(nxt(self.hold(max(ready, now))))
+        return pacific_date(nxt(self.canary_queue_at(cycle, max(ready, now))))

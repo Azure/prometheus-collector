@@ -79,7 +79,7 @@ Each cycle targets an AKS canary on Tuesday T. Targets are 14 days apart, anchor
 | `RELEASE` | • Pushes the release-notes branch<br>• Approval emails for `Deploy_to_Prod_Clusters` and `Push_Images` | `Deploy_to_Prod_Clusters` succeeded |
 | `SOAK` | Waits 24 hours | The soak ends |
 | `VALIDATE_PROD` | Waits for 978 to finish pushing all images, then requests the prod validation skill | READY, or override. The cycle is now canary-ready |
-| `CANARY_HOLD` | • Holds weekends and holidays until the next business day 06:00 UTC<br>• Queues 1196 pinned to the candidate<br>• Drafts the SafeFly request, and submits it when `safefly.submit` is true<br>• Sends the rollout email | 1196 is queued |
+| `CANARY_HOLD` | • Holds until the cycle's canary day at `calendar.canary.timePT` (06:00 PT), and holds weekends and holidays until the next business day 06:00 UTC<br>• Queues 1196 pinned to the candidate<br>• Drafts the SafeFly request, and submits it when `safefly.submit` is true<br>• Sends the rollout email | 1196 is queued |
 | `ROLLOUT_AKS` | Approval emails and reminders for `PROD_Managed_SDP`, then for the six sovereign-cloud stages | 1196 succeeded |
 | `ROLLOUT_ARC` | Queues 1205 pinned to the candidate; approval emails and reminders | 1205 succeeded. The train posts a summary → `DONE` |
 
@@ -192,7 +192,7 @@ Runtimes:
 | `GATE` | Runs the final reminder, the freeze and the cutoff now |
 | `RELEASE_HOLD` | Skips the business-day hold for 978 |
 | `SOAK` | Skips the prod soak |
-| `CANARY_HOLD` | Skips the business-day hold for 1196 |
+| `CANARY_HOLD` | Skips the canary-day and business-day holds for 1196 |
 
 **JSON output.** With `--json`, a command prints one line of JSON and nothing else. Every command prints the same keys. A tick that hit one error looks like this:
 
@@ -218,7 +218,7 @@ Runtimes:
   - `failed`: `errors` isn't empty
   - `none`: `claim-skill` found nothing to claim
   - `claimed`: `claim-skill` claimed a request
-  - `stale`: `skill-result` found the request unknown, done or expired, or the tick didn't consume the result (for example, the cycle had moved on)
+  - `stale`: `skill-result` found the request unknown, done, expired or past its deadline, or the tick didn't consume the result (for example, the cycle had moved on)
 - `actions` counts the guarded writes by their first word; in a dry run, the writes it would make.
 - `errors[]`: `where` is a fixed engine location (a cycle and step, or a module), and `class` the exception's class. Never a message.
 - `run` is 12 random hex characters, new for every command. It names the run in the lease, claims, the heartbeat and the log file.
@@ -309,6 +309,7 @@ Hard stop: comment `/release stop <reason>`, then pause both tasks in the agent 
 | `calendar.anchorTarget`, `cadenceDays` | The grid of target canary Tuesdays. Changing the anchor leaves open cycles off the new grid |
 | `calendar.prep`, `finalReminder`, `cutoff` | Days before T, and a PT time of day |
 | `calendar.releaseOffsetDays`, `queueSlotUTC` | When 978 is queued (T-1), and the business-day slot after a weekend or holiday |
+| `calendar.canary.timePT` | The earliest PT time 1196 is queued on the cycle's canary day: the first business day on or after T and after 978's day (so Wednesday when a Monday holiday moves 978 to Tuesday) |
 | `calendar.soakHours` | The prod soak, in whole hours (the prod validation skill takes an integer) |
 | `calendar.nightlyBlackoutUTC` | The nightly test window (pipeline 1127); dev validation doesn't start inside it, and the dev skill gets it as `avoidWindowUtc` |
 | `calendar.reminders` | Approval reminder interval, minimum gap between reminders, weekdays (0 = Monday) and PT window |
@@ -353,7 +354,7 @@ What keeps a skill run in bounds:
 - The patch guardrail limits what a PR skill can change, and people review every PR.
 - Only the engine writes. Skills only read, and the hook blocks every GitHub request that could write, and `git push`.
 
-Expiry and retries: when a claim runs out, the request goes back to pending, and the next worker run claims it again, up to `agentwork.maxAttempts` (3) attempts. A request expires after its last attempt, or once its deadline passes (`agentwork.deadlineHours`: 8 hours, 12 for `memdsd`). The first valid result wins: `skill-result` accepts a result while the request is pending or claimed, whatever the attempt.
+Expiry and retries: when a claim runs out, the request goes back to pending, and the next worker run claims it again, up to `agentwork.maxAttempts` (3) attempts. A request expires after its last attempt, or once its deadline passes (`agentwork.deadlineHours`: 8 hours, 12 for `memdsd`). The first valid result wins: `skill-result` accepts a result while the request is pending or claimed and before its deadline, whatever the attempt. A result handed in at or after the deadline isn't used: `skill-result` reports `stale`, and the request expires with the usual failure email.
 
 The skills' `## Release-train worker mode` sections define the inputs and outputs:
 

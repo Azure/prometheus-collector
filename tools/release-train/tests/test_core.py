@@ -675,6 +675,17 @@ class ConfigTests(unittest.TestCase):
         del cfg["agentwork"], cfg["lease"]
         self.assertEqual(config.validate(cfg), ["missing config.lease", "missing config.agentwork"])
 
+    def test_a_bad_canary_time_is_a_calendar_error(self):
+        from release_train import config
+
+        for value in ("06:00", None, {"timePT": "6am"}, {"timePT": "24:00"}, {"timePT": 6}):
+            with self.subTest(canary=value):
+                cfg = load_cfg()
+                cfg["calendar"]["canary"] = value
+                errors = config.validate(cfg)
+                self.assertEqual(len(errors), 1, errors)
+                self.assertTrue(errors[0].startswith("calendar: "), errors)
+
 
 def comment(body, login="alice", issue=42, cid=1, user_type="User"):
     return {"id": cid, "body": body, "user": {"login": login, "type": user_type},

@@ -104,6 +104,22 @@ class CalendarTests(unittest.TestCase):
         memorial_day = tz.from_pacific(datetime(2027, 5, 31, 9, 0))
         self.assertEqual(self.cal.hold(memorial_day), utc(2027, 6, 1, 6, 0))
 
+    def test_1196_is_never_queued_before_the_canary_day(self):
+        c = self.cal.cycle(date(2027, 1, 12))
+        self.assertEqual(self.cal.canary_start(c), utc(2027, 1, 12, 14, 0))
+        self.assertEqual(self.cal.canary_queue_at(c, utc(2027, 1, 12, 7, 30)), utc(2027, 1, 12, 14, 0))
+        afternoon = tz.from_pacific(datetime(2027, 1, 12, 12, 30))
+        self.assertEqual(self.cal.canary_queue_at(c, afternoon), afternoon)
+        saturday = tz.from_pacific(datetime(2027, 1, 16, 14, 0))
+        self.assertEqual(self.cal.canary_queue_at(c, saturday), utc(2027, 1, 19, 6, 0))  # skips MLK day
+        memorial = self.cal.cycle(date(2027, 6, 1))  # 978 on Tue Jun 1, so the canary day is Wed Jun 2
+        late_tuesday = tz.from_pacific(datetime(2027, 6, 1, 23, 30))
+        self.assertEqual(self.cal.canary_queue_at(memorial, late_tuesday), utc(2027, 6, 2, 13, 0))
+        with open(CONFIG, encoding="utf-8") as fh:
+            cfg = json.load(fh)["calendar"]
+        noon = Calendar(dict(cfg, canary={"timePT": "12:00"}))
+        self.assertEqual(noon.canary_queue_at(c, utc(2027, 1, 12, 14, 0)), utc(2027, 1, 12, 20, 0))
+
     def test_reminder_window(self):
         self.assertTrue(self.cal.in_reminder_window(tz.from_pacific(datetime(2027, 1, 11, 7, 0))))
         self.assertFalse(self.cal.in_reminder_window(tz.from_pacific(datetime(2027, 1, 11, 6, 59))))
@@ -141,6 +157,8 @@ class CalendarTests(unittest.TestCase):
     def test_projected_canary(self):
         c = self.cal.cycle(date(2027, 1, 12))
         self.assertEqual(self.cal.project_canary(c.cutoff, c, {}), date(2027, 1, 12))
+        early = tz.from_pacific(datetime(2027, 1, 11, 15, 0))
+        self.assertEqual(self.cal.project_canary(early, c, {"prodReady": early}), date(2027, 1, 12))
         late_merge = tz.from_pacific(datetime(2027, 1, 11, 9, 0))
         self.assertEqual(self.cal.project_canary(late_merge, c, {"merged": late_merge}), date(2027, 1, 13))
         friday_ready = tz.from_pacific(datetime(2027, 1, 15, 14, 0))

@@ -71,7 +71,7 @@ def validate(cfg: dict) -> list[str]:
             errors.append("calendar.anchorTarget must be a Tuesday")
         for d in cfg["calendar"].get("holidays", []):
             date.fromisoformat(d)
-    except (KeyError, ValueError, TypeError) as exc:
+    except (AttributeError, KeyError, ValueError, TypeError) as exc:
         errors.append(f"calendar: {exc}")
     pipelines = cfg["ado"].get("pipelines", {})
     for key in ("build", "configTests", "release", "aksRollout", "arcRollout"):

@@ -44,6 +44,7 @@
     "cutoff": {"offsetDays": -4, "timePT": "13:00"},
     "releaseOffsetDays": -1,
     "queueSlotUTC": "06:00",
+    "canary": {"timePT": "06:00"},
     "soakHours": 24,
     "nightlyBlackoutUTC": {"start": "09:00", "end": "10:30"},
     "reminders": {

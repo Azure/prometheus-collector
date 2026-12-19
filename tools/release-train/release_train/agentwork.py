@@ -188,8 +188,6 @@ class AgentWork:
         if rec.get("kind") != kind:
             return self._failed(rid, f"skill request {rid} is for {rec.get('kind')!r}, not {kind!r}")
         status = rec.get("status")
-        if status in OPEN and rid in self.injected:
-            return self._consume(st, rid, rec, expected, required)
         if status == "expired":
             return self._failed(rid, self._expiry_reason(rec))
         if status == "done":
@@ -199,6 +197,9 @@ class AgentWork:
         deadline = _ts(rec.get("deadline"))
         if deadline is None or self.now >= deadline:
             return self._expire(st, rid, rec)
+        # Before the claim and attempt checks: a result from an older attempt still counts within the deadline.
+        if rid in self.injected:
+            return self._consume(st, rid, rec, expected, required)
         if status == "claimed":
             claim = rec.get("claim") or {}
             until = _ts(claim.get("until"))

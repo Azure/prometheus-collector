@@ -63,7 +63,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced or rolled back (including an old image coming back or no candidate image running), or the final re-check returns no image samples or none from the last 15 minutes. |
 | `pod-status` | 6 | At `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 6 | AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
-| `container-logs` | 7 | ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. |
+| `container-logs` | 7 | ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. The signature query keeps at most 3,000 rows: fatal first, then B, then C newest first. If it hits that limit, a fatal or new-in-the-last-hour signature still fails, and otherwise the check is skipped. |
 | `probes` | 7 | Liveness and readiness probe counts in the chart templates are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` probe failures in C and B come from KubeEvents `Count` increases: each update of an event (a new `LastSeen`) adds its increase over the event's previous update, looked up over 28 days; an update with no earlier one adds its full `Count` if the event started in the last 27 days, otherwise 1. Updates and minutes inside the avoid window count toward neither the failures nor the hourly rates. None in C pass; all within 10 minutes after a container start, or an hourly rate no higher than B's, warn; otherwise fail. The check is skipped if the event query hits its 50,000-row limit. |
 | `config-sources` | 8 | Every scrape job at `start − 5m` still exists at `evalAt − 5m`; no `up` series has an unresolved `$`, `NODE_NAME` or `NODE_IP` in `instance`. |
 | `replicaset-config` | 8 | Every non-node job at `tC`, including jobs new since `tB`: no target newly down (every `up` sample 0 for 30 minutes), compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB` (any down target in a new job), fails; the same targets still down warn. Jobs present at both times: no unexplained scrape interval change; target count changes are noted. |
@@ -611,15 +611,16 @@ let base = ContainerLogV2
 | extend fatal = msg matches regex @"(?i)(panic|fatal error|sigsegv|\boom|goroutine \d+ \[running\])",
          err = msg matches regex @"(?i)(\berror\b|err=|failed|exception|unable|cannot|denied|refused|timeout)";
 union
-(base | summarize n = count() by period | extend kind = "total"),
+(base | summarize n = count() by period | extend ['kind'] = "total"),
 (base | where fatal or err
  | extend sig = replace_regex(msg, @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", "GUID")
  | extend sig = replace_regex(sig, @"\d{1,3}(\.\d{1,3}){3}", "IP")
  | extend sig = replace_regex(sig, @"[A-Za-z0-9+/_=-]{32,}", "TOKEN")
  | extend sig = replace_regex(sig, @"[0-9a-fA-F]{8,}", "HEX")
  | extend sig = substring(replace_regex(sig, @"\d+", "N"), 0, 200)
- | summarize n = count(), first = min(TimeGenerated), last = max(TimeGenerated), fatal = max(toint(fatal)) by period, ContainerName, PodName, sig
- | extend kind = "sig" | take 3000)'''
+ | summarize n = count(), ['first'] = min(TimeGenerated), ['last'] = max(TimeGenerated), fatal = max(toint(fatal)) by period, ContainerName, PodName, sig
+ // at the 3000-row limit keep the fatal rows, then all of B (so the C rows kept are classified correctly), then the newest C rows
+ | extend ['kind'] = "sig" | order by fatal desc, period asc, ['last'] desc | take 3000)'''
     q = q.replace('S_ISO', iso(START)).replace('CP_ISO', iso(CP)).replace('RES_ID', CLUSTER_ID.lower()).replace('AVOID_PRED', av)
     with open(p('q-logs.kql'), 'w') as o: o.write(q)
     q = r'''let b0 = datetime(B0_ISO);
@@ -810,6 +811,7 @@ def a_logs():
     if rs is None: return rec(n, 'skipped', f"ContainerLogV2 query failed: {why('logs')}", fix=nofix('la', why('logs')))
     tot = {x.get('period'): x.get('n') or 0 for x in rs if x.get('kind') == 'total'}
     if not tot.get('C'): return rec(n, 'skipped', f'no ama-metrics rows in ContainerLogV2 from {iso(CP)} to {iso(EVAL)}', fix=nofix('la', 'no usable data'))
+    cap = sum(x.get('kind') == 'sig' for x in rs) >= 3000
     inb = {(x.get('ContainerName'), x.get('sig')) for x in rs if x.get('kind') == 'sig' and x.get('period') == 'B'}
     cs = {}
     for x in rs:
@@ -825,7 +827,9 @@ def a_logs():
     d = (f"C {iso(CP)}..{iso(EVAL)}: {tot['C']} rows, {len(cs)} error signatures, {known} also in B ({tot.get('B', 0)} rows from {iso(B0)} on {BTAG})" + ('' if tot.get('B') else '; no baseline logs, so new non-fatal errors only warn')
          + (f"; fatal: {' | '.join(fatal)}" if fatal else '') + (f"; new in the last hour: {' | '.join(fail)}" if fail else '')
          + (f"; new: {' | '.join(warn)}" if warn else ''))
+    if cap: d = 'the signature query hit its 3000-row limit; ' + d
     if fatal or fail: return rec(n, 'fail', d, fix='Fix the new ama-metrics errors (see details and ContainerLogV2), then comment /release retry')
+    if cap: return rec(n, 'skipped', d, fix='Look at the ama-metrics errors in ContainerLogV2 (3000 or more error signatures since B started), fix them, then comment /release retry')
     rec(n, 'warn' if warn else 'pass', d)
 
 

@@ -1364,8 +1364,8 @@ class CycleRunner:
         return self.cal.release_queue_at(self.cyc, max(ready, self.now))
 
     def canary_queue_at(self) -> datetime:
-        """When 1196 may be queued: like release_queue_at, without the cycle's release slot."""
-        return self.cal.hold(max(parse_iso(self.st.get("canaryReadyAt")) or self.now, self.now))
+        """When 1196 may be queued: not before the cycle's canary start, and held from this tick like 978."""
+        return self.cal.canary_queue_at(self.cyc, max(parse_iso(self.st.get("canaryReadyAt")) or self.now, self.now))
 
     def h_release_hold(self) -> bool:
         rel = self.st.get("release") or {}
@@ -1484,7 +1484,8 @@ class CycleRunner:
             return self.goto("ROLLOUT_AKS", f"following AKS rollout run {aks['runId']}")
         at = self.canary_queue_at()
         if self.now < at and not self.forced("CANARY_HOLD"):
-            return self.note(f"the AKS rollout is queued at {fmt_pt(at)} (next business day)")
+            why = "the cycle's canary day" if at == self.cal.canary_start(self.cyc) else "next business day"
+            return self.note(f"the AKS rollout is queued at {fmt_pt(at)} ({why})")
         slot = self._queue_rollout("aks", "aksRollout")
         if not slot:
             return False

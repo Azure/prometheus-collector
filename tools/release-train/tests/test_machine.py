@@ -218,15 +218,16 @@ class Drive:
         self.tick()
         return self
 
-    def prod_validated(self) -> "Drive":
-        """978 completes; after the soak (Tue 16:30 UTC) the prod validation runs and passes."""
+    def prod_validated(self, at=(2027, 1, 12, 16, 30)) -> "Drive":
+        """978 completes; after the soak (Tue 16:30 UTC unless `at` says otherwise) the prod validation runs and
+        passes."""
         w = self.w
         tl = Timeline()
         tl.stage("Deploy_to_Prod_Clusters", start=w.now - timedelta(hours=1), finish=w.now - timedelta(minutes=35))
         tl.stage("Push_Images", start=w.now - timedelta(hours=1), finish=w.now)
         w.ado.set_timeline(self.rel["id"], tl)
         w.ado.complete(self.rel["id"])
-        self.at(2027, 1, 12, 16, 30)
+        self.at(*at)
         self.test.assertEqual(self.tick().get("phase"), "VALIDATE_PROD")
         self.later(minutes=15)
         self.tick()
@@ -1028,6 +1029,22 @@ class CycleTest(unittest.TestCase):
         d.at(2027, 1, 19, 6, 0)
         self.assertEqual(d.tick().get("phase"), "ROLLOUT_AKS")
         self.assertEqual(len(w.ado.runs(1196)), 2)
+
+    def test_a_cycle_ready_before_its_canary_day_queues_1196_that_morning(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
+        d.images_published().prod_validated(at=(2027, 1, 12, 7, 0))  # Mon 23:00 PST, just after the soak
+        w = d.w
+        d.later(minutes=15)
+        st = d.tick()  # 07:30 UTC: the prod verdict is READY
+        self.assertEqual((st["phase"], w.ado.runs(1196)), ("CANARY_HOLD", []))
+        self.assertIn("the AKS rollout is queued at Tue Jan 12 2027 06:00 PST (14:00 UTC) (the cycle's canary day)",
+                      st["phaseNote"])
+        d.at(2027, 1, 12, 13, 45)
+        d.tick()
+        self.assertEqual(w.ado.runs(1196), [])
+        d.at(2027, 1, 12, 14, 0)
+        self.assertEqual(d.tick().get("phase"), "ROLLOUT_AKS")
+        self.assertEqual(len(w.ado.runs(1196)), 1)
 
     def test_a_config_test_waiver_reaches_both_validation_skills(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate(config_result="failed")
