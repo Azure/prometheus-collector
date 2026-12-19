@@ -29,7 +29,7 @@ Upgrade the Geneva agents that ama-metrics ships, and open a PR like [#1832](htt
 
 `internal/docs/UpgradeDependencies.md` describes the sources and the re-host steps. The final Linux images (`otelcollector/build/linux/Dockerfile` and `otelcollector/build/linux/ccp/Dockerfile`) are distroless. The builder stage installs the RPMs; the final stage copies the ME and mdsd binaries, `/opt`, and the system libraries they load with `COPY --from=builder`, without RPM metadata. So:
 
-- A new `DT_NEEDED` library that isn't copied, or already in the distroless base, stops ME or mdsd from starting. For example, mdsd 1.46.1 added `libutil.so.1`, which #1832 added to the mdsd library `COPY` line.
+- A new `DT_NEEDED` library that isn't copied, or already in the distroless base, stops ME or mdsd from starting, and so does a library that a newly copied library needs. For example, mdsd 1.46.1 added `libutil.so.1`, which #1832 added to the mdsd library `COPY` line.
 - Trivy's scan of the final image can't see these packages, so it doesn't report the zlib, OpenSSL, libcurl, libxml2 and .NET runtime copies embedded in them. This skill computes that CVE delta from the package contents.
 
 Pins change only through `bump_pins` in `tools/release-train/release_train/memdsd.py`, which the release train engine also uses. A hand upgrade and a release-train upgrade edit the same lines the same way.
@@ -221,7 +221,7 @@ chk inputs "$st" "${BAD:+${BAD# } }$(msgs "$WORK/inputs.txt")" "https://github.c
 echo "inputs: $st $BAD"; cat "$WORK/inputs.txt"
 ```
 
-**3. Linux packages and shared libraries (Phase 5).** For each Linux target and architecture, this downloads the old and new RPMs from PMC, checks their SHA-256 against the repository metadata, and extracts them. `mm dt` compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images, and adds a missing library's builder path to the component's `COPY --from=builder` line in both Dockerfiles. Phase 5 explains each `dt.txt` result.
+**3. Linux packages and shared libraries (Phase 5).** For each Linux target and architecture, this downloads the old and new RPMs from PMC, checks their SHA-256 against the repository metadata, and extracts them. `mm dt` compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images, and adds a missing library's builder path to the component's `COPY --from=builder` line in both Dockerfiles. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries it needs are checked and added the same way. Phase 5 explains each `dt.txt` result.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && cd "$WT"
@@ -241,7 +241,7 @@ done
 if [ -s "$WORK/pmc.txt" ]; then
   chk pmc-packages "$(worst "$WORK/pmc.txt")" "$(msgs "$WORK/pmc.txt")" "https://packages.microsoft.com/azurelinux/3.0/prod/ms-non-oss/"
   chk dt-needed "$(worst "$WORK/dt.txt")" "$(msgs "$WORK/dt.txt")"
-  grep -q 'not extracted' "$WORK/pmc.txt" && unblock "Make zstd, bsdtar or libzstd.so.1 available in the release-train agent's terminal (pmc-packages names the package that wasn't extracted), then comment /release retry on the tracking issue"
+  grep -q 'not extracted' "$WORK/pmc.txt" "$WORK/dt.txt" && unblock "Make zstd, bsdtar or libzstd.so.1 available in the release-train agent's terminal (pmc-packages or dt-needed names the package that wasn't extracted), then comment /release retry on the tracking issue"
 else chk pmc-packages skipped "no Linux target"; chk dt-needed skipped "no Linux target"; echo "pmc-packages and dt-needed: skipped, no Linux target"; fi
 cat "$WORK/pmc.txt" "$WORK/dt.txt"; git diff --stat -- $DFS
 ```
@@ -411,7 +411,7 @@ ls -l "$OUT"
 |--------|------|-------------|-------------|----------------|
 | `inputs` | 2 | An input or pin problem, the repository isn't at `baseSha`, `baseSha` isn't on `main`, or the worktree or `mm.py` can't be set up | — | — |
 | `pmc-packages` | 3 | A target isn't on PMC for both architectures, or fails the SHA-256 check | The old package is gone from PMC, or a package couldn't be extracted | No Linux target |
-| `dt-needed` | 3 | A new library or symbol version has no provider in the Azure Linux 3.0 base repo, or no Dockerfile line to add it to | A `COPY` source was added, or there was no old package to compare with | A new package wasn't extracted, a shipped ELF file couldn't be parsed, or no Linux target |
+| `dt-needed` | 3 | A new library or symbol version, including one that a copied library needs, has no provider in the Azure Linux 3.0 base repo, or no Dockerfile line to add it to | A `COPY` source was added, or there was no old package to compare with | A new package wasn't extracted, a shipped ELF file couldn't be parsed, a new library the images get couldn't be found, downloaded, extracted or parsed, or has no provider to inspect, or no Linux target |
 | `windows-assets` | 4 | The feed package's SHA-256, nuspec id or version doesn't match; a file `setup.ps1` uses is missing; or the release isn't published, lacks the asset, or has another digest | The release isn't marked as a prerelease, its notes lack the SHA-256, or the version on main couldn't be compared | The feed or GitHub couldn't be read, GitHub reports no asset digest, or no Windows target |
 | `embedded-libs` | 5 | A library is downgraded to a version with more CVEs | A newly open CVE, or a downgrade | A CVE source couldn't be read, or nothing was extracted |
 | `release-notes` | 6 | A note changes a flag, config key, mode or launch path ama-metrics uses, in a way that breaks it | ME's or MA's internal notes weren't read, no AMA release covers the new mdsd yet, a `keys.txt` finding, or a possible CPU or memory change | The AMA notes couldn't be read while `mdsd` is a target |
@@ -625,7 +625,7 @@ git diff --stat
 
 ## Phase 5: Check New Shared Libraries (DT_NEEDED)
 
-For each Linux target and architecture, download the old and new RPMs from PMC, check their SHA-256 against the repository metadata, and extract them. `mm dt` then compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images:
+For each Linux target and architecture, download the old and new RPMs from PMC, check their SHA-256 against the repository metadata, and extract them. `mm dt` then compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries and symbol versions it needs are checked and added the same way, until nothing new is needed:
 
 ```bash
 . "$(git rev-parse --path-format=absolute --git-common-dir)/.rt-memdsd.sh" && cd "$WT"
@@ -643,7 +643,7 @@ done
 if [ -s "$WORK/pmc.txt" ]; then
   chk pmc-packages "$(worst "$WORK/pmc.txt")" "$(msgs "$WORK/pmc.txt")" "https://packages.microsoft.com/azurelinux/3.0/prod/ms-non-oss/"
   chk dt-needed "$(worst "$WORK/dt.txt")" "$(msgs "$WORK/dt.txt")"
-  grep -q 'not extracted' "$WORK/pmc.txt" && echo "Install zstd, bsdtar (libarchive-tools) or libzstd, then run this phase again"
+  grep -q 'not extracted' "$WORK/pmc.txt" "$WORK/dt.txt" && echo "Install zstd, bsdtar (libarchive-tools) or libzstd, then run this phase again"
 else chk pmc-packages skipped "no Linux target"; chk dt-needed skipped "no Linux target"; fi
 cat "$WORK/pmc.txt" "$WORK/dt.txt"; git diff --stat -- $DFS
 ```
@@ -651,10 +651,12 @@ cat "$WORK/pmc.txt" "$WORK/dt.txt"; git diff --stat -- $DFS
 How to read `dt.txt`:
 
 - `pass`: no new external library or symbol version, or each new one is already copied or comes from the distroless base. The base provides the dynamic loader, `libssl.so.3` and `libcrypto.so.3`; never copy those (copying OpenSSL would bypass the base image's FIPS setup).
+- The line of each new library the images get ends with what that library needs: `it needs no other library`, `the N libraries it needs are available` (from the base, the package or a `COPY` line), or `it also needs X, Y`. Each library in that last list then gets its own line, `(needed by <library>)`, and is added and checked the same way.
 - `warn` "added COPY": `mm dt` inserted the library's builder path into the final-stage `COPY --from=builder` line for that component in both Dockerfiles: the line with `libcpprest` for ME, and the line with `/usr/sbin/../lib/` for mdsd. `tdnf` installs the RPM's dependencies in the builder stage, so the file exists there. Review the `git diff`, and keep the change.
 - `fail`: nothing in the Azure Linux 3.0 base repository provides the library or symbol version, or the marker line is missing. Don't upgrade that component (see Failure Handling).
 - `skipped` "could not parse": `mm dt` couldn't read that ELF file, so its libraries and symbol versions weren't checked and `dt-needed` is `skipped`. Check the file with `readelf -d`, then run this phase again.
-- The aarch64 pass usually reports libraries the x86_64 pass already added as "already copied".
+- `skipped` "couldn't inspect": `mm dt` couldn't find, download, extract or parse a new library the images get, or no Azure Linux 3.0 base package provides it, so the libraries it needs weren't checked and `dt-needed` is `skipped`. The reason is in parentheses. Provider RPMs and their extracted files are in `$WORK/deps`; check the library there with `readelf -d`, then run this phase again.
+- The aarch64 pass usually reports libraries the x86_64 pass already added as "already copied", and checks what their aarch64 builds need.
 
 ## Phase 6: Check the Windows Packages
 
@@ -917,14 +919,14 @@ Phase 1, and step 2 of [Release-train worker mode](#release-train-worker-mode), 
   provides [--repo R] ARCH CAP...         newest package providing each capability: CAP NAME VER-REL URL SHA256, or CAP -
   rpmx RPM DEST                           extract an RPM payload (gzip, xz or zstd)
   elf FILE...                             JSON per file: DT_NEEDED, RUNPATH and versioned symbol requirements
-  dt COMPONENT ARCH OLD_ROOT|- NEW_ROOT DOCKERFILE...   new shared-library needs; adds missing COPY sources in place
+  dt COMPONENT ARCH OLD_ROOT|- NEW_ROOT DOCKERFILE...   new shared-library needs, also of the libraries it copies; adds missing COPY sources in place
   libs SIDE PKG ARCH DIR|ZIP              TSV of embedded library versions: SIDE PKG ARCH FILE LIB VERSION
   emb TSV OUT_MD                          embedded-library and CVE delta table; prints "pass|warn|skipped|fail<TAB>reasons"
   nuspec PKG | has PKG ENTRY... | fv OLD_PKG NEW_PKG   Windows package id/version, required entries, DLL/EXE FileVersion diff
   keys OLD|- NEW CONFIG...                ME config keys found in OLD binaries (dir or package) but not in NEW
   notes DOC linux|me OLD NEW              AMA release-note sections for versions in (OLD, NEW]
 """
-import fnmatch, gzip, json, lzma, os, posixpath, re, shutil, struct, subprocess, sys, time, urllib.request, zipfile
+import fnmatch, gzip, hashlib, json, lzma, os, posixpath, re, shutil, struct, subprocess, sys, time, urllib.request, zipfile
 import xml.etree.ElementTree as ET
 
 CACHE = os.environ.get("MM_CACHE") or os.path.dirname(os.path.abspath(__file__))
@@ -1222,7 +1224,8 @@ def copy_sources(dockerfiles):
 
 def ext_needs(root, srcs):
     """DT_NEEDED / versioned-symbol needs of the package's ELF files that reach the final image, which no other
-    shipped file of the package satisfies. Also returns where the package itself has each file name."""
+    shipped file of the package satisfies. Also returns where the package itself has each file name, and the names
+    of the files it ships."""
     files, libs, vers, errors = {}, {}, {}, []
     for r, _, fs in os.walk(root):
         for f in fs:
@@ -1249,7 +1252,7 @@ def ext_needs(root, srcs):
         for v in info["verneed"]:
             if v.split("(")[0] not in names:
                 vers.setdefault(v, []).append(rel)
-    return libs, vers, errors, where
+    return libs, vers, errors, where, names
 
 
 def covered(path, lib):
@@ -1270,36 +1273,145 @@ def add_copy(path, marker, src):
     return False
 
 
+def in_root(root, rel, hops=40):
+    """Host path of REL in an extracted package, following symlinks as if ROOT were `/` (rpmx keeps link targets as
+    they are, so they can be absolute); None if REL isn't a regular file there, or its links loop."""
+    parts, done = [p for p in rel.split("/") if p not in ("", ".")], []
+    while parts:
+        part = parts.pop(0)
+        if part == "..":
+            done = done[:-1]
+        elif os.path.islink(os.path.join(root, *done, part)):
+            hops -= 1
+            target = os.readlink(os.path.join(root, *done, part))
+            if hops < 0:
+                return None
+            parts = [p for p in target.split("/") if p not in ("", ".")] + parts
+            done = [] if target.startswith("/") else done
+        else:
+            done.append(part)
+    path = os.path.join(root, *done)
+    return path if done and os.path.isfile(path) else None
+
+
+def fetch_rpm(info, arch):
+    """Download a package that `providers` found (SHA-256 checked against the repository metadata) and extract it once,
+    to $MM_CACHE/deps/NAME-VERSION-ARCH. Returns that directory."""
+    name, verrel, url, sha = info[:4]
+    deps, rpm = os.path.join(CACHE, "deps"), posixpath.basename(url)
+    dest, path = os.path.join(deps, f"{name}-{verrel}-{arch}"), os.path.join(deps, rpm)
+    if os.path.isdir(dest):
+        return dest
+    if sha == "-":
+        raise ValueError(f"the repository metadata has no SHA-256 for {rpm}")
+    os.makedirs(deps, exist_ok=True)
+    if not os.path.isfile(path) or hashlib.sha256(open(path, "rb").read()).hexdigest() != sha:
+        data = get(url)
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise ValueError(f"{rpm} doesn't match the SHA-256 in the repository metadata")
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path)
+    tmp = dest + ".tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    try:
+        cmd_rpmx([path, tmp])
+    except (Exception, SystemExit) as e:  # die() raises SystemExit; fall back to bsdtar, like the shell helper
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        if not shutil.which("bsdtar") or subprocess.run(["bsdtar", "-xf", path, "-C", tmp], capture_output=True).returncode:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise ValueError(f"{rpm} not extracted ({e})")
+    os.replace(tmp, dest)
+    return dest
+
+
+def lib_path(root, lib):
+    """The file that a library name resolves to in an extracted package, from the shortest path with that name."""
+    rels = sorted(("/" + os.path.relpath(os.path.join(r, f), root).replace(os.sep, "/") for r, _, fs in os.walk(root)
+                   for f in fs if f == lib), key=lambda rel: (rel.count("/"), rel))
+    return next(filter(None, (in_root(root, rel) for rel in rels)), None)
+
+
 def cmd_dt(args):
     comp, arch, old_root, new_root, dockerfiles = args[0], args[1], args[2], args[3], args[4:]
     marker, srcdir = DT[comp]
     srcs = copy_sources(dockerfiles)
-    new_libs, new_vers, errors, where = ext_needs(new_root, srcs)
-    old_libs, old_vers, _, _ = ext_needs(old_root, srcs) if old_root != "-" else ({}, {}, [], {})
+    new_libs, new_vers, errors, where, names = ext_needs(new_root, srcs)
+    old_libs, old_vers, _, _, _ = ext_needs(old_root, srcs) if old_root != "-" else ({}, {}, [], {}, set())
     added = sorted(set(new_libs) - set(old_libs))
-    vers = sorted(v for v in set(new_vers) - set(old_vers) if v.split("(")[0] not in where)
-    todo = {lib: [df for df in dockerfiles if not covered(df, lib)] for lib in added if not FROM_BASE.match(lib)}
-    caps = [f"{lib}()(64bit)" for lib, missing in todo.items() if missing and lib not in where] + vers
-    prov = providers("base", arch, caps) if caps else {}
+    vneed = {v: new_vers[v][:2] for v in set(new_vers) - set(old_vers) if v.split("(")[0] not in where}
     out = [("skipped", f"{comp} {arch}: could not parse {e}, so its library needs weren't checked") for e in errors]
-    for lib in added:
-        who = f"{lib} (needed by {', '.join(new_libs[lib][:3])})"
-        if lib not in todo:
-            out.append(("pass", f"{comp} {arch}: new {who} comes from the distroless base image"))
-        elif not todo[lib]:
-            out.append(("pass", f"{comp} {arch}: new {who} is already copied into the final image"))
-        else:
-            src = where.get(lib) or srcdir + lib
+
+    def has(df, lib):  # the image has it without a new COPY source
+        return bool(FROM_BASE.match(lib)) or lib in names or lib in old_libs or covered(df, lib)
+
+    def lib_file(lib, p):
+        path = in_root(new_root, where[lib]) if lib in where else lib_path(fetch_rpm(p, arch), lib)
+        if not path:
+            raise ValueError(f"not found in {'the package' if lib in where else ' '.join(p[:2])}")
+        return path
+
+    # Round 1 takes the package's new libraries. Each new library that reaches an image is parsed, and the libraries
+    # it needs that the image lacks make the next round. One provider lookup per round, for libraries and symbol versions.
+    items, seen, prov, looked = {lib: (dockerfiles, new_libs[lib][:3]) for lib in added}, set(), {}, set()
+    seen.update((lib, df) for lib in added for df in dockerfiles)
+    while items or set(vneed) - looked:
+        missing = {lib: [df for df in dfs if not covered(df, lib)] for lib, (dfs, _) in items.items() if not FROM_BASE.match(lib)}
+        caps = [c for c in [f"{lib}()(64bit)" for lib in missing if lib not in where] + sorted(vneed) if c not in looked]
+        if caps:
+            prov.update(providers("base", arch, caps))
+            looked.update(caps)
+        rows, nxt = [], {}
+        for lib in sorted(items):
+            dfs, by = items[lib]
+            who = f"{lib} (needed by {', '.join(by[:3])})"
             p = ["the package itself"] if lib in where else prov.get(f"{lib}()(64bit)")
-            done = [df for df in todo[lib] if add_copy(df, marker, src)]
-            out.append(("warn" if p and done == todo[lib] else "fail",
-                        f"{comp} {arch}: new {who}; provider {' '.join(p[:2]) if p else 'NOT FOUND in azurelinux 3.0 base'}; "
-                        f"added COPY {src} to {', '.join(done) or 'no Dockerfile (marker line not found)'}"))
+            if lib not in missing:
+                rows.append(("pass", f"{comp} {arch}: new {who} comes from the distroless base image", lib, None, []))
+            elif not missing[lib]:
+                rows.append(("pass", f"{comp} {arch}: new {who} is already copied into the final image", lib, p, dfs))
+            else:
+                src = where.get(lib) or srcdir + lib
+                done = [df for df in missing[lib] if add_copy(df, marker, src)]
+                rows.append(("warn" if p and done == missing[lib] else "fail",
+                             f"{comp} {arch}: new {who}; provider {' '.join(p[:2]) if p else 'NOT FOUND in azurelinux 3.0 base'}; "
+                             f"added COPY {src} to {', '.join(done) or 'no Dockerfile (marker line not found)'}",
+                             lib, p, [df for df in dfs if df not in missing[lib] or df in done]))
+        for level, msg, lib, p, present in rows:  # after all of this round's COPY edits
+            why = "no provider in azurelinux 3.0 base" if present and not p and level != "fail" else None
+            if present and p:
+                try:
+                    info = elf_info(lib_file(lib, p))
+                except (Exception, SystemExit) as e:
+                    why = str(e) or type(e).__name__
+                else:
+                    needs = [d for d in dict.fromkeys(info["needed"]) if d != lib]
+                    short = [d for d in needs if not all(has(df, d) for df in present)]
+                    for d in short:
+                        dfs = [df for df in present if not has(df, d) and (d, df) not in seen]
+                        seen.update((d, df) for df in dfs)
+                        if dfs or d in nxt:
+                            nxt.setdefault(d, ([], []))[0].extend(dfs)
+                            nxt[d][1].append(lib)
+                    for v in info["verneed"]:
+                        if v.split("(")[0] not in where and v not in old_vers:
+                            vneed.setdefault(v, [])
+                            if lib not in vneed[v]:
+                                vneed[v].append(lib)
+                    msg += (f"; it also needs {', '.join(short)}" if short else "; it needs no other library" if not needs
+                            else "; the library it needs is available" if len(needs) == 1
+                            else f"; the {len(needs)} libraries it needs are available")
+            out.append((level, msg))
+            if why:
+                out.append(("skipped", f"{comp} {arch}: couldn't inspect {lib} ({why}), so the libraries it needs weren't checked"))
+        items = nxt
+    vers = sorted(vneed)
     ok = sorted({" ".join(prov[v][:2]) for v in vers if v in prov})
     if ok:
         out.append(("pass", f"{comp} {arch}: {sum(v in prov for v in vers)} new symbol versions, provided by {', '.join(ok)}"))
     for v in (v for v in vers if v not in prov):
-        out.append(("fail", f"{comp} {arch}: new symbol version {v} (needed by {', '.join(new_vers[v][:2])}) "
+        out.append(("fail", f"{comp} {arch}: new symbol version {v} (needed by {', '.join(vneed[v][:2])}) "
                             "is provided by NOTHING in azurelinux 3.0 base"))
     if not added and not vers and not errors:
         out.append(("pass", f"{comp} {arch}: no new external DT_NEEDED or symbol versions ({len(new_libs)} external libraries)"))

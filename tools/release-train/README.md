@@ -32,8 +32,9 @@ A tick:
 1. Runs the GitHub preflight, then takes the lease.
 2. Loads the control and tracking issues.
 3. Looks for release-pipeline runs queued outside the train. It reads each pipeline's runs queued since the train went live (at most the last 21 days), and every run still in progress, whenever it was queued:
-   - A 978 run the train didn't queue pauses the train. That includes a run queued before the train went live, if it's still in progress.
-   - A 1196 or 1205 run pinned to a cycle's candidate is adopted.
+   - A run pinned to an open cycle's candidate is adopted once the cycle has reached the step that would queue it: 978 after dev validation, 1196 and 1205 after prod validation. Found earlier, it's held: the train pauses, and once it's resumed, the cycle follows the run from that step instead of queueing its own, unless the run was cancelled or failed by then. `/release retarget` is refused while a held run is in progress, and once the release pipeline runs for the candidate.
+   - Any other 978 run pauses the train, unless it already failed or was cancelled. That includes a run queued before the train went live, if it's still in progress.
+   - Other 1196 and 1205 runs are only noted.
    - If the scan doesn't finish (a run list can't be read in full, a run's pinned build can't be read, or an adoption fails), no 978, 1196 or 1205 run is queued on that tick.
 4. Applies `/release` comment commands.
 5. Evaluates the stop state.
@@ -449,5 +450,5 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, mer
 - Going live mid-cycle needs `--force-step PREP`.
 - A cycle that starts right after a release can be `SKIPPED` as a no-op.
 - Issue events are read up to 10 pages per issue.
-- A pause record for a run queued outside the train is pruned after 30 days. After that, it no longer supersedes cycles.
+- A pause record for a run queued outside the train is pruned after 30 days. After that, it no longer supersedes cycles. A held run's record is kept while its cycle is open, so the cycle can still follow the run.
 - The train forgets a run 30 days after it last saw the run in progress, or after the run's cycle closed if that's later. A stage rerun of a forgotten 978 run counts as a run queued outside the train, so it pauses the train.

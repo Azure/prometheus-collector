@@ -55,6 +55,8 @@ FOREIGN_TEXT = {
     "noted": "not tracked by the train",
     "paused": "queued outside the train; it paused the train",
     "seen-while-stopped": "queued while the train was stopped",
+    "held": "queued for a cycle's release candidate before the cycle's checks passed; the cycle follows it once they "
+            "pass",
 }
 TRAIN_BY = "the release train"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -76,6 +78,11 @@ def _int(value) -> int:
 
 def _http_what(exc: HttpError) -> str:
     return f"HTTP {exc.status}" if exc.status else "a network error"
+
+
+def _ended_badly(b: dict) -> bool:
+    """A run that was cancelled or failed, or that is being cancelled."""
+    return b.get("status") == "cancelling" or (b.get("status") == "completed" and b.get("result") not in _OK)
 
 
 def _label_names(issue: dict | None) -> set:
@@ -213,6 +220,29 @@ class Train:
 
     def open_runners(self) -> list:
         return sorted((r for r in self.runners.values() if r.phase not in _TERMINAL), key=lambda r: r.cyc.id)
+
+    def held_runs(self, runner: CycleRunner, pipeline: str) -> list:
+        """[(key, record)] of the runs of `pipeline` that scan_foreign held: queued outside the train for `runner`'s
+        release candidate before the cycle got to the step that would queue them. Oldest first. A run the cycle
+        tracks by now is marked "adopted", and one that was cancelled or failed since is marked "noted"; neither is
+        returned. Reading a run's status can raise HttpError."""
+        build_id = _int((runner.st.get("candidate") or {}).get("buildId"))
+        if not build_id:
+            return []
+        pid, tracked = self.pid(pipeline), state_runs(runner.st, self.cfg["ado"]["pipelines"])
+        records = sorted(((key, rec) for key, rec in (self.gstate.get("foreign") or {}).items()
+                          if rec.get("action") in ("held", "adopted") and _int(rec.get("pipelineId")) == pid
+                          and _int(rec.get("pinned")) == build_id),
+                         key=lambda kv: kv[1].get("queuedAt") or "")
+        out = []
+        for key, rec in records:
+            if key in tracked:
+                rec["action"] = "adopted"
+            elif _ended_badly(runner.build(rec["runId"])):
+                rec["action"] = "noted"
+            else:
+                out.append((key, rec))
+        return out
 
     def runner_for_issue(self, number) -> CycleRunner | None:
         for runner in self.runners.values():
@@ -666,7 +696,7 @@ class Train:
                          "are never cancelled automatically.")
         steps.append(self._resume_how())
         auto = rec.get("source") == "auto"
-        links = [Link("Release run queued outside the train" if auto else "Stop request", rec["url"])] \
+        links = [Link("Run queued outside the train" if auto else "Stop request", rec["url"])] \
             if rec.get("url") else []
         who = f"{by} (requested by {requester})" if requester else by
         mail = Email(
@@ -1111,14 +1141,18 @@ class Train:
 
     # --- runs queued outside the train ----------------------------------------------------
     def scan_foreign(self):
-        """Classify release and rollout runs the train doesn't know yet. Runs pinned to an open cycle's candidate are
-        adopted; any other release run pauses the train (unless it failed or the train is already stopped); other
-        rollout runs are only noted. Each pipeline's runs since the scan window opened are read a page at a time, and
-        so is every run still in progress, whenever it was queued: one queued before the train went live, or before
-        the window, counts too. `activeRuns` keeps each known run known while it's in progress and for about
-        FOREIGN_RETENTION after it was last seen in progress, even once its record is pruned or its cycle's issue is
-        no longer loaded. `foreign_gaps` lists what couldn't be checked, including a list that didn't reach the start of
-        the window: the cycles queue no release or rollout run on a tick whose scan has gaps or didn't finish."""
+        """Classify release and rollout runs the train doesn't know yet. A run pinned to an open cycle's candidate is
+        adopted once the cycle has reached the step that would queue it (cycle.ADOPT_FROM: 978 after dev validation,
+        1196 and 1205 after prod validation). Found earlier, it's held: the train pauses (unless it's already
+        stopped), and the cycle follows the run from that step unless it was cancelled or failed by then
+        (CycleRunner.follow_held). Any other release run pauses the train (unless it failed or the train is already
+        stopped); other rollout runs are only noted. Each pipeline's runs since the scan window opened are read a page
+        at a time, and so is every run still in progress, whenever it was queued: one queued before the train went
+        live, or before the window, counts too. `activeRuns` keeps each known run known while it's in progress and for
+        about FOREIGN_RETENTION after it was last seen in progress, even once its record is pruned or its cycle's issue
+        is no longer loaded. `foreign_gaps` lists what couldn't be checked, including a list that didn't reach the
+        start of the window: the cycles queue no release or rollout run on a tick whose scan has gaps or didn't
+        finish."""
         since = _ts(self.gstate.get("since")) or self.now
         start = max(since, self.now - FOREIGN_WINDOW)
         min_time = iso(start)
@@ -1180,7 +1214,8 @@ class Train:
                     continue
                 known.add(key)
                 runner = by_candidate.get(pinned) if pinned else None
-                if runner is not None and runner.phase not in _TERMINAL:
+                open_cycle = runner is not None and runner.phase not in _TERMINAL
+                if open_cycle and runner.adoptable(pid):
                     try:
                         runner.adopt(pid, rid, b.get("queueTime"))
                     except HttpError as exc:
@@ -1192,8 +1227,11 @@ class Train:
                     except HttpError as exc:
                         self.log(f"WARN: [{runner.cyc.id}] can't save the adopted run yet: {exc}")
                     continue
-                if runner is not None or (pid == release_pid and b.get("status") == "completed"
-                                          and b.get("result") not in _OK):
+                if open_cycle and not _ended_badly(b):
+                    action = "held"
+                    self._hold(runner, label, pid, rid, tag, b, key)
+                elif runner is not None or (pid == release_pid and b.get("status") == "completed"
+                                            and b.get("result") not in _OK):
                     action = "noted"
                 elif pid != release_pid:
                     action = "noted"
@@ -1205,7 +1243,7 @@ class Train:
                     action = "seen-while-stopped"
                 else:
                     action = "paused"
-                    self._auto_pause(label, rid, tag, b, key)
+                    self._pause_release(label, rid, tag, b, key)
                 version = None
                 if tag:
                     try:
@@ -1213,7 +1251,7 @@ class Train:
                     except ValueError:
                         version = None
                 foreign[key] = {"action": action, "version": version, "tag": tag, "at": iso(self.now),
-                                "queuedAt": b.get("queueTime"), "pipelineId": pid, "runId": rid}
+                                "queuedAt": b.get("queueTime"), "pipelineId": pid, "runId": rid, "pinned": pinned}
                 self.log(f"{label} run {rid} ({tag}) queued outside the train: {action}")
             for b in live:
                 rid = _int(b.get("id"))
@@ -1225,16 +1263,48 @@ class Train:
                     active[key] = {"at": iso(self.now)}
         self.foreign_gaps = gaps
 
-    def _auto_pause(self, label: str, rid: int, tag, b: dict, key: str):
-        """A release run the train didn't queue: stop the train so it can't race a release made by hand."""
-        reason = f"{label} run {rid} ({tag or 'unknown build'}) was queued outside the train"
+    def _queued_by(self, label: str, rid: int, b: dict, key: str) -> str:
         who = self._requesters.get(key)
-        note = (f"{label} run {rid} was queued" + (f" by {who}" if who else "") + f" at "
-                f"{fmt_pt(_ts(b.get('queueTime')))}, pinned to {tag or 'a build the train could not read'}, which "
-                "isn't the release candidate of an open cycle. The train paused itself so it doesn't race a release "
-                "made by hand, such as an emergency release. If this run is that release, let it finish: when the "
-                "train resumes, the cycles it supersedes are closed. If it was queued by mistake, cancel it. Then "
-                "resume the train.")
+        return (f"{label} run {rid} was queued" + (f" by {who}" if who else "")
+                + f" at {fmt_pt(_ts(b.get('queueTime')))}")
+
+    def _pause_release(self, label: str, rid: int, tag, b: dict, key: str):
+        """A release run the train didn't queue: stop the train so it can't race a release made by hand."""
+        self._auto_pause(rid, f"{label} run {rid} ({tag or 'unknown build'}) was queued outside the train",
+                         f"{self._queued_by(label, rid, b, key)}, pinned to "
+                         f"{tag or 'a build the train could not read'}, which isn't the release candidate of an open "
+                         "cycle. The train paused itself so it doesn't race a release made by hand, such as an "
+                         "emergency release. If this run is that release, let it finish: when the train resumes, the "
+                         "cycles it supersedes are closed. If it was queued by mistake, cancel it. Then resume the "
+                         "train.")
+
+    def _hold(self, runner: CycleRunner, label: str, pid: int, rid: int, tag, b: dict, key: str):
+        """A run queued for an open cycle's candidate before the cycle got to the step that would queue it: the cycle
+        follows it from that step (CycleRunner.follow_held), and until then the train pauses, so the run doesn't go
+        ahead of the cycle's checks unnoticed."""
+        gate = runner.adopt_gate(pid)
+        runner.event(f"held {label} run {rid} ({tag or 'unknown build'}), queued outside the train for the release "
+                     f"candidate before {gate} passed")
+        try:
+            self.checkpoint(runner)
+        except HttpError as exc:
+            self.log(f"WARN: [{runner.cyc.id}] can't save the held run yet: {exc}")
+        if self.gstate.get("stopped"):
+            return
+        cand = runner.st.get("candidate") or {}
+        version = f" (v{runner.version})" if runner.version else ""
+        self._auto_pause(
+            rid, f"{label} run {rid} ({tag or 'unknown build'}) was queued outside the train before cycle "
+                 f"{runner.cyc.id}'s {gate} passed",
+            f"{self._queued_by(label, rid, b, key)}, pinned to {tag or cand.get('tag') or 'the release candidate'}, "
+            f"the release candidate of cycle {runner.cyc.id}{version}, before the cycle's {gate} passed. The train "
+            "paused itself; it doesn't follow this run or email its approvals yet. To have the train check the "
+            "candidate first, cancel the run in ADO, then resume the train: the cycle queues its own run when it gets "
+            f"to that step. To keep the run, resume the train without cancelling it: once {gate} has passed, the "
+            "cycle follows this run instead of queueing another.")
+
+    def _auto_pause(self, rid: int, reason: str, note: str):
+        """Stop the train because of a run queued outside it; several on one tick share one stop."""
         pending = self._pending_stop
         if pending:
             pending["reason"] = f"{pending.get('reason')}; {reason}"[:500]
@@ -1496,11 +1566,15 @@ class Train:
     def prune(self):
         if self.notifier is not None:
             self.notifier.prune()
+        # A held run stays known while its cycle may still follow it.
+        candidates = {_int((r.st.get("candidate") or {}).get("buildId")) for r in self.open_runners()} - {0}
         for key, retention, attr in (("foreign", FOREIGN_RETENTION, "at"), ("activeRuns", FOREIGN_RETENTION, "at"),
                                      ("errors", ERROR_RETENTION, "last")):
             records = self.gstate.get(key) or {}
             for k in [k for k, rec in records.items()
-                      if (_ts((rec or {}).get(attr)) or _EPOCH) < self.now - retention]:
+                      if (_ts((rec or {}).get(attr)) or _EPOCH) < self.now - retention
+                      and not (key == "foreign" and (rec or {}).get("action") == "held"
+                               and _int((rec or {}).get("pinned")) in candidates)]:
                 del records[k]
 
     def save(self):

@@ -44,6 +44,10 @@ _PHASES = state_mod.PHASES
 PRE_RELEASE = tuple(_PHASES[_PHASES.index("BUMP_SKILL"):_PHASES.index("RELEASE_HOLD") + 1])
 RESTARTABLE = ("SKIPPED", "SUPERSEDED")
 SLOTS = {"release": "release", "aksRollout": "aks", "arcRollout": "arc"}
+# A run queued outside the train for a cycle's candidate is followed from the step that would queue it (the phase,
+# then the check that comes before it); found earlier, it's held, and the train pauses (machine.scan_foreign).
+ADOPT_FROM = {"release": ("RELEASE_HOLD", "dev validation"), "aks": ("CANARY_HOLD", "prod validation"),
+              "arc": ("CANARY_HOLD", "prod validation")}
 _SHA256_RE = re.compile(r"SHA256:\s*`?([0-9a-fA-F]{64})`?")
 _DESCRIPTION_HEADING = re.compile(r"\A#[ \t]*PR Description[ \t]*(?:\n|\Z)", re.IGNORECASE)
 
@@ -319,6 +323,29 @@ class CycleRunner:
                 return slot
         return None
 
+    def adoptable(self, pid: int) -> bool:
+        """True once the cycle has reached the step that would queue this pipeline's run itself."""
+        slot_name = self.slot_for(pid)
+        return bool(slot_name) and self.phase_index() >= self.phase_index(ADOPT_FROM[slot_name][0])
+
+    def adopt_gate(self, pid: int) -> str:
+        """The check that must pass before the cycle follows a run of this pipeline queued outside the train."""
+        return ADOPT_FROM.get(self.slot_for(pid) or "", ("", "the cycle's checks"))[1]
+
+    def follow_held(self, pipeline: str) -> dict | None:
+        """Follow the runs of `pipeline` that were queued outside the train for this cycle's candidate before the
+        cycle got to the step that would queue them, and that weren't cancelled since. Returns the pipeline's slot
+        when it has a run."""
+        pid, changed = self.pid(pipeline), False
+        for _key, rec in self.train.held_runs(self, pipeline):
+            self.adopt(pid, int(rec["runId"]), rec.get("queuedAt"))
+            rec["action"] = "adopted"
+            changed = True
+        if changed:
+            self.checkpoint()
+        slot = self.st.get(SLOTS[pipeline]) or {}
+        return slot if slot.get("runId") else None
+
     def adopt(self, pid: int, run_id: int, queued_at: str | None = None) -> bool:
         """Track a run a human queued against this cycle's candidate. True when it took over a slot."""
         slot_name = self.slot_for(pid)
@@ -345,15 +372,7 @@ class CycleRunner:
             self.goto("RELEASE", f"release run replaced by run {run_id}")
         return True
 
-    def follow_adopted(self):
-        aks, rel = self.st.get("aks") or {}, self.st.get("release") or {}
-        if aks.get("runId") and self.between("RELEASE", "CANARY_HOLD"):
-            self.goto("ROLLOUT_AKS", f"following AKS rollout run {aks['runId']}")
-        elif rel.get("runId") and self.between("CANDIDATE", "RELEASE_HOLD"):
-            self.goto("RELEASE", f"following release run {rel['runId']}")
-
     def advance(self):
-        self.follow_adopted()
         for _ in range(12):
             phase = self.phase
             if phase in state_mod.TERMINAL:
@@ -1394,6 +1413,9 @@ class CycleRunner:
         rel = self.st.get("release") or {}
         if rel.get("runId"):
             return self.goto("RELEASE", f"following release run {rel['runId']}")
+        held = self.follow_held("release")
+        if held:
+            return self.goto("RELEASE", f"following release run {held['runId']}, queued outside the train")
         at = self.release_queue_at()
         if self.now < at and not self.forced("RELEASE_HOLD"):
             return self.note(f"the release pipeline is queued at {fmt_pt(at)}")
@@ -1483,6 +1505,9 @@ class CycleRunner:
                 + ("; ".join(gaps) if gaps else "the check didn't finish") + "); it checks again on the next tick")
 
     def _queue_rollout(self, slot_name: str, pipeline: str) -> dict | None:
+        held = self.follow_held(pipeline)
+        if held:
+            return held
         cand, pid = self.st["candidate"], self.pid(pipeline)
         name = self.ado.pipeline_name(pid)
         hold = self.foreign_hold()
@@ -1502,9 +1527,13 @@ class CycleRunner:
         return slot
 
     def h_canary_hold(self) -> bool:
+        self.follow_held("arcRollout")
         aks = self.st.get("aks") or {}
         if aks.get("runId"):
             return self.goto("ROLLOUT_AKS", f"following AKS rollout run {aks['runId']}")
+        held = self.follow_held("aksRollout")
+        if held:
+            return self.goto("ROLLOUT_AKS", f"following AKS rollout run {held['runId']}, queued outside the train")
         at = self.canary_queue_at()
         if self.now < at and not self.forced("CANARY_HOLD"):
             why = "the cycle's canary day" if at == self.cal.canary_start(self.cyc) else "next business day"
@@ -2139,7 +2168,7 @@ class CycleRunner:
     def cmd_retarget(self, cmd) -> str:
         if self.phase_index() < self.phase_index("CANDIDATE"):
             return "`/release retarget` applies once the version bump is merged."
-        if self.phase_index() > self.phase_index("RELEASE_HOLD"):
+        if self.phase_index() > self.phase_index("RELEASE_HOLD") or (self.st.get("release") or {}).get("runId"):
             return ("The release pipeline already runs for the current candidate, so it can't be retargeted. To ship "
                     "a different build, comment `/release skip` and release it by hand, or `/release restart` to "
                     "start over with a new version.")
@@ -2149,6 +2178,9 @@ class CycleRunner:
         cand, bump = self.st.get("candidate") or {}, self.st.get("bump") or {}
         if cand.get("buildId") and int(cand["buildId"]) == run_id:
             return f"Build {run_id} is already the release candidate."
+        held = self._held_refusal()
+        if held:
+            return held
         merged = bump.get("mergedSha") or ""
         if not merged:
             return "The version bump commit isn't known yet; try again after the next tick."
@@ -2202,6 +2234,20 @@ class CycleRunner:
             reply += (f" {unchecked} commit(s) couldn't be checked for PRs (GitHub API errors); add their PRs to "
                       f"{NOTES_PATH} by hand.")
         return reply
+
+    def _held_refusal(self) -> str | None:
+        """Why the candidate can't change while a run queued outside the train for it is held, else None. An ADO
+        error propagates, so the machine retries the command on a later tick."""
+        for pipeline in SLOTS:
+            for _key, rec in self.train.held_runs(self, pipeline):
+                name, rid = self.ado.pipeline_name(self.pid(pipeline)), rec["runId"]
+                if self.build(rid).get("status") != "completed":
+                    return (f"{name} run {rid}, queued outside the train for the current candidate, is still in "
+                            "progress: cancel it in ADO first, then comment `/release retarget <440 runId>` again.")
+                return (f"{name} run {rid} already ran for the current candidate outside the train, so the candidate "
+                        "can't be retargeted. To ship a different build, comment `/release skip` and release it by "
+                        "hand, or `/release restart` to start over with a new version.")
+        return None
 
     # --- read-only views ----------------------------------------------------------------
     def inflight_runs(self) -> list:

@@ -1006,6 +1006,137 @@ class ForeignRunTest(unittest.TestCase):
         self.assertIn(key, st["activeRuns"])
         self.assertEqual(d.phase(NEXT_CY), "PREGATE")
 
+    def test_a_release_run_queued_for_the_candidate_before_dev_validation_passed_is_held(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate(phase=None)
+        w = d.w
+        n = d.control_n()
+        d.new_subjects()
+        run = w.ado.add_build(978, pin=d.cand["id"], requested_for="Pat Doe")
+        rid, key = run["id"], f"978:{run['id']}"
+        d.approval_timeline(rid)
+        d.tick()  # Sat 03:00 UTC: the dev verdict is READY, but the scan runs first
+        st = w.control_state()
+        self.assertEqual(st["stopped"]["reason"], f"Release (978) run {rid} ({d.tag}) was queued outside the train "
+                                                  f"before cycle {CY}'s dev validation passed")
+        self.assertEqual((st["foreign"][key]["action"], st["foreign"][key]["pinned"]), ("held", d.cand["id"]))
+        self.assertIn(STOP_LABEL, labels(w.gh.items[n]))
+        self.assertEqual(d.phase(), "VALIDATE_DEV")
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] STOPPED: release train stopped by auto-pause"])
+        body = html.unescape(w.emails[-1]["htmlBody"])
+        self.assertIn(f"Release (978) run {rid} was queued by Pat Doe at ", body)
+        self.assertIn(f"the release candidate of cycle {CY} (v7.7.0), before the cycle's dev validation passed", body)
+
+        d.comment("/release resume")
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual((st["phase"], st["release"]["runId"]), ("RELEASE", rid))
+        self.assertTrue(st["release"].get("adopted"))
+        self.assertIn(f"RELEASE_HOLD -> RELEASE: following release run {rid}, queued outside the train", history(st))
+        self.assertEqual(w.control_state()["foreign"][key]["action"], "adopted")
+        self.assertIn(f"{PREFIX} v7.7.0] APPROVAL NEEDED: Release (978) Deploy_to_Prod_Clusters", d.new_subjects())
+        d.at(2027, 1, 11, 6, 0)
+        d.tick()
+        self.assertEqual([b["id"] for b in w.ado.runs(978)], [rid])
+        self.assertEqual(w.subjects("SUPERSEDED"), [])
+
+    def test_a_held_release_run_cancelled_before_the_train_resumes_is_dropped(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate(phase=None)
+        w = d.w
+        rid = w.ado.add_build(978, pin=d.cand["id"])["id"]
+        d.tick()
+        self.assertEqual(w.control_state()["foreign"][f"978:{rid}"]["action"], "held")
+        w.ado.complete(rid, result="canceled")
+        d.comment("/release resume")
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual(st["phase"], "RELEASE_HOLD")
+        self.assertIn("the release pipeline is queued at", st["phaseNote"])
+        self.assertEqual(w.control_state()["foreign"][f"978:{rid}"]["action"], "noted")
+        d.at(2027, 1, 11, 6, 0)
+        self.assertEqual(d.tick()["phase"], "RELEASE")
+        own = w.ado.last(978)["id"]
+        self.assertEqual([b["id"] for b in w.ado.runs(978)], [rid, own])
+        self.assertEqual((d.st()["release"]["runId"], pinned_to(w, own)), (own, d.cand["id"]))
+
+    def test_a_rollout_run_queued_for_the_candidate_before_prod_validation_passed_is_held(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
+        d.images_published()
+        w = d.w
+        rid = w.ado.add_build(1196, pin=d.cand["id"], params=ROLLOUT_PARAMS)["id"]
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "SOAK")
+        st = w.control_state()
+        self.assertEqual(st["stopped"]["reason"], f"AKS extension rollout (1196) run {rid} ({d.tag}) was queued "
+                                                  f"outside the train before cycle {CY}'s prod validation passed")
+        self.assertEqual(st["foreign"][f"1196:{rid}"]["action"], "held")
+        d.comment("/release resume")
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "SOAK")
+        d.prod_validated()
+        d.later(minutes=15)
+        st = d.tick()  # 17:00 UTC: the prod verdict is READY
+        self.assertEqual((st["phase"], st["aks"]["runId"]), ("ROLLOUT_AKS", rid))
+        self.assertTrue(st["aks"].get("adopted"))
+        self.assertEqual(w.control_state()["foreign"][f"1196:{rid}"]["action"], "adopted")
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual([b["id"] for b in w.ado.runs(1196)], [rid])
+
+    def test_a_held_run_stays_known_while_its_cycle_may_still_follow_it(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate(phase=None)
+        w = d.w
+        key = f"1196:{w.ado.add_build(1196, pin=d.cand['id'])['id']}"
+        # Records are pruned after 2 hours instead of 30 days; the scan window stays shorter than that.
+        with mock.patch.multiple(machine, FOREIGN_WINDOW=timedelta(hours=1), FOREIGN_RETENTION=timedelta(hours=2),
+                                 ACTIVE_REFRESH=timedelta(minutes=30)):
+            d.tick()
+            d.comment("/release resume")
+            for _ in range(7):
+                d.later(minutes=30)
+                d.tick()
+        self.assertEqual(d.phase(), "RELEASE_HOLD")
+        self.assertEqual(w.control_state()["foreign"][key]["action"], "held")
+
+    def test_a_retarget_waits_until_a_held_run_for_the_candidate_is_cancelled(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate(phase=None)
+        w = d.w
+        rid = w.ado.add_build(1196, pin=d.cand["id"])["id"]
+        d.tick()
+        d.comment("/release resume")
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "RELEASE_HOLD")
+        tag = f"7.7.0-main-01-09-2027-{d.sha[:8]}"
+        new = w.ado.add_build(440, number=tag, sha=d.sha, status="completed")
+        n = w.cycle_issue(CY)["number"]
+        d.comment(f"/release retarget {new['id']}", n=n)
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["candidate"]["buildId"], d.cand["id"])
+        self.assertIn(f"AKS extension rollout (1196) run {rid}, queued outside the train for the current candidate, "
+                      "is still in progress: cancel it in ADO first", w.bot_comments(n)[-1])
+
+        w.ado.complete(rid, result="canceled")
+        d.comment(f"/release retarget {new['id']}", n=n)
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertIn(f"Build {new['id']} (`{tag}`, commit {d.sha[:8]}) is the release candidate now.",
+                      w.bot_comments(n)[-1])
+        self.assertEqual((st["candidate"]["buildId"], st["phase"]), (new["id"], "CANDIDATE"))
+        self.assertEqual(w.control_state()["foreign"][f"1196:{rid}"]["action"], "noted")
+
+    def test_a_retarget_is_refused_once_a_release_run_for_the_candidate_is_followed(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        rid = w.ado.add_build(978, pin=d.cand["id"])["id"]
+        new = w.ado.add_build(440, number=f"7.7.0-main-01-09-2027-{d.sha[:8]}", sha=d.sha, status="completed")
+        n = w.cycle_issue(CY)["number"]
+        d.comment(f"/release retarget {new['id']}", n=n)  # handled on the tick whose scan adopts the run
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertIn("The release pipeline already runs for the current candidate, so it can't be retargeted.",
+                      w.bot_comments(n)[-1])
+        self.assertEqual((st["phase"], st["release"]["runId"], st["candidate"]["buildId"]),
+                         ("RELEASE", rid, d.cand["id"]))
+
 
 class CycleTest(unittest.TestCase):
     def test_full_cycle_from_prep_to_done(self):

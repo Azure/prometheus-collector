@@ -152,7 +152,7 @@ Comment a command on one of the train's issues (the control issue or a tracking 
 | `/release skip` | Tracking issue | Ends the cycle and closes an unmerged bump PR. If GitHub won't close the PR, the cycle still ends and the reply asks you to close it. Runs already queued keep going; cancel them in ADO if needed |
 | `/release restart` | Tracking issue | Starts the cycle again from the cutoff, with the minor version after `otelcollector/VERSION` on `main`. Use it after an emergency release, or to release a skipped cycle |
 | `/release override-validation <reason>` | Tracking issue | Accepts a failed 979 run, or a NOT_READY or UNVERIFIED validation |
-| `/release retarget <440 runId>` | Tracking issue | Until 978 is queued: releases another `main` build of this version that contains the bump commit. Its extra PRs are added to the release notes |
+| `/release retarget <440 runId>` | Tracking issue | Until 978 is queued: releases another `main` build of this version that contains the bump commit. Its extra PRs are added to the release notes. Refused while a 978, 1196 or 1205 run queued by hand for the current candidate is in progress or has succeeded |
 
 ### Stop and resume
 
@@ -166,7 +166,7 @@ A stop doesn't cancel runs, unless you add `--cancel-pending`. Then the train's 
 
 For a hard stop, where nothing runs at all, comment `/release stop <reason>` first, then pause both scheduled tasks, `release-train-driver` and `release-train-worker`, in the agent portal. Stopping first makes the watchdog email once a day instead of every 6 hours.
 
-A 978 run that the train didn't queue, such as a hotfix, stops the train by itself, even one queued before the train went live if it's still in progress. 1196 and 1205 runs pinned to the cycle's candidate are followed like the train's own.
+A 978 run that the train didn't queue, such as a hotfix, stops the train by itself, even one queued before the train went live if it's still in progress. Runs pinned to the cycle's candidate are different: once the cycle reaches the step that would queue one (978 after dev validation, 1196 and 1205 after prod validation), the train follows it like its own. One queued before that step stops the train, and after `/release resume` the cycle follows it from that step, unless it was cancelled or failed by then.
 
 Resume with `/release resume`, or by removing the label. After a hard stop, resume both scheduled tasks, then comment `/release resume`.
 
