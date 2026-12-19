@@ -54,7 +54,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 |---|---|---|
 | `inputs` | 2 | Every input key is present and well formed: `deployedAt` parses and isn't in the future, `soakHours` is a positive whole number, `configTestsRunId` is a run id or `null`, and `configTestsOverride` is `null` or a waiver naming who gave it, never set together with `configTestsRunId`. |
 | `release-run-978` | 2 | Run `releaseRunId` completed and succeeded, and its `_Azureprometheus-collector` pipeline resource version is `candidateTag`. `failed` or `canceled` fail, naming the failed tasks; `partiallySucceeded` fails when `Check images and ARC chart are pushed to MCR` or `Deploy to ci-prod-aks-mac-weu` failed, and warns otherwise; still running is skipped. |
-| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the earliest later start of that job by another `main` 440 run, whatever its queue time (runs take the `Deploy` stage lock in no fixed order). Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, a task log that can't be downloaded, or a period whose start can't be established or whose end isn't confirmed (an unreadable 440 run, run list or timeline, a run list at its 100-run limit, or more than 10 other `main` 440 runs to check) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
+| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run that 978 run `releaseRunId` consumed (its `_Azureprometheus-collector` pipeline resource, which must be a `main` run numbered `candidateTag`; a rebuild of the same commit can share that number) to the earliest later start of that job by another `main` 440 run, whatever its queue time (runs take the `Deploy` stage lock in no fixed order). Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, a task log that can't be downloaded, or a period whose start can't be established or whose end isn't confirmed (an unreadable 978 run, 440 run, run list or timeline, a consumed run that isn't a `main` 440 run numbered `candidateTag`, a run list at its 100-run limit, or more than 10 other `main` 440 runs to check) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
 | `deploy-window` | 5, 14 | Window C was found. Warn if C restarted after a replacement (see C), if the first candidate sample is more than 30 minutes from `deployedAt` (when C didn't restart), or if the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen, or it was replaced or rolled back without a redeploy that restarts C (including an old image coming back or no candidate image running), if C or the final re-check has a gap (see Gaps), or if the final re-check returns no image samples or none from the last 15 minutes. |
 | `soak-window` | 5, 14 | Pass when the soak has ended, C and the final re-check have no gap (see Gaps), and the final re-check shows the candidate still current, with an image sample from the last 15 minutes; otherwise skipped. |
 | `pod-status` | 7 | Step 1 at `evalAt`: in the KubePodInventory rows from the 10 minutes before `evalAt` (older inventory is missing evidence), every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
@@ -257,6 +257,15 @@ def replacers(cand):
     return sorted(pool.values(), key=lambda b: (ts(b.get('queueTime')) or dt.datetime.min.replace(tzinfo=UTC), b.get('id') or 0))
 
 
+def consumed():
+    """The 440 run that 978 run RID consumed (block 2's r978.json): None if that run is unreadable, '' if it names none."""
+    r = load('r978.json')
+    if not isinstance(r, dict) or str(r.get('id')) != RID: return None
+    rp = (r.get('resources') or {}).get('pipelines')
+    pid = ((rp.get('_Azureprometheus-collector') or {}).get('pipeline') or {}).get('id') if isinstance(rp, dict) else None
+    return str(pid) if pid else ''
+
+
 try:
     with open(os.environ.get('RELEASE_TRAIN_INPUTS') or '-') as f: I = json.load(f)
 except Exception: I = {}
@@ -428,17 +437,16 @@ PY
 
 ### 3. Config-tests period (ADO)
 
-Finds when the candidate was on `ci-dev-aks-tests`, from the 440 run numbered `candidateTag` and the other `main` 440 runs that are running or finished after it deployed there, and saves the period to `cfg.json` for block 4. It records no check. Runs take the `Deploy` stage lock in no fixed order, so the period ends at the earliest later deploy by any of them, whatever its queue time; it reads at most 10 of their timelines.
+Finds when the candidate was on `ci-dev-aks-tests`, from the 440 run that 978 run `releaseRunId` consumed and the other `main` 440 runs that are running or finished after it deployed there, and saves the period to `cfg.json` for block 4. It records no check. A rebuild of the same commit can share the candidate's number, so the run comes from block 2's `r978.json`, and the list of 440 runs numbered `candidateTag` only confirms that it is a `main` run with that number. Runs take the `Deploy` stage lock in no fixed order, so the period ends at the earliest later deploy by any of them, whatever its queue time; it reads at most 10 of their timelines.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
 test -n "$TAG" && ado "build/builds?definitions=440&buildNumber=$TAG&api-version=7.1" > l440.json 2> l440.err
 python3 - <<'PY'
 from rt import *
-d = load('l440.json')
-v = [b for b in (d.get('value') if isinstance(d, dict) else None) or [] if b.get('buildNumber') == TAG and b.get('sourceBranch') == 'refs/heads/main']
-b = max(v, key=lambda b: b.get('id') or 0) if v else None
-with open(p('q440.txt'), 'w') as o: o.write(f"{b['id']}\n" if b else '')
+cid = consumed()
+v = [b for b in listing('l440') or [] if cid and str(b.get('id')) == cid and b.get('buildNumber') == TAG and b.get('sourceBranch') == 'refs/heads/main']
+with open(p('q440.txt'), 'w') as o: o.write(f'{cid}\n' if v else '')
 PY
 read -r CAND_ID < q440.txt && ado "build/builds/$CAND_ID/timeline?api-version=7.1" > t440c.json 2> t440c.err
 python3 - <<'PY'
@@ -462,8 +470,12 @@ from rt import *
 def a_period():
     q, out = text('q440.txt').split(), {'run440': '', 'w0': '', 'w1': '', 'by': '', 'complete': True, 'error': ''}
     if not q:
-        out['error'] = (f"the 440 run list is unreadable: {why('l440')}" if listing('l440') is None
-                        else f'no main 440 run is numbered {TAG}')
+        cid = consumed()
+        out['error'] = ('releaseRunId is missing or malformed' if not re.fullmatch(r'\d+', RID)
+                        else f"978 run {RID} is unreadable: {why('r978')}" if cid is None
+                        else f'978 run {RID} names no consumed 440 run' if not cid
+                        else f"the 440 run list is unreadable: {why('l440')}" if listing('l440') is None
+                        else f'978 run {RID} consumed 440 run {cid}, which is not a main 440 run numbered {TAG}')
         return out
     out['run440'] = q[0]
     T = records('t440c')
@@ -549,7 +561,8 @@ def a_979():
                    [ADO_UI + r] if re.fullmatch(r'\d+', r) else [])
     w0, w1, rid = ts(c.get('w0')), ts(c.get('w1')), text('id979.txt').strip()
     e = c.get('error') or 'block 3 did not run'
-    unknown = nofix('ado', e) if 'unreadable' in e else f'Check the config tests for {TAG} by hand, then comment /release override-validation with the reason'
+    unknown = (MAL if e.startswith('releaseRunId') else nofix('ado', e) if 'unreadable' in e
+               else f'Check the config tests for {TAG} by hand, then comment /release override-validation with the reason')
     period = f"ci-dev-aks-tests period {hm(w0)}..{hm(w1) if w1 else 'now'}"
     late = (f'No 979 run tested {TAG} while it was on ci-dev-aks-tests (until {iso(w1)}): comment /release override-validation with the reason'
             if w1 else f'Run the config tests (979) on main while {TAG} is on ci-dev-aks-tests, then comment /release retry')

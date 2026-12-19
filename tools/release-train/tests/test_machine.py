@@ -1137,6 +1137,48 @@ class ForeignRunTest(unittest.TestCase):
         self.assertEqual((st["phase"], st["release"]["runId"], st["candidate"]["buildId"]),
                          ("RELEASE", rid, d.cand["id"]))
 
+    def test_a_retarget_to_a_run_or_commit_ado_or_github_doesnt_know_is_answered(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        n = w.cycle_issue(CY)["number"]
+        d.comment("/release retarget 99999", n=n)
+        d.later(minutes=15)
+        d.tick()
+        self.assertIn("ADO has no run 99999 (HTTP 404). Usage: `/release retarget <440 runId>`", w.bot_comments(n)[-1])
+        lost = w.ado.add_build(440, number="7.7.0-main-01-09-2027-0badc0de", sha="0badc0de" * 5, status="completed")
+        d.comment(f"/release retarget {lost['id']}", n=n)
+        d.later(minutes=15)
+        d.tick()
+        self.assertIn(f"Build {lost['id']} can't be the release candidate: GitHub can't compare its commit 0badc0de "
+                      f"with the version bump commit {d.sha[:8]} (HTTP 404", w.bot_comments(n)[-1])
+        replies = len(w.bot_comments(n))
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual((len(w.bot_comments(n)), st["candidate"]["buildId"]), (replies, d.cand["id"]))
+
+    def test_a_retarget_is_retried_after_a_github_or_ado_error(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        tag = f"7.7.0-main-01-09-2027-{d.sha[:8]}"
+        new = w.ado.add_build(440, number=tag, sha=d.sha, status="completed")
+        n = w.cycle_issue(CY)["number"]
+        d.comment(f"/release retarget {new['id']}", n=n)
+        replies = len(w.bot_comments(n))
+        w.ado.fail("GET", rf"/build/builds/{new['id']}$", status=503)
+        d.later(minutes=15)
+        self.assertEqual(w.tick(), 1)
+        self.assertEqual((len(w.bot_comments(n)), d.st()["candidate"]["buildId"]), (replies, d.cand["id"]))
+        w.gh.fail("GET", rf"/compare/{d.sha}\.\.\.{d.sha}$", status=502)
+        d.later(minutes=15)
+        self.assertEqual(w.tick(), 1)
+        self.assertEqual((len(w.bot_comments(n)), d.st()["candidate"]["buildId"]), (replies, d.cand["id"]))
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual((st["candidate"]["buildId"], st["phase"]), (new["id"], "CANDIDATE"))
+        self.assertEqual(len(w.bot_comments(n)), replies + 1)
+        self.assertIn(f"Build {new['id']} (`{tag}`, commit {d.sha[:8]}) is the release candidate now.",
+                      w.bot_comments(n)[-1])
+
 
 class CycleTest(unittest.TestCase):
     def test_full_cycle_from_prep_to_done(self):

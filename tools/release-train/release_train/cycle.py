@@ -2166,6 +2166,9 @@ class CycleRunner:
         return reply
 
     def cmd_retarget(self, cmd) -> str:
+        """Make another 440 run the candidate. A run or commit that ADO or GitHub doesn't know (HTTP 404, or ADO's
+        400 for an ID it rejects) gets a reply; any other GitHub or ADO error propagates, so the machine retries the
+        command on a later tick. Nothing changes before both reads succeed."""
         if self.phase_index() < self.phase_index("CANDIDATE"):
             return "`/release retarget` applies once the version bump is merged."
         if self.phase_index() > self.phase_index("RELEASE_HOLD") or (self.st.get("release") or {}).get("runId"):
@@ -2187,7 +2190,10 @@ class CycleRunner:
         try:
             b = self.ado.build(run_id)
         except HttpError as exc:
-            return f"Can't read build {run_id} (HTTP {exc.status})."
+            if exc.status not in (400, 404):
+                raise
+            return (f"ADO has no run {run_id} (HTTP {exc.status}). Usage: `/release retarget <440 runId>`, with the "
+                    f"run ID of a build-pipeline run on {self.base_branch}.")
         tag, sha = b.get("buildNumber") or "", b.get("sourceVersion") or ""
         try:
             version = releasenotes.parse_image_tag(tag).get("version")
@@ -2204,10 +2210,14 @@ class CycleRunner:
             try:
                 cmp = self.gh.compare(merged, sha) or {}
             except HttpError as exc:
-                return (f"Can't compare build {run_id}'s commit {sha[:8]} with the version bump commit {merged[:8]} "
-                        f"(HTTP {exc.status}).")
-            if cmp.get("status") not in ("ahead", "identical"):
-                problems.append(f"its commit {sha[:8]} doesn't contain the version bump commit {merged[:8]}")
+                if exc.status != 404:
+                    raise
+                problems.append(f"GitHub can't compare its commit {sha[:8]} with the version bump commit "
+                                f"{merged[:8]} (HTTP 404: the commit isn't in the repository, or shares no history "
+                                "with it)")
+            else:
+                if cmp.get("status") not in ("ahead", "identical"):
+                    problems.append(f"its commit {sha[:8]} doesn't contain the version bump commit {merged[:8]}")
         if problems:
             return f"Build {run_id} can't be the release candidate: " + "; ".join(problems) + "."
         extra, checked, unchecked = self.merged_prs(cmp, skip={bump.get("pr")})
