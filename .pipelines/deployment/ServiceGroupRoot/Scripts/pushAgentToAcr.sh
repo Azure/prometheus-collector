@@ -90,8 +90,10 @@ MAX_RETRIES=5
 RETRY_COUNT=0
 
 while [ $RETRY_COUNT -lt $MAX_RETRIES ]; do
-  oras copy -r -v $SOURCE_IMAGE_FULL_PATH $ACR_REGISTRY/$AGENT_IMAGE_FULL_PATH --to-password $TOKEN
-  if [ $? -eq 0 ]; then
+  # Seed image-index children from their canonical descriptors before referrer discovery.
+  # MCR can advertise a different size for the same manifest in its referrers API.
+  if oras copy -v "$SOURCE_IMAGE_FULL_PATH" "$ACR_REGISTRY/$AGENT_IMAGE_FULL_PATH" --to-password "$TOKEN" &&
+     oras copy -r -v "$SOURCE_IMAGE_FULL_PATH" "$ACR_REGISTRY/$AGENT_IMAGE_FULL_PATH" --to-password "$TOKEN"; then
     echo "Retagged and pushed image successfully"
     break
   else
