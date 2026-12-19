@@ -53,7 +53,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 |---|---|---|
 | `inputs` | 2 | Every input key is present and well formed: `deployedAt` parses and isn't in the future, `soakHours` is a positive whole number, `configTestsRunId` is a run id or `null`, and `configTestsOverride` is `null` or a waiver naming who gave it, never set together with `configTestsRunId`. |
 | `release-run-978` | 2 | Run `releaseRunId` completed and succeeded, and its `_Azureprometheus-collector` pipeline resource version is `candidateTag`. `failed` or `canceled` fail, naming the failed tasks; `partiallySucceeded` fails when `Check images and ARC chart are pushed to MCR` or `Deploy to ci-prod-aks-mac-weu` failed, and warns otherwise; still running is skipped. |
-| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the start of that job in the next `main` 440 run. Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, or a period that can't be established (unreadable 440 runs) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
+| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the start of that job in the next `main` 440 run. Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, or a period whose start can't be established or whose end isn't confirmed (an unreadable 440 run or run list, or none of the first 10 later `main` 440 runs started that job) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
 | `deploy-window` | 5, 14 | Window C was found. Warn if the first candidate sample is more than 30 minutes from `deployedAt` or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced, or the final re-check returns no image samples. |
 | `soak-window` | 5, 14 | Pass when the soak has ended and the candidate is still current at the end of the run; otherwise skipped. |
 | `pod-status` | 7 | Step 1 at `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
@@ -440,6 +440,10 @@ def a_period():
         s, b = min(hits)
         out.update(w1=iso(s), by=f"{names.get(b) or '?'} (440 run {b})")
     out['complete'] = isinstance(l, dict) and not bad and (bool(hits) or len(later) <= len(ids))
+    if not out['complete']:
+        out['gap'] = (f"the later main 440 run list is unreadable: {why('l440n')}" if not isinstance(l, dict)
+                      else f"440 run timelines unreadable: {', '.join(bad)[:60]} ({why('t440-' + bad[0])})" if bad
+                      else f'only the first {len(ids)} of {len(later)} later main 440 runs were checked')
     return out
 
 
@@ -449,7 +453,7 @@ except Exception as e:
     c = {'error': f'analysis failed: {type(e).__name__}: {clean(e, 120)}', 'complete': False}
 save('cfg.json', c)
 print('ci-dev-aks-tests period: ' + (c.get('error') or f"{c['w0']}..{c['w1'] or 'now'} (candidate 440 run {c['run440']}"
-                                     + (f", replaced by {c['by']}" if c['by'] else '') + ('' if c['complete'] else '; later runs not all checked') + ')'))
+                                     + (f", replaced by {c['by']}" if c['by'] else '') + ('' if c['complete'] else f"; end not confirmed: {c.get('gap')}") + ')'))
 PY
 ```
 
@@ -539,10 +543,14 @@ def a_979():
     if unread:
         return rec(n, 'skipped', f"979 run {rid}: {len(unread)} of {len(tk)} task logs unreadable ({', '.join(unread)[:150]})", ev,
                    nofix('ado', why('t979')))
+    if not c.get('complete', True):
+        g = c.get('gap') or 'not every later main 440 run was checked'
+        return rec(n, 'skipped', f"979 run {rid} {res} and ran {hm(s0)}..{hm(s1)}, but the end of the {period} isn't confirmed ({g}), "
+                                 f"so a later build may have replaced {TAG} on ci-dev-aks-tests before 979 ran", ev,
+                   nofix('ado', g) if 'unreadable' in g else
+                   f'Check that no later main 440 run deployed to ci-dev-aks-tests before 979 run {rid} finished; if none did, comment /release override-validation with the reason')
     notes = ['found by correlation' if cid is None else 'given by the engine', f'ran {hm(s0)}..{hm(s1)} inside the {period}']
-    inc = not c.get('complete', True)
-    if inc: notes.append('not every later 440 run could be read, so the period may have ended earlier')
-    rec(n, 'warn' if inc else 'pass', f"979 run {rid} succeeded: {len(tk)} scenario and setup tasks passed, no apply errors; {'; '.join(notes)}", ev)
+    rec(n, 'pass', f"979 run {rid} succeeded: {len(tk)} scenario and setup tasks passed, no apply errors; {'; '.join(notes)}", ev)
 
 
 guard(['config-processing-979'], a_979)
@@ -963,14 +971,14 @@ PY
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
-for m in up kube_pod_info scrape_samples_scraped container_cpu_usage_seconds_total container_memory_working_set_bytes kubelet_running_pods node_cpu_seconds_total apiserver_request_total coredns_dns_requests_total kubeproxy_sync_proxy_rules_duration_seconds_count windows_cs_physical_memory_bytes; do test -n "$START" && amw query --data-urlencode "query=count(${m}{cluster='ci-prod-aks-mac-weu'})" --data-urlencode "time=$EVAL" > "n-$m.json" 2> "n-$m.err"; done
+for m in up kube_pod_info scrape_samples_scraped container_cpu_usage_seconds_total container_memory_working_set_bytes kubelet_running_pods node_cpu_seconds_total apiserver_request_total coredns_dns_requests_total kubeproxy_sync_proxy_rules_duration_seconds_count windows_cpu_time_total; do test -n "$START" && amw query --data-urlencode "query=count(${m}{cluster='ci-prod-aks-mac-weu'})" --data-urlencode "time=$EVAL" > "n-$m.json" 2> "n-$m.err"; done
 test -n "$START" && amw query_range --data-urlencode 'query=count(up{cluster="ci-prod-aks-mac-weu"})' --data-urlencode "start=$G_START" --data-urlencode "end=$EVAL" --data-urlencode step=120 > gap.json 2> gap.err
 python3 - <<'PY'
 from rt import *
 NS = ['metrics-ingestion', 'grafana-data']
 KEY = ['container_cpu_usage_seconds_total', 'container_memory_working_set_bytes', 'kubelet_running_pods', 'kube_pod_info',
        'node_cpu_seconds_total', 'apiserver_request_total', 'coredns_dns_requests_total',
-       'kubeproxy_sync_proxy_rules_duration_seconds_count', 'windows_cs_physical_memory_bytes']
+       'kubeproxy_sync_proxy_rules_duration_seconds_count', 'windows_cpu_time_total']
 
 
 def count(m):

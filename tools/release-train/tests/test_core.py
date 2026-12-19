@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import unittest
 import urllib.parse
 import urllib.request
@@ -180,6 +181,28 @@ class NotifierTests(unittest.TestCase):
         with mock.patch.object(net, "request", refused), self.assertRaises(net.HttpError):
             n.send(Email(subject="three", title="t"))
         self.assertEqual(calls, ["Bearer t2", "Bearer t3"], "a second 401 is not retried")
+
+    def test_the_engine_waits_longer_for_the_logic_app_than_it_takes_to_answer(self):
+        """An email the workflow is still sending when the engine stops waiting isn't marked as sent, so a later tick
+        sends it again: both POSTs wait longer than the send action's timeout and the 120-second synchronous limit."""
+        with open(os.path.join(os.path.dirname(CONFIG), "infra", "logic-app.bicep"), encoding="utf-8") as fh:
+            send = re.search(r"Send_email: \{.*?timeout: 'PT(\d+)S'", fh.read(), re.S)
+        self.assertIsNotNone(send, "the Send_email action in logic-app.bicep has a timeout")
+        self.cfg["email"]["logicAppUrl"] = self.URL
+        timeouts = []
+
+        def request(method, url, headers=None, body=None, timeout=None, **_kwargs):
+            timeouts.append(timeout)
+            if len(timeouts) == 1:
+                raise net.HttpError(401, method, url, "expired")
+            return 202, {}, b""
+
+        n = Notifier(self.cfg, Guard(False, lambda _m: None), self.gstate, self.now, lambda _m: None,
+                     token_fn=lambda: "t")
+        with mock.patch.object(net, "request", request):
+            self.assertTrue(n.send(Email(subject="s", title="t")))
+        self.assertEqual(len(timeouts), 2)
+        self.assertTrue(all(t > max(int(send[1]), 120) for t in timeouts), timeouts)
 
     def test_an_email_without_a_logic_app_url_fails(self):
         self.assertIsNone(self.cfg["email"]["logicAppUrl"])

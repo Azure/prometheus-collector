@@ -9,6 +9,9 @@ from . import net
 from .tz import fmt_pt, iso, parse_iso
 
 PREFIX = "prometheus-collector release"
+# Seconds to wait for the email workflow's answer: longer than its 120-second limit for synchronous requests (its send
+# action times out after 90), so a slow send ends with the workflow's own 202, 502 or 504, not a client timeout.
+RELAY_TIMEOUT = 130
 
 
 @dataclass
@@ -107,12 +110,12 @@ class Notifier:
         if not self.url:
             raise RuntimeError("email.logicAppUrl isn't set")
         try:
-            net.request("POST", self.url, self._headers(), body=payload, timeout=60, retries=2)
+            net.request("POST", self.url, self._headers(), body=payload, timeout=RELAY_TIMEOUT, retries=2)
         except net.HttpError as exc:
             if exc.status != 401 or self.token_fn is None:
                 raise
             self.log("email: the Logic App refused the token (HTTP 401); retrying once with a new token")
-            net.request("POST", self.url, self._headers(fresh=True), body=payload, timeout=60, retries=2)
+            net.request("POST", self.url, self._headers(fresh=True), body=payload, timeout=RELAY_TIMEOUT, retries=2)
 
     def due(self, key: str | None, repeat: timedelta | None) -> bool:
         if not key or key not in self.state:

@@ -112,7 +112,8 @@ The engine builds the request as follows:
   manual run (2.9), joined with `;`.
 - Subjects look like `[prometheus-collector release vX.Y.Z] KIND: text`. Keep `email.subjectPrefix` in `config.json`
   equal to `requiredSubjectPrefix`.
-- It accepts any 2xx and waits up to 60 seconds for the answer. It sends a request again only after a 429, or once
+- It accepts any 2xx and waits up to 130 seconds for the answer, longer than the workflow's synchronous limit, so a
+  slow send ends with the workflow's own 202, 502 or 504. It sends a request again only after a 429, or once
   after a 401 with a new token. After any other failure the email isn't marked as sent, so a later tick sends it
   again.
 
@@ -330,7 +331,7 @@ broken, which is exactly when the workflows can't send. To check delivery: porta
 | The email workflow returns 403 | The caller IP isn't in `allowedCallerIpRanges`. | Clear the list: the agent's outbound addresses aren't fixed. |
 | The email workflow returns 502 with an authorization or `Unauthorized` error | The Office 365 connection expired or was revoked: password reset, account disabled, sign-in revoked. The connection status isn't `Connected`. | Authorize again (2.6). |
 | The email workflow returns 502 with `ErrorSendAsDenied` | `<authorizing-account>` lost Send As on the shared mailbox. | Grant Send As again, or authorize with another account that has it (2.6). |
-| The email workflow times out or returns 504 | Office 365 is slow. The engine waits 60 seconds and doesn't retry. | The email isn't marked as sent, so a later tick sends it again. If Office 365 delivered it late, it can arrive twice. |
+| The email workflow returns 502 whose `actionStatus` is `TimedOut`, or 504 | Office 365 is slow: the send action gave up after 90 seconds, or the workflow didn't answer within its synchronous limit. The engine doesn't retry. | The email isn't marked as sent, so a later tick sends it again. If Office 365 delivered it late, it can arrive twice. |
 | "WATCHDOG: heartbeat missing" right after a deployment | The watchdog was enabled before the first live tick. | Redeploy with `watchdogState=Disabled` until then (section 3). |
 | "WATCHDOG: no completed tick" once a day | A hard stop: the train is stopped and both tasks are paused. | Expected. It ends once the tasks are resumed and a tick completes. |
 | A `RunsFailed` alert | A run of that workflow failed. | Open its run history (below). Usually the Office 365 connection: 2.6. |

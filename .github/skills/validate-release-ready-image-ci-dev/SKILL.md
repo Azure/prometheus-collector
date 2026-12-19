@@ -26,7 +26,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `buildSha` | Must equal that run's `sourceVersion`. `$RELEASE_TRAIN_REPO` is checked out at it. |
 | `configTestsRunId` | The 979 run to evaluate; `null` when the config tests were waived (see `configTestsOverride`). |
 | `configTestsOverride` | `null`, or `{by, reason, runId}` when a maintainer waived the config tests with `/release override-validation`: who waived them, why, and the waived 979 run (`null` if none ran). Exactly one of `configTestsRunId` and `configTestsOverride` is set. |
-| `deployWindows` | Per dev cluster `{from, to, job, replacedBy, complete}` from ADO deploy times. `to: null` means still current. |
+| `deployWindows` | Per dev cluster `{from, to, job, replacedBy, complete}` from ADO deploy times. `to: null` means still current, unless `complete` is `false`: the engine ran out of its ADO budget before checking every later build, so the end is unknown. |
 | `avoidWindowUtc` | `{"start": "HH:MM", "end": "HH:MM"}` or `null`: the daily UTC window of the nightly 1127 liveness run. |
 
 - **Output:** only `$RELEASE_TRAIN_OUTPUT_DIR/verdict.json` (`schemaVersion` 1, `skill` `validate-release-ready-image-cidev`), moved there by the last block. Everything else stays in `$RELEASE_TRAIN_WORK_DIR`: `rt.sh`, `rt.py`, query results, `checks.jsonl`, `report.md`.
@@ -59,7 +59,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `deploy-ci-dev-aks-mac-eus`, `deploy-ci-dev-aks-tests`, `deploy-ciprom-dev-aks-otlp`, `deploy-ci-dev-arc-wcus` | 2 | Latest attempt of jobs `Deploy_AKS_Chart`, `Deploy_AKS_Chart_Test_Cluster`, `Deploy_AKS_Chart_OTel_Cluster` and `Deploy_Chart_ARC`: `succeeded` pass; `succeededWithIssues` warn, naming the task; `failed` or `canceled` fail; anything else skipped. |
 | `testkube-aks`, `testkube-otel`, `testkube-arc` | 2 | Jobs `Testkube`, `Testkube_OTel`, `Testkube_ARC`, with the `Failed workflows:` and `Successful workflows:` lists of their "Run TestKube workflow" log. `succeededWithIssues` passes only with `All workflows completed successfully.` A failure is never downgraded as flaky. |
 | `testkube-summary` | 2 | Job `TestKube_Summary`, matched by YAML name. Optional: anything but `succeeded` is `warn`. |
-| `config-processing-979` | 3 | Run `configTestsRunId` completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, no `metadata.resourceVersion` apply error, and it ran inside the `ci-dev-aks-tests` window. Failed tasks or a `failed`/`partiallySucceeded` run fail; running or outside the window is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
+| `config-processing-979` | 3 | Run `configTestsRunId` completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, no `metadata.resourceVersion` apply error, and it ran inside the `ci-dev-aks-tests` window. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, outside the window, or a window whose end isn't known (`complete: false`) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
 | `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced, or the final re-check returns no image samples. |
 | `pod-status` | 6 | At `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 6 | AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
@@ -480,6 +480,10 @@ def a_979():
     if not f or not s0 or s0 < f or (to and (not s1 or s1 > to)):
         return rec(n, 'skipped', f"979 run {cid} ran {hm(s0)}..{hm(s1)}, outside the ci-dev-aks-tests window {hm(f)}..{hm(to) if to else 'now'}", ev,
                    'Run the config tests again while the candidate is on ci-dev-aks-tests, then comment /release retry')
+    if not w.get('complete', True):
+        return rec(n, 'skipped', f"979 run {cid} ran {hm(s0)}..{hm(s1)}, but the end of the ci-dev-aks-tests window from {hm(f)} isn't known: "
+                                 f"the engine checked only some of the later main 440 runs, so one may have replaced {TAG} before 979 ran", ev,
+                   f'Check that no later main 440 run deployed to ci-dev-aks-tests before 979 run {cid} finished; if none did, comment /release override-validation with the reason')
     unread = [short(k) for k, s in logs.items() if not s.strip()]
     if unread:
         return rec(n, 'skipped', f"979 run {cid}: {len(unread)} of {len(tk)} task logs unreadable ({', '.join(unread)[:150]})", ev,
@@ -908,14 +912,14 @@ PY
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
-for m in up kube_pod_info scrape_samples_scraped container_cpu_usage_seconds_total container_memory_working_set_bytes kubelet_running_pods node_cpu_seconds_total apiserver_request_total coredns_dns_requests_total kubeproxy_sync_proxy_rules_duration_seconds_count windows_cs_physical_memory_bytes; do test -n "$START" && amw query --data-urlencode "query=count(${m}{cluster='ci-dev-aks-mac-eus'})" --data-urlencode "time=$EVAL" > "n-$m.json" 2> "n-$m.err"; done
+for m in up kube_pod_info scrape_samples_scraped container_cpu_usage_seconds_total container_memory_working_set_bytes kubelet_running_pods node_cpu_seconds_total apiserver_request_total coredns_dns_requests_total kubeproxy_sync_proxy_rules_duration_seconds_count windows_cpu_time_total; do test -n "$START" && amw query --data-urlencode "query=count(${m}{cluster='ci-dev-aks-mac-eus'})" --data-urlencode "time=$EVAL" > "n-$m.json" 2> "n-$m.err"; done
 test -n "$START" && amw query_range --data-urlencode 'query=count(up{cluster="ci-dev-aks-mac-eus"})' --data-urlencode "start=$G_START" --data-urlencode "end=$EVAL" --data-urlencode step=120 > gap.json 2> gap.err
 python3 - <<'PY'
 from rt import *
 NS = ['metrics-ingestion', 'grafana-data']
 KEY = ['container_cpu_usage_seconds_total', 'container_memory_working_set_bytes', 'kubelet_running_pods', 'kube_pod_info',
        'node_cpu_seconds_total', 'apiserver_request_total', 'coredns_dns_requests_total',
-       'kubeproxy_sync_proxy_rules_duration_seconds_count', 'windows_cs_physical_memory_bytes']
+       'kubeproxy_sync_proxy_rules_duration_seconds_count', 'windows_cpu_time_total']
 
 
 def count(m):
