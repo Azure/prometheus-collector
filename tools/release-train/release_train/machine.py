@@ -1,9 +1,9 @@
 """The release train: loads every cycle from GitHub, applies commands and the stop state, advances the cycles.
 
-One `Train.tick()` per conductor run (every 15 minutes):
+One `Train.tick()` per conductor `tick` (the agent's scheduled task, every 30 minutes) or `skill-result` run:
   load issues -> runs queued outside the train -> commands -> stop/resume -> (while running) supersede, start
   the current cycle, close missed cycles, advance each open cycle, approval emails -> issue open/closed sync ->
-  checkpoint every cycle -> save the control state.
+  expire skill requests no step waits for -> checkpoint every cycle -> save the control state.
 
 The control issue ("Release train control", label release-train) holds the train-wide state: the stop record,
 email dedup, approval waits, processed comments, runs queued outside the train and recurring errors. Each cycle's
@@ -17,6 +17,7 @@ import re
 import traceback
 from datetime import date, datetime, timedelta
 
+from . import agentwork as agentwork_mod
 from . import commands as commands_mod
 from . import net
 from . import state as state_mod
@@ -40,7 +41,6 @@ QUIET_SAVE = timedelta(hours=1)
 ERROR_RETENTION = timedelta(days=1)
 ERROR_RESET = timedelta(hours=1)
 VOLATILE = ("lastTickAt", "lastCommentAt")
-_ENV_OFF = ("false", "0", "no", "off")
 _TERMINAL = state_mod.TERMINAL
 LABEL_INFO = {
     "gating": ("d93f0b", "Must be merged, closed or waived before the release-train cutoff"),
@@ -52,8 +52,7 @@ FOREIGN_TEXT = {
     "paused": "queued outside the train; it paused the train",
     "seen-while-stopped": "queued while the train was stopped",
 }
-ACTION_BY = "a release-train pipeline run (action={})"
-ENV_BY = "the RELEASE_TRAIN_ENABLED pipeline variable"
+TRAIN_BY = "the release train"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -78,6 +77,12 @@ def _label_names(issue: dict | None) -> set:
 def _neutralize(text: str) -> str:
     """Quote user text without pinging anyone it mentions."""
     return re.sub(r"@(?=[A-Za-z0-9])", "@\u200b", text)
+
+
+def json_where(where: str) -> str:
+    """An error location for the JSON document and the heartbeat: engine words only, never command text."""
+    where = re.sub(r"unknown:\S*", "unknown", str(where or ""))
+    return re.sub(r"[^A-Za-z0-9 _.:#()/-]", "", where)[:100] or "unknown"
 
 
 def scrub(text: str, limit: int = 500) -> str:
@@ -109,23 +114,23 @@ def state_runs(st: dict, pipelines: dict) -> set:
 
 
 class Train:
-    def __init__(self, cfg: dict, gh, ado, guard, now: datetime, log, env: dict | None = None, skills=None,
-                 safefly=None, email_url: str | None = None, post=None, feed_headers=None,
-                 force_step: str | None = None, run_url: str | None = None):
+    def __init__(self, cfg: dict, gh, ado, guard, now: datetime, log, safefly=None, post=None, feed_headers=None,
+                 force_step: str | None = None, token_fn=None, injected: dict | None = None, lease=None):
+        """`injected` maps a skill request id to its request directory (skill-result); `lease` is the run's Lease
+        (None in tests), checked before each cycle advances; `token_fn` gives the email relay's bearer token."""
         self.cfg = cfg
         self.gh = gh
         self.ado = ado
         self.guard = guard
         self.now = now
         self._log = log
-        self.env = dict(env or {})
-        self.skills = skills
         self.safefly = safefly
-        self.email_url = email_url
         self.post = post
+        self.token_fn = token_fn
+        self.lease = lease
+        self.agentwork = agentwork_mod.AgentWork(cfg, guard, now, log, injected)
         self._feed_headers = feed_headers
         self.force_step = (force_step or "").strip().upper() or None
-        self.run_url = run_url
         self.cal = Calendar(cfg["calendar"])
         self.labels = cfg["labels"]
         self.limits = cfg.get("limits") or {}
@@ -140,9 +145,9 @@ class Train:
         self.extra_runs: set = set()
         self.duplicates: list = []
         self.errors_this_tick = 0
+        self.errors: list = []  # [{"where", "class"}] for the JSON document: locations and classes, never messages
         self.foreign_notes: list = []
         self._snapshot = None
-        self._loaded_rev = 0
         self._pending_stop: dict | None = None
         self._resume_by: str | None = None
         self._label_override: bool | None = None
@@ -163,6 +168,10 @@ class Train:
         if key not in self._cache:
             self._cache[key] = fn()
         return self._cache[key]
+
+    def forget(self, key: str):
+        """Drop a memoized read that a write in this tick made stale (main's head after a merge)."""
+        self._cache.pop(key, None)
 
     def fetch(self, url: str, headers: dict | None = None) -> bytes:
         return net.request("GET", url, headers)[2]
@@ -188,9 +197,6 @@ class Train:
             self.gh.update_issue(issue["number"], bypass=True, **fields)
             issue.update(fields)
 
-    def env_disabled(self) -> bool:
-        return (self.env.get("RELEASE_TRAIN_ENABLED") or "").strip().lower() in _ENV_OFF
-
     def pid(self, name: str) -> int:
         return int(self.cfg["ado"]["pipelines"][name])
 
@@ -212,10 +218,23 @@ class Train:
     def _control_ref(self) -> str:
         return f"control issue #{self.control_issue['number']}" if self.control_issue else "the control issue"
 
+    def _agent_link(self) -> Link | None:
+        url = (self.cfg.get("agent") or {}).get("portalUrl")
+        return Link("Release-train agent", url) if url else None
+
+    @property
+    def halted(self) -> bool:
+        """This run may write nothing more: it lost the lease, or a write answered as an unexpected actor."""
+        return bool((self.lease is not None and getattr(self.lease, "lost", False))
+                    or getattr(self.gh, "actor_mismatch", False))
+
     # --- errors -------------------------------------------------------------------------
     def _error(self, where: str, exc: BaseException):
         """Log an unexpected error; email when the same error recurs on consecutive ticks (then daily)."""
         self.errors_this_tick += 1
+        entry = {"where": json_where(where), "class": type(exc).__name__}
+        if entry not in self.errors:
+            self.errors.append(entry)
         first_line = (str(exc).strip().splitlines() or [""])[0]
         if isinstance(exc, HttpError):
             sig = f"{where}|{type(exc).__name__}|HTTP {exc.status}"
@@ -233,22 +252,24 @@ class Train:
         if last is None or self.now - last > ERROR_RESET:
             rec = {"count": 0, "first": iso(self.now)}
         rec.update(count=int(rec.get("count") or 0) + 1, last=iso(self.now), where=where[:100])
+        rec["class"] = type(exc).__name__
         errors[key] = rec
-        if rec["count"] < 2 or self.notifier is None:
+        if rec["count"] < 2 or self.notifier is None or self.halted:
             return
-        links = [Link("Conductor run (log and traceback)", self.run_url)] if self.run_url else []
+        links = [link for link in (self._agent_link(),) if link]
         mail = Email(
             subject=subject(None, "ERROR", f"conductor error in {where}"[:150]),
             title=f"Release train conductor error: {where}",
             what=(f"The conductor hit the same error on consecutive ticks since {fmt_pt(_ts(rec['first']))}: "
                   f"{type(exc).__name__}: {scrub(first_line)}"),
-            steps=["Open the conductor run log for the traceback.",
+            steps=["Open the conductor log for the traceback: in the release-train agent's terminal, the newest "
+                   "files under `~/release-train/logs/` (named by time, command and run id).",
                    "Fix the cause: missing permissions, an expired credential, an API change, or a hand-edited "
                    "state block on a tracking issue.",
                    "Other cycles and steps keep running; to halt everything meanwhile, comment `/release stop "
                    "<reason>` on the control issue."],
             links=links,
-            resume="The conductor retries on every tick (every 15 minutes); this email repeats daily while the "
+            resume="The conductor retries on every tick (every 30 minutes); this email repeats daily while the "
                    "error persists.")
         try:
             try:
@@ -316,6 +337,40 @@ class Train:
             self.cycle_states[cid] = st
         return problems
 
+    def peek(self) -> dict:
+        """A read-only load (claim-skill): the control state, and {cycle id: (issue, state)} of the tracking issue
+        load() would use for each cycle. Writes nothing: no control issue is created or reopened."""
+        label = self.labels["train"]
+        found: dict = {}
+        for issue in self.gh.list_issues(label, state="open", max_pages=5):
+            found[int(issue["number"])] = issue
+        for issue in self.gh.list_issues(label, state="closed", max_pages=3, since=iso(self.now - CLOSED_WINDOW)):
+            found.setdefault(int(issue["number"]), issue)
+        controls, cycles = [], {}
+        for number in sorted(found):
+            issue = found[number]
+            st = state_mod.extract(issue.get("body"))
+            if not isinstance(st, dict):
+                continue
+            if st.get("control"):
+                controls.append((issue, st))
+            elif isinstance(st.get("cycle"), str):
+                try:
+                    self.cal.cycle(date.fromisoformat(st["cycle"]))
+                except (TypeError, ValueError):
+                    continue
+                cycles.setdefault(st["cycle"], (issue, st))
+            else:
+                continue
+            self.issues[number] = issue
+        controls.sort(key=lambda e: (e[0].get("state") != "open", int(e[0]["number"])))
+        if controls:
+            self.control_issue, self.gstate = controls[0]
+            for dup, dup_st in controls[1:]:
+                if dup.get("state") == "open" and dup_st.get("stopped") and not self.gstate.get("stopped"):
+                    self.gstate["stopped"] = dup_st["stopped"]
+        return cycles
+
     def _load_control(self, controls: list):
         """The lowest-numbered open control issue wins; open duplicates hand over their stop record."""
         controls.sort(key=lambda e: (e[0].get("state") != "open", int(e[0]["number"])))
@@ -325,7 +380,6 @@ class Train:
         self.gstate.setdefault("schemaVersion", 1)
         self.gstate["control"] = True
         self.gstate.setdefault("since", iso(self.now))
-        self._loaded_rev = int(self.gstate.get("controlRev") or 0)
         for dup, dup_st in controls[1:]:
             self.duplicates.append((dup, self.control_issue))
             if dup.get("state") == "open" and dup_st.get("stopped") and not self.gstate.get("stopped"):
@@ -356,12 +410,6 @@ class Train:
             return None
         self.issues[int(issue["number"])] = issue
         self.log(f"created control issue #{issue['number']}")
-        if issue.get("node_id"):
-            try:
-                self.gh.graphql("mutation($id:ID!){pinIssue(input:{issueId:$id}){issue{number}}}",
-                                {"id": issue["node_id"]}, desc=f"pin control issue #{issue['number']}", bypass=True)
-            except (HttpError, Stopped, DryRunStop) as exc:
-                self.log(f"WARN: couldn't pin control issue #{issue['number']}: {exc}")
         return issue
 
     def _stable(self) -> str:
@@ -369,9 +417,9 @@ class Train:
         return json.dumps({k: v for k, v in self.gstate.items() if k not in VOLATILE}, sort_keys=True, default=str)
 
     def _make_notifier(self):
-        footer = [self._control_link()] + ([Link("Conductor run", self.run_url)] if self.run_url else [])
-        self.notifier = Notifier(self.cfg, self.email_url, self.guard, self.gstate, self.now, self.log,
-                                 footer_links=[link for link in footer if link], post=self.post)
+        footer = [self._control_link(), self._agent_link()]
+        self.notifier = Notifier(self.cfg, self.guard, self.gstate, self.now, self.log,
+                                 footer_links=[link for link in footer if link], post=self.post, token_fn=self.token_fn)
 
     # --- stop and resume ----------------------------------------------------------------
     def _labelled_issues(self) -> list:
@@ -438,8 +486,7 @@ class Train:
         return self._labelled
 
     def evaluate_stop(self):
-        """Stop or resume the train from the env variable, the stop label, stop/resume commands and auto-pause."""
-        env_off = self.env_disabled()
+        """Stop or resume the train from the stop label, stop/resume commands and auto-pause."""
         label_on = self._label_override
         if label_on is None and self._retry_stop_label():
             label_on = True
@@ -450,7 +497,7 @@ class Train:
                 self._error("stop label check", exc)
         was = bool(self.gstate.get("stopped"))
         # An unreadable label never resumes the train.
-        want = env_off or bool(label_on) or bool(self._pending_stop) or (label_on is None and was)
+        want = bool(label_on) or bool(self._pending_stop) or (label_on is None and was)
         if want != was:
             self._adopt_remote()
             was = bool(self.gstate.get("stopped"))
@@ -466,7 +513,7 @@ class Train:
                 if notice:
                     self._resume_notice(notice, notice.get("by") or "a maintainer", [], comment=False)
         elif want:
-            self._do_stop(env_off)
+            self._do_stop()
         else:
             self._do_resume()
         self._pending_stop = None
@@ -493,22 +540,19 @@ class Train:
             rec.pop("labelPending", None)
         return True
 
-    def _stop_meta(self, env_off: bool) -> dict:
+    def _stop_meta(self) -> dict:
         pending = self._pending_stop or {}
         if pending.get("source") in ("command", "auto"):
             return dict(pending)
-        stop_label = self.labels["stopped"]
-        if self._labelled or not env_off:
-            by = self._label_by
-            if by is None and self.control_issue:
-                by = self._label_actor(self.control_issue["number"], "labeled", bot=ACTION_BY.format("stop"))
-            return {"source": "label", "by": by or "a maintainer",
-                    "reason": f"the `{stop_label}` label was added to {self._control_ref()}"}
-        return {"source": "env", "by": ENV_BY, "reason": "RELEASE_TRAIN_ENABLED is set to false"}
+        by = self._label_by
+        if by is None and self.control_issue:
+            by = self._label_actor(self.control_issue["number"], "labeled", bot=TRAIN_BY)
+        return {"source": "label", "by": by or "a maintainer",
+                "reason": f"the `{self.labels['stopped']}` label was added to {self._control_ref()}"}
 
     def _adopt_remote(self) -> dict | None:
-        """Re-read the control issue: take a newer stop record (written by an action=stop run) and merge its email
-        dedup records, so a concurrent control run is neither undone nor emailed twice."""
+        """Re-read the control issue (its body and labels) and merge its email dedup records, so a save never drops
+        a record written since this tick loaded the issue."""
         ci = self.control_issue
         if not ci or not ci.get("number"):
             return None
@@ -519,15 +563,6 @@ class Train:
             return None
         rst = state_mod.extract(fresh.get("body")) or {}
         ci.update(body=fresh.get("body"), title=fresh.get("title"), labels=fresh.get("labels") or [])
-        rev = int(rst.get("controlRev") or 0)
-        if rev > self._loaded_rev:
-            if rst.get("stopped"):
-                self.gstate["stopped"] = rst["stopped"]
-            else:
-                self.gstate.pop("stopped", None)
-            self.gstate["controlRev"] = rev
-            self._loaded_rev = rev
-            self.log(f"took the stop state of a newer control-issue write (rev {rev})")
         emails = self.gstate.setdefault("emails", {})
         for key, rec in (rst.get("emails") or {}).items():
             mine = emails.get(key)
@@ -536,8 +571,8 @@ class Train:
                 emails[key] = rec
         return rst
 
-    def _do_stop(self, env_off: bool):
-        meta = self._stop_meta(env_off)
+    def _do_stop(self):
+        meta = self._stop_meta()
         rec = {"since": iso(self.now), "by": meta.get("by") or "a maintainer",
                "reason": str(meta.get("reason") or "no reason given")[:500], "source": meta.get("source") or "label"}
         if meta.get("url"):
@@ -553,11 +588,8 @@ class Train:
         self._stop_notice(rec, cancel, meta.get("requester"), meta.get("note"))
 
     def _resume_how(self) -> str:
-        how = (f"Resume with `/release resume` on {self._control_ref()}, by removing the `{self.labels['stopped']}` "
-               "label from it, or by queuing the release-train pipeline with action=resume.")
-        if self.env_disabled():
-            how += " RELEASE_TRAIN_ENABLED is false: set the pipeline variable back to true as well."
-        return how
+        return (f"Resume with `/release resume` on {self._control_ref()}, or by removing the "
+                f"`{self.labels['stopped']}` label from it.")
 
     def _stop_notice(self, rec: dict, cancel: dict | None, requester: str | None = None, note: str | None = None,
                      comment: bool = True):
@@ -649,9 +681,9 @@ class Train:
         self.guard.clear_stopped()
         by = self._resume_by
         if by is None and self.control_issue:
-            by = self._label_actor(self.control_issue["number"], "unlabeled", bot=ACTION_BY.format("resume"))
+            by = self._label_actor(self.control_issue["number"], "unlabeled", bot=TRAIN_BY)
         if by is None:
-            by = ENV_BY if rec.get("source") == "env" else "a maintainer"
+            by = "a maintainer"
         self.log(f"train RESUMED by {by}")
         superseded = []
         try:
@@ -746,8 +778,6 @@ class Train:
         """Guard hook run before mutations (throttled): the reason the train must stop right now, else None.
         Raises StopUnknown when the stop label or commands can't be read: an unreadable stop never permits a write."""
         try:
-            if self.env_disabled():
-                return "RELEASE_TRAIN_ENABLED is false"
             stop_label = self.labels["stopped"]
             if self._label_override is not False:
                 hits = self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1)
@@ -769,6 +799,11 @@ class Train:
             raise StopUnknown(f"the stop label and commands can't be read ({what}); no automated change is made "
                               "until they can") from exc
         return None
+
+    def stop_reason(self) -> str | None:
+        """After peek(): why the train must stop right now (the stop label or a pending `/release stop`), else None.
+        Raises StopUnknown when that can't be read. claim-skill claims nothing while the train is stopping."""
+        return self._stop_check()
 
     def cancel_pending(self) -> dict:
         """Cancel the train's release and rollout runs that are only waiting for an approval. A run with any job
@@ -933,10 +968,7 @@ class Train:
         rec = self.gstate.get("stopped")
         if rec:
             rec.pop("labelPending", None)
-        if self.env_disabled():
-            text = (f"Removed the `{stop_label}` label, but RELEASE_TRAIN_ENABLED is false: set the pipeline variable "
-                    "to true to resume the train.")
-        elif rec:
+        if rec:
             self._resume_by = f"@{cmd.author}"
             text = ("Resuming the release train: the conductor re-syncs from main and the ADO run history, then "
                     f"continues. A confirmation follows on {self._control_ref()} and by email.")
@@ -1249,16 +1281,32 @@ class Train:
             self.log(f"closed duplicate issue #{number} (of #{orig['number']})")
 
     def advance_all(self):
-        """Advance every open cycle, oldest first. One cycle's failure never blocks the others."""
+        """Advance every open cycle, oldest first. One cycle's failure never blocks the others. When a cycle's
+        advance fails (or reports an error), its skill-request changes are undone: the request's outputs aren't
+        lost, and the worker's skill-result retry hands them over again."""
         for runner in self.open_runners():
+            if self.lease is not None:
+                self.lease.ensure()
+            self.agentwork.begin()
+            errors = self.errors_this_tick
             try:
                 runner.advance()
             except Stopped:
+                self.agentwork.rollback()
                 raise
             except DryRunStop as exc:
                 self.log(f"DRY-RUN: [{runner.cyc.id}] stopped at: {exc}")
             except Exception as exc:  # noqa: BLE001
-                self._error(f"cycle {runner.cyc.id} ({runner.phase})", exc)
+                self.agentwork.rollback()
+                self._error(f"cycle {runner.cyc.id} {runner.phase}", exc)
+                continue
+            if self.errors_this_tick > errors:
+                self.agentwork.rollback()
+
+    def sweep_requests(self):
+        """Expire the skill requests no cycle step waits for any more (so no worker claims them)."""
+        for runner in self.runners.values():
+            self.agentwork.sweep(runner.st)
 
     # --- approvals ----------------------------------------------------------------------------
     def approvals(self):
@@ -1365,7 +1413,10 @@ class Train:
             ci.update(fields)
 
     def _step(self, name: str, fn) -> bool:
-        """Run one tick step. False when the train was stopped during it (the remaining steps are skipped)."""
+        """Run one tick step. False when the train was stopped during it (the remaining steps are skipped), and
+        without running it once the run is halted (lost lease or actor mismatch)."""
+        if self.halted:
+            return False
         try:
             fn()
         except StopUnknown as exc:
@@ -1373,6 +1424,9 @@ class Train:
             self._error("stop check", exc)
             return False
         except Stopped as exc:
+            if self.halted:
+                self.log(f"writes halted during {name}: {type(exc).__name__}")
+                return False
             self._stopped_mid_tick = True
             self.log(f"train stopped during {name}: {exc}")
             return False
@@ -1394,7 +1448,8 @@ class Train:
 
     # --- entry points -------------------------------------------------------------------------
     def tick(self) -> int:
-        """One scheduled conductor run. Returns the number of errors (the pipeline run fails unless 0)."""
+        """One conductor tick. Returns the number of errors (the run's status is failed unless 0). Once the run is
+        halted (lost lease or actor mismatch) nothing else is written: the remaining steps and saves are skipped."""
         problems = self.load()
         self._make_notifier()
         for where, exc in problems:
@@ -1411,7 +1466,7 @@ class Train:
                              ("cycles", self.advance_all), ("approvals", self.approvals)):
                 if not self._step(name, fn):
                     break
-        if self._stopped_mid_tick:
+        if self._stopped_mid_tick and not self.halted:
             self._labelled = None
             self._step("commands", self.process_commands)
             self._step("stop state", self.evaluate_stop)
@@ -1419,122 +1474,45 @@ class Train:
         if rec:
             self._note_stop(rec)
         self._step("issue states", self.sync_issue_states)
+        self._step("skill requests", self.sweep_requests)
         for runner in list(self.runners.values()):
+            if self.halted:
+                break
             try:
                 self.checkpoint(runner)
+            except Stopped as exc:
+                self.log(f"can't save cycle {runner.cyc.id}: {exc}")
+                break
             except HttpError as exc:
                 self._error(f"save cycle {runner.cyc.id}", exc)
         self._step("prune", self.prune)
         self._step("save", self.save)
         return self.errors_this_tick
 
-    def control(self, action: str, reason: str = "", cancel_pending: bool = False,
-                requester: str | None = None) -> int:
-        """An action=stop|resume pipeline run: change the stop state right away, without waiting for the tick lock.
-        Returns the exit code: 0 when done, 1 when part of it failed. The next tick sends the resume email."""
-        if action not in ("stop", "resume"):
-            raise ValueError(f"unknown control action {action!r}")
-        for where, exc in self.load():
-            self.log(f"WARN: {where}: {exc}")
-        self._make_notifier()
-        if not self.control_issue or not self.control_issue.get("number"):
-            if self.guard.dry_run:
-                self.log("DRY-RUN: there is no control issue yet; nothing to change")
-                return 0
-            self.log("ERROR: couldn't find or create the control issue")
-            return 1
-        if action == "stop":
-            return self._control_stop(reason, cancel_pending, requester)
-        return self._control_resume()
+    # --- run summary (conductor JSON and heartbeat) --------------------------------------------
+    def skill_requests(self) -> dict:
+        return agentwork_mod.summary(r.st for r in self.open_runners())
 
-    def _control_stop(self, reason: str, cancel_pending: bool, requester: str | None) -> int:
-        rec = self.gstate.get("stopped")
-        if rec:
-            labelled = self._add_stop_label()
-            if not labelled and not rec.get("labelPending"):
-                rec["labelPending"] = True
-                self._try_save_control()
-            text = (f"Stop requested by {ACTION_BY.format('stop')}: the train is already stopped (since "
-                    f"{fmt_pt(_ts(rec.get('since')))}, by {_neutralize(rec.get('by') or 'a maintainer')}: "
-                    f"{_neutralize(rec.get('reason') or '')}).")
-            if cancel_pending:
-                text += " " + self._cancel_text(self.cancel_pending())
-            self._control_comment(text)
-            return 0 if labelled else 1
-        rec = {"since": iso(self.now), "by": ACTION_BY.format("stop"),
-               "reason": (reason or "").strip()[:500] or "no reason given", "source": "action"}
-        if self.run_url:
-            rec["url"] = self.run_url
-        if cancel_pending:
-            rec["cancelPending"] = True
-        self.gstate["stopped"] = rec
-        self.guard.mark_stopped(rec["reason"])
-        saved = self._try_save_control()  # before the label, so a concurrent tick adopts this record
-        labelled = self._add_stop_label()
-        if not labelled:
-            rec["labelPending"] = True
-        if not (saved or labelled):
-            self.log("ERROR: the stop couldn't be saved or labelled on the control issue: the train is NOT stopped")
-            return 1
-        self.log(f"train STOPPED by {rec['by']}: {rec['reason']}")
-        cancel = self.cancel_pending() if cancel_pending else None
-        self._stop_notice(rec, cancel, requester)
-        saved = self._try_save_control()
-        return 0 if saved and labelled else 1
+    def next_milestone(self) -> dict | None:
+        """The next scheduled time of an open cycle or of the next cycle: {"cycle", "step", "at"}, or None."""
+        cur = self.cal.current_cycle(self.now)
+        nxt = self.cal.cycle(self.cal.target(self.cal.index_of(cur.target) + 1)) if cur else self.cal.cycle(
+            self.cal.anchor)
+        cycles = {r.cyc.id: r.cyc for r in self.open_runners()}
+        cycles.setdefault(nxt.id, nxt)
+        best = None
+        for cyc in cycles.values():
+            for step, at in (("prep", cyc.prep), ("finalReminder", cyc.final_reminder), ("cutoff", cyc.cutoff),
+                             ("releaseEarliest", cyc.release_target)):
+                if at > self.now and (best is None or at < best[2]):
+                    best = (cyc.id, step, at)
+        return {"cycle": best[0], "step": best[1], "at": iso(best[2])} if best else None
 
-    def _control_resume(self) -> int:
-        stop_label = self.labels["stopped"]
-        try:
-            for issue in self._labelled_issues():
-                self.gh.remove_label(int(issue["number"]), stop_label, bypass=True)
-            self.gh.remove_label(int(self.control_issue["number"]), stop_label, bypass=True)
-        except HttpError as exc:
-            self.log(f"ERROR: can't remove the `{stop_label}` label: {exc}")
-            return 1
-        rec = self.gstate.get("stopped")
-        if rec and rec.pop("labelPending", None) and not self._try_save_control():
-            return 1
-        if not rec:
-            text = "the train isn't stopped; nothing to resume."
-        elif self.env_disabled():
-            text = (f"removed the `{stop_label}` label, but RELEASE_TRAIN_ENABLED is false: set the pipeline "
-                    "variable to true to resume the train.")
-        else:
-            text = (f"removed the `{stop_label}` label. The next tick (within 15 minutes) re-syncs, resumes the "
-                    "train and emails a confirmation.")
-        self._control_comment(f"Resume requested by {ACTION_BY.format('resume')}: {text}")
-        return 0
-
-    def _try_save_control(self) -> bool:
-        try:
-            self._save_control()
-        except HttpError as exc:
-            self.log(f"WARN: can't save the stop state on {self._control_ref()}: {exc}")
-            return False
-        return True
-
-    def _save_control(self):
-        """Write a control run's stop state and emails into the newest control-issue state, with a higher revision so
-        a tick that loaded an older revision adopts it instead of overwriting it. Never writes cycle issues."""
-        ci = self.control_issue
-        fresh = self.gh.get_issue(int(ci["number"]))
-        remote = state_mod.extract(fresh.get("body"))
-        merged = dict(remote) if isinstance(remote, dict) and remote.get("control") else dict(self.gstate)
-        if self.gstate.get("stopped"):
-            merged["stopped"] = self.gstate["stopped"]
-        else:
-            merged.pop("stopped", None)
-        rev = max(int(merged.get("controlRev") or 0), self._loaded_rev) + 1
-        merged["controlRev"] = rev
-        emails = dict(merged.get("emails") or {})
-        for key, rec in (self.gstate.get("emails") or {}).items():
-            theirs = emails.get(key)
-            if not isinstance(theirs, dict) or ((_ts(rec.get("lastSent")) or _EPOCH)
-                                                > (_ts(theirs.get("lastSent")) or _EPOCH)):
-                emails[key] = rec
-        merged["emails"] = emails
-        body = state_mod.render(state_mod.control_markdown(merged), merged, self._max_chars())
-        self.gh.update_issue(int(ci["number"]), bypass=True, body=body)
-        ci.update(body=body, title=fresh.get("title"), labels=fresh.get("labels") or [])
-        self.gstate["controlRev"] = rev
-        self._loaded_rev = rev
+    def last_error(self) -> dict | None:
+        """The most recent error record in the control state: {"class", "at"} (no message text), or None."""
+        best = None
+        for rec in (self.gstate.get("errors") or {}).values():
+            at = _ts((rec or {}).get("last"))
+            if at is not None and (best is None or at > best[0]):
+                best = (at, str(rec.get("class") or "Exception"))
+        return {"class": best[1], "at": iso(best[0])} if best else None

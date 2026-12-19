@@ -36,11 +36,12 @@ _OPENER = urllib.request.build_opener(_SameOriginAuthRedirect)
 
 
 class HttpError(Exception):
-    def __init__(self, status: int, method: str, url: str, body: str):
+    def __init__(self, status: int, method: str, url: str, body: str, headers: dict | None = None):
         super().__init__(f"HTTP {status} for {method} {url}: {body[:500]}")
         self.status = status
         self.url = url
         self.body = body
+        self.headers = dict(headers or {})
 
 
 def request(method: str, url: str, headers: dict | None = None, body=None, timeout: float = 60,
@@ -74,7 +75,7 @@ def request(method: str, url: str, headers: dict | None = None, body=None, timeo
                 sleep(wait)
                 delay *= 2
                 continue
-            raise HttpError(exc.code, method, url, payload) from None
+            raise HttpError(exc.code, method, url, payload, dict(exc.headers or {})) from None
         except (urllib.error.URLError, socket.timeout, ConnectionError) as exc:
             if idempotent and attempt < attempts:
                 sleep(delay)

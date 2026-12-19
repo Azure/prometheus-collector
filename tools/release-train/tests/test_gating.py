@@ -1,10 +1,8 @@
 """Tests for release_train.gating.
 
-fixtures/gating/pr-<n>.json are real Azure/prometheus-collector PRs in the conductor's GraphQL node
-shape (bodies trimmed and scrubbed, human logins replaced with octocat). Merged/closed PRs are treated as open.
-alerts-synthetic.json holds synthetic Dependabot alerts in the REST shape: #101 is the public advisory
-that PR 1879 fixes, #102-#104 put the same package in a parent, prefix-sharing sibling and child
-directory, and #105 is another package in the same directory.
+fixtures/gating/pr-<n>.json are real Azure/prometheus-collector PRs in the REST shape the train reads: the pull,
+its changed files (null when not listed in full) and GitHub.pr_status (bodies trimmed and scrubbed, human logins
+replaced with octocat). Merged/closed PRs are treated as open.
 """
 from __future__ import annotations
 
@@ -19,7 +17,8 @@ from release_train.gating import (
     classify_pr,
     decide_gating_set,
     freeze_set,
-    normalize_pr_graphql,
+    merge_eligible,
+    normalize_pr_rest,
     parse_dependabot_title,
     pr_needs,
 )
@@ -32,15 +31,15 @@ NOW = "2026-12-10T21:15:00Z"
 LATER = "2026-12-10T21:30:00Z"
 
 
-def load_node(n: int) -> dict:
+def load_fixture(n: int) -> dict:
     return json.loads((FIXTURES / f"pr-{n}.json").read_text(encoding="utf-8"))
 
 
 def load_pr(n: int, **overrides) -> dict:
-    return {**normalize_pr_graphql(load_node(n)), **overrides}
+    fx = load_fixture(n)
+    return {**normalize_pr_rest(fx["pull"], fx["files"], fx["status"]), **overrides}
 
 
-ALERTS = json.loads((FIXTURES / "alerts-synthetic.json").read_text(encoding="utf-8"))
 FIXTURE_NUMBERS = sorted(int(p.stem[len("pr-"):]) for p in FIXTURES.glob("pr-*.json"))
 
 
@@ -60,7 +59,7 @@ def make_pr(**overrides) -> dict:
         "assignees": [],
         "reviewDecision": "APPROVED",
         "mergeable": "MERGEABLE",
-        "autoMerge": False,
+        "mergeByTrain": False,
         "files": ["README.md"],
         "headSha": "0" * 40,
         "checks": "SUCCESS",
@@ -79,15 +78,6 @@ def dependabot_pr(pkg: str, directory: str, files: list[str] | None, body: str =
         files=files,
         **overrides,
     )
-
-
-def alert(number: int, pkg: str, manifest: str, ghsa: str, cve: str | None, state: str = "open") -> dict:
-    return {
-        "number": number,
-        "state": state,
-        "dependency": {"package": {"ecosystem": "go", "name": pkg}, "manifest_path": manifest},
-        "security_advisory": {"ghsa_id": ghsa, "cve_id": cve, "severity": "high"},
-    }
 
 
 # number: (gating, categories, ids, closeSuggested, consolidate)
@@ -113,74 +103,81 @@ EXPECTED = {
     1853: (True, ["dependabot"], [], False, False),
     1865: (False, [], [], False, False),
     1868: (True, ["cve"], ["GO-2026-6860", "GO-2026-6866", "QID-5020108", "QID-5020109"], False, False),
-    1879: (True, ["cve", "dependabot"], ["CVE-2026-116591", "GHSA-FPMH-FRQ8-7RJ8"], False, True),
+    1879: (True, ["cve", "dependabot"], ["GHSA-FPMH-FRQ8-7RJ8"], False, True),
 }
 CLASS_KEYS = {"number", "gating", "categories", "cve", "ids", "closeSuggested", "consolidate", "notes"}
 RESULT_KEYS = {"gating", "toLabel", "manual", "newlyWaived", "rolledOver", "closeSuggested", "reminders", "consolidate"}
 
 
-def classes_for(prs: list[dict], alerts: list | None = None) -> dict:
-    return {pr["number"]: classify_pr(pr, ALERTS if alerts is None else alerts) for pr in prs}
+def classes_for(prs: list[dict]) -> dict:
+    return {pr["number"]: classify_pr(pr) for pr in prs}
 
 
 class NormalizeTests(unittest.TestCase):
-    def test_dependabot_node(self):
-        node = load_node(1879)
-        pr = normalize_pr_graphql(node)
+    def test_dependabot_pull(self):
+        fx = load_fixture(1879)
+        pr = normalize_pr_rest(fx["pull"], fx["files"], fx["status"])
         self.assertEqual(
             set(pr),
             {"number", "title", "body", "url", "draft", "createdAt", "author", "authorIsBot", "headRef", "baseRef",
-             "labels", "assignees", "reviewDecision", "mergeable", "autoMerge", "files", "headSha", "checks"},
+             "labels", "assignees", "reviewDecision", "mergeable", "mergeByTrain", "files", "headSha", "checks"},
         )
         self.assertEqual(pr["number"], 1879)
+        self.assertEqual(pr["url"], "https://github.com/Azure/prometheus-collector/pull/1879")
         self.assertEqual(pr["author"], "dependabot")
         self.assertTrue(pr["authorIsBot"])
-        self.assertEqual(pr["headRef"], node["headRefName"])
+        self.assertEqual(pr["headRef"], fx["pull"]["head"]["ref"])
         self.assertEqual(pr["baseRef"], "main")
         self.assertEqual(pr["labels"], ["size/XS", "go", "dependencies"])
         self.assertEqual(pr["assignees"], [])
         self.assertEqual(pr["reviewDecision"], "REVIEW_REQUIRED")
         self.assertEqual(pr["mergeable"], "MERGEABLE")
-        self.assertFalse(pr["autoMerge"])
+        self.assertFalse(pr["mergeByTrain"])
         self.assertEqual(
             pr["files"],
             ["otelcollector/shared/configmap/mp/go.mod", "otelcollector/shared/configmap/mp/go.sum"],
         )
-        self.assertEqual(pr["headSha"], node["headRefOid"])
+        self.assertEqual(pr["headSha"], fx["pull"]["head"]["sha"])
         self.assertEqual(pr["checks"], "FAILURE")
         self.assertFalse(pr["draft"])
 
-    def test_truncated_file_list_and_missing_rollup(self):
-        pr = load_pr(706)  # 509 changed files, only the first 100 returned
+    def test_unlisted_files_and_no_ci(self):
+        pr = load_pr(706)  # 509 changed files, not listed in full
         self.assertIsNone(pr["files"])
         self.assertIsNone(pr["checks"])
         self.assertEqual(pr["mergeable"], "UNKNOWN")
 
-    def test_human_author_with_auto_merge(self):
+    def test_human_author(self):
         pr = load_pr(1814)
         self.assertEqual(pr["author"], "octocat")
         self.assertFalse(pr["authorIsBot"])
-        self.assertTrue(pr["autoMerge"])
         self.assertEqual(pr["assignees"], [])
 
+    def test_mergeable_comes_from_the_status(self):
+        pull = load_fixture(1852)["pull"]
+        cases = [
+            ({"mergeableState": "dirty", "mergeable": False}, "CONFLICTING"),
+            ({"mergeableState": "blocked", "mergeable": True}, "MERGEABLE"),
+            ({"mergeableState": "unknown", "mergeable": None}, "UNKNOWN"),
+            (None, "UNKNOWN"),
+        ]
+        for status, expected in cases:
+            with self.subTest(status=status):
+                self.assertEqual(normalize_pr_rest(pull, None, status)["mergeable"], expected)
+
     def test_login_normalization_and_null_fields(self):
-        node = {
+        pull = {
             "number": 7,
             "title": "t",
             "body": None,
-            "isDraft": True,
-            "author": {"login": "app/Dependabot[bot]", "__typename": "Bot"},
-            "headRefName": "dependabot/x",
-            "baseRefName": "main",
-            "labels": {"nodes": [{"name": LABEL}]},
-            "assignees": {"nodes": [{"login": "octocat"}]},
-            "reviewDecision": None,
-            "mergeable": None,
-            "autoMergeRequest": {"enabledAt": "2026-12-01T00:00:00Z"},
-            "files": {"totalCount": 0, "nodes": []},
-            "commits": {"nodes": [{"commit": {"statusCheckRollup": None}}]},
+            "draft": True,
+            "user": {"login": "app/Dependabot[bot]", "type": "Bot"},
+            "head": {"ref": "dependabot/x"},
+            "base": {"ref": "main"},
+            "labels": [{"name": LABEL}],
+            "assignees": [{"login": "octocat"}],
         }
-        pr = normalize_pr_graphql(node)
+        pr = normalize_pr_rest(pull, [])
         self.assertEqual(pr["author"], "dependabot")
         self.assertTrue(pr["authorIsBot"])
         self.assertEqual(pr["body"], "")
@@ -189,11 +186,11 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(pr["assignees"], ["octocat"])
         self.assertIsNone(pr["reviewDecision"])
         self.assertEqual(pr["mergeable"], "UNKNOWN")
-        self.assertTrue(pr["autoMerge"])
         self.assertEqual(pr["files"], [])
         self.assertIsNone(pr["checks"])
+        self.assertIsNone(pr["headSha"])
 
-        ghost = normalize_pr_graphql({**node, "author": None, "files": None, "commits": {"nodes": []}})
+        ghost = normalize_pr_rest({**pull, "user": None})
         self.assertEqual(ghost["author"], "ghost")
         self.assertFalse(ghost["authorIsBot"])
         self.assertIsNone(ghost["files"])
@@ -207,7 +204,7 @@ class ClassifyFixtureTests(unittest.TestCase):
     def test_fixture_classifications(self):
         for n, (gating, categories, ids, close, consolidate) in EXPECTED.items():
             with self.subTest(pr=n):
-                c = classify_pr(load_pr(n), ALERTS)
+                c = classify_pr(load_pr(n))
                 self.assertEqual(set(c), CLASS_KEYS)
                 self.assertEqual(c["number"], n)
                 self.assertEqual(c["gating"], gating)
@@ -221,39 +218,39 @@ class ClassifyFixtureTests(unittest.TestCase):
     def test_upgrade_notes(self):
         self.assertIn(
             "otelcollector upgrade (branch bot/otelcollector-upgrade-v0.165.0)",
-            classify_pr(load_pr(1841), ALERTS)["notes"],
+            classify_pr(load_pr(1841))["notes"],
         )
         self.assertIn(
-            "otelcollector upgrade (title matches otelTitleRegex)", classify_pr(load_pr(706), ALERTS)["notes"]
+            "otelcollector upgrade (title matches otelTitleRegex)", classify_pr(load_pr(706))["notes"]
         )
-        self.assertIn("ME/mdsd upgrade (title matches memdsdTitleRegex)", classify_pr(load_pr(1832), ALERTS)["notes"])
+        self.assertIn("ME/mdsd upgrade (title matches memdsdTitleRegex)", classify_pr(load_pr(1832))["notes"])
 
     def test_dependabot_titles_under_otelcollector_are_not_otel_upgrades(self):
         # "... in /otelcollector/shared/configmap/mp" would otherwise match otelTitleRegex.
         pr = load_pr(1879)
         self.assertRegex(pr["title"], DEFAULTS["otelTitleRegex"])
-        self.assertNotIn("otel-upgrade", classify_pr(pr, ALERTS)["categories"])
+        self.assertNotIn("otel-upgrade", classify_pr(pr)["categories"])
 
     def test_sre_agent_pr_without_ids_is_explained(self):
-        c = classify_pr(load_pr(1834), ALERTS)
+        c = classify_pr(load_pr(1834))
         self.assertFalse(c["gating"])
         self.assertTrue(any("SRE agent PR without" in note for note in c["notes"]))
 
     def test_drafts_never_gate(self):
-        c = classify_pr(load_pr(1841, draft=True), ALERTS)
+        c = classify_pr(load_pr(1841, draft=True))
         self.assertFalse(c["gating"])
         self.assertEqual(c["categories"], ["otel-upgrade"])
         self.assertTrue(any("Draft" in note for note in c["notes"]))
-        self.assertFalse(classify_pr(load_pr(1868, draft=True), ALERTS)["gating"])
+        self.assertFalse(classify_pr(load_pr(1868, draft=True))["gating"])
 
     def test_non_main_base_never_gates(self):
-        self.assertFalse(classify_pr(load_pr(1841, baseRef="release/7.6"), ALERTS)["gating"])
-        c = classify_pr(load_pr(1879, baseRef="release/7.6"), ALERTS)
+        self.assertFalse(classify_pr(load_pr(1841, baseRef="release/7.6"))["gating"])
+        c = classify_pr(load_pr(1879, baseRef="release/7.6"))
         self.assertFalse(c["gating"])
         self.assertNotIn("dependabot", c["categories"])
 
     def test_memdsd_branch_prefix(self):
-        c = classify_pr(make_pr(headRef="bot/me-mdsd-upgrade-2026.12", title="chore: refresh agents"), [])
+        c = classify_pr(make_pr(headRef="bot/me-mdsd-upgrade-2026.12", title="chore: refresh agents"))
         self.assertTrue(c["gating"])
         self.assertEqual(c["categories"], ["memdsd-upgrade"])
         self.assertIn("ME/mdsd upgrade (branch bot/me-mdsd-upgrade-2026.12)", c["notes"])
@@ -268,18 +265,18 @@ class ClassifyFixtureTests(unittest.TestCase):
         }
         for title, categories in cases.items():
             with self.subTest(title=title):
-                self.assertEqual(classify_pr(make_pr(title=title), [])["categories"], categories)
+                self.assertEqual(classify_pr(make_pr(title=title))["categories"], categories)
 
     def test_gcfg_overrides_are_shallow_merged(self):
         gcfg = {"memdsdTitleRegex": r"(?i)(upgrade|bump).*\b(AMA|MetricsExtension|mdsd)\b"}
-        c = classify_pr(load_pr(1814), ALERTS, gcfg)
+        c = classify_pr(load_pr(1814), gcfg)
         self.assertEqual(c["categories"], ["cve", "memdsd-upgrade"])
-        self.assertEqual(classify_pr(load_pr(1841), ALERTS, gcfg)["categories"], ["otel-upgrade"])
+        self.assertEqual(classify_pr(load_pr(1841), gcfg)["categories"], ["otel-upgrade"])
 
 
 class DependabotRuleTests(unittest.TestCase):
     def test_ignored_module_is_close_suggested_not_gating(self):
-        c = classify_pr(load_pr(1766), ALERTS)
+        c = classify_pr(load_pr(1766))
         self.assertTrue(c["closeSuggested"])
         self.assertFalse(c["gating"])
         self.assertIn(
@@ -312,12 +309,12 @@ class DependabotRuleTests(unittest.TestCase):
 
     def test_mixed_ignored_and_shipped_files_still_gate(self):
         files = ["otelcollector/otel-allocator/go.mod", "otelcollector/shared/go.mod"]
-        c = classify_pr(dependabot_pr("github.com/x/y", "otelcollector/shared", files), [])
+        c = classify_pr(dependabot_pr("github.com/x/y", "otelcollector/shared", files))
         self.assertFalse(c["closeSuggested"])
         self.assertTrue(c["gating"])
 
     def test_unknown_files_are_not_close_suggested(self):
-        c = classify_pr(dependabot_pr("github.com/x/y", "otelcollector/prometheusreceiver", None), [])
+        c = classify_pr(dependabot_pr("github.com/x/y", "otelcollector/prometheusreceiver", None))
         self.assertFalse(c["closeSuggested"])
         self.assertTrue(c["gating"])
 
@@ -335,9 +332,70 @@ class DependabotRuleTests(unittest.TestCase):
             with self.subTest(default=d):
                 self.assertIn(d, ignore_all)
 
+    def test_version_update_dirs_mirror_dependabot_yml(self):
+        path = REPO_ROOT / ".github" / "dependabot.yml"
+        if not path.exists():
+            self.skipTest("dependabot.yml not found")
+        expected = {eco: sorted(dirs) for eco, dirs in DEFAULTS["versionUpdateDirs"].items()}
+        self.assertEqual(_version_update_dirs(path.read_text(encoding="utf-8")), expected)
+
+    def test_security_update_outside_version_update_dirs_is_cve(self):
+        c = classify_pr(load_pr(1879))
+        self.assertIn(
+            "Dependabot security update: no version-update entry for gomod /otelcollector/shared/configmap/mp",
+            c["notes"],
+        )
+        bare = classify_pr(load_pr(1879, body=""))  # no advisory id needed
+        self.assertTrue(bare["cve"])
+        self.assertEqual(bare["ids"], [])
+
+    def test_version_update_dirs_are_not_security_updates(self):
+        for files in (load_pr(1852)["files"], None):  # None: the title directory decides
+            with self.subTest(files=files):
+                c = classify_pr(load_pr(1852, files=files))
+                self.assertEqual(c["categories"], ["dependabot"])
+                self.assertFalse(any(note.startswith("Dependabot security update") for note in c["notes"]))
+
+    def test_every_uncovered_manifest_directory_counts(self):
+        files = ["otelcollector/fluent-bit/src/go.mod", "otelcollector/shared/go.sum", "otelcollector/shared/x.go"]
+        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector/fluent-bit/src", files))
+        self.assertTrue(c["cve"])
+        self.assertEqual(
+            [note for note in c["notes"] if note.startswith("Dependabot security update")],
+            ["Dependabot security update: no version-update entry for gomod /otelcollector/shared"],
+        )
+
+    def test_security_update_ecosystems_and_directories(self):
+        cases = [
+            # github-actions entries always cover "/"
+            ("dependabot/github_actions/actions/checkout-5", "Bump actions/checkout from 4 to 5",
+             [".github/workflows/ci.yml"], None),
+            ("dependabot/docker/otelcollector/build/linux/golang-1.26",
+             "Bump golang from 1.25 to 1.26 in /otelcollector/build/linux", ["otelcollector/build/linux/Dockerfile"],
+             "docker /otelcollector/build/linux"),
+            ("dependabot/npm_and_yarn/tools/x/lodash-4.17.21",
+             "[Security] Bump lodash from 4.17.15 to 4.17.21 in /tools/x",
+             ["tools/x/package-lock.json"], "npm /tools/x"),
+            # no manifest among the files: the title directory decides
+            ("dependabot/go_modules/otelcollector/x-1.1", "Bump x from 1.0 to 1.1 in /otelcollector",
+             ["otelcollector/vendor/x.go"], "gomod /otelcollector"),
+            # unknown ecosystem, or no directory at all: no decision
+            ("dependabot/unknown_pm/x-2", "Bump x from 1 to 2 in /otelcollector", ["otelcollector/go.mod"], None),
+            ("dependabot/go_modules/go-group", "Bump the go group across 2 directories with 3 updates", None, None),
+        ]
+        for head, title, files, gap in cases:
+            with self.subTest(head=head):
+                pr = make_pr(author="dependabot", authorIsBot=True, headRef=head, title=title, files=files)
+                c = classify_pr(pr)
+                self.assertEqual(
+                    [note for note in c["notes"] if note.startswith("Dependabot security update")],
+                    [f"Dependabot security update: no version-update entry for {gap}"] if gap else [],
+                )
+                self.assertEqual(c["cve"], gap is not None)
+
     def test_single_opt_main_module_consolidates_and_still_gates(self):
         files = ["otelcollector/shared/go.mod", "otelcollector/shared/go.sum"]
-        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector/shared", files), [])
+        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector/shared", files))
         self.assertTrue(c["consolidate"])
         self.assertTrue(c["gating"])
         self.assertIn(
@@ -347,80 +405,36 @@ class DependabotRuleTests(unittest.TestCase):
         )
 
     def test_root_opt_main_module_matches_exactly(self):
-        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector", ["otelcollector/go.mod", "otelcollector/go.sum"]), [])
+        files = ["otelcollector/go.mod", "otelcollector/go.sum"]
+        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector", files))
         self.assertTrue(c["consolidate"])
         self.assertTrue(any("module otelcollector;" in note for note in c["notes"]))
 
     def test_nested_module_is_not_opt_main(self):
         files = ["otelcollector/fluent-bit/src/go.mod", "otelcollector/fluent-bit/src/go.sum"]
-        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector/fluent-bit/src", files), [])
+        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector/fluent-bit/src", files))
         self.assertFalse(c["consolidate"])
         self.assertTrue(c["gating"])
 
     def test_multi_module_bump_does_not_consolidate(self):
         files = [f"otelcollector/{m}go.{ext}" for m in ("", "shared/") for ext in ("mod", "sum")]
-        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector", files), [])
+        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector", files))
         self.assertFalse(c["consolidate"])
 
     def test_consolidate_falls_back_to_title_directory(self):
-        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector/shared/configmap/ccp", None), [])
+        c = classify_pr(dependabot_pr("golang.org/x/net", "otelcollector/shared/configmap/ccp", None))
         self.assertTrue(c["consolidate"])
 
     def test_human_pr_touching_one_module_does_not_consolidate(self):
         files = ["otelcollector/shared/go.mod", "otelcollector/shared/go.sum"]
-        self.assertFalse(classify_pr(make_pr(files=files, title="bump x/net in shared"), [])["consolidate"])
-
-
-class AlertLinkTests(unittest.TestCase):
-    def test_alert_links_by_manifest_directory(self):
-        c = classify_pr(load_pr(1879), ALERTS)
-        self.assertIn("CVE-2026-116591", c["ids"])  # only the alert carries the CVE id
-        linked = [note for note in c["notes"] if note.startswith("Linked to")]
-        self.assertEqual(len(linked), 1, linked)
-        self.assertTrue(linked[0].startswith("Linked to open Dependabot alert #101 "))
-
-    def test_same_package_in_other_directories_does_not_link(self):
-        others = [a for a in ALERTS if a["number"] != 101]
-        self.assertTrue(any(a["dependency"]["package"]["name"] == "github.com/klauspost/compress" for a in others))
-        c = classify_pr(load_pr(1879), others)
-        self.assertEqual(c["ids"], ["GHSA-FPMH-FRQ8-7RJ8"])  # from the body only
-        self.assertFalse(any(note.startswith("Linked to") for note in c["notes"]))
-
-    def test_alert_must_be_open(self):
-        closed = [dict(a, state="fixed") if a["number"] == 101 else a for a in ALERTS]
-        self.assertNotIn("CVE-2026-116591", classify_pr(load_pr(1879), closed)["ids"])
-
-    def test_unknown_files_use_title_directory(self):
-        self.assertIn("CVE-2026-116591", classify_pr(load_pr(1879, files=None), ALERTS)["ids"])
-        moved = load_pr(1879, files=None, title=load_pr(1879)["title"].replace("/configmap/mp", "/configmap/xx"))
-        self.assertNotIn("CVE-2026-116591", classify_pr(moved, ALERTS)["ids"])
-
-    def test_alert_without_cve_id_adds_ghsa_only(self):
-        pkg, directory = "example.com/synthetic/websocket", "tools/example"
-        pr = dependabot_pr(pkg, directory, [f"{directory}/go.mod", f"{directory}/go.sum"])
-        c = classify_pr(pr, [alert(7, pkg, f"{directory}/go.mod", "GHSA-cfgh-jmpq-rvwx", None)])
-        self.assertTrue(c["cve"])
-        self.assertEqual(c["ids"], ["GHSA-CFGH-JMPQ-RVWX"])
-
-    def test_package_name_must_match_as_a_whole_path(self):
-        manifest = "internal/referenceapp/golang/go.mod"
-        parent = [alert(1, "go.opentelemetry.io/otel", manifest, "GHSA-aaaa-bbbb-cccc", "CVE-2026-0001")]
-        self.assertFalse(classify_pr(load_pr(1852), parent)["cve"])
-        exact = [alert(2, "go.opentelemetry.io/otel/metric", manifest, "GHSA-dddd-eeee-ffff", None)]
-        self.assertEqual(classify_pr(load_pr(1852), exact)["ids"], ["GHSA-DDDD-EEEE-FFFF"])
-        self.assertFalse(classify_pr(load_pr(1853), exact)["cve"])  # otel/sdk/metric
-
-    def test_alerts_only_link_dependabot_prs(self):
-        files = ["otelcollector/shared/configmap/mp/go.mod"]
-        pr = make_pr(title="bump github.com/klauspost/compress in /otelcollector/shared/configmap/mp", files=files)
-        self.assertFalse(classify_pr(pr, ALERTS)["cve"])
+        self.assertFalse(classify_pr(make_pr(files=files, title="bump x/net in shared"))["consolidate"])
 
 
 class IdDetectionTests(unittest.TestCase):
     def test_qid_variants(self):
         body = "Fixes Qualys QID 5020108, QID:5020109, qid#123456 and QID-5020110; QID 1234 is too short."
         self.assertEqual(
-            classify_pr(make_pr(body=body), [])["ids"], ["QID-123456", "QID-5020108", "QID-5020109", "QID-5020110"]
+            classify_pr(make_pr(body=body))["ids"], ["QID-123456", "QID-5020108", "QID-5020109", "QID-5020110"]
         )
 
     def test_qid_table_column(self):
@@ -432,20 +446,20 @@ class IdDetectionTests(unittest.TestCase):
             "\n"
             "| Build | Count |\n|---|---|\n| 134903 | 12345 |\n"
         )
-        c = classify_pr(make_pr(body=body), [])
+        c = classify_pr(make_pr(body=body))
         self.assertTrue(c["gating"])
         self.assertEqual(c["ids"], ["QID-5020108", "QID-5020111"])
 
     def test_go_ghsa_and_lowercase_ids(self):
-        c = classify_pr(make_pr(title="fix: go-2026-1234", body="cve-2026-12345 / ghsa-2345-6789-cfgh, GO-2025-99999"), [])
+        c = classify_pr(make_pr(title="fix: go-2026-1234", body="cve-2026-12345 / ghsa-2345-6789-cfgh, GO-2025-99999"))
         self.assertEqual(c["ids"], ["CVE-2026-12345", "GHSA-2345-6789-CFGH", "GO-2025-99999", "GO-2026-1234"])
         self.assertEqual(c["categories"], ["cve"])
 
     def test_cve_remediation_phrase(self):
-        c = classify_pr(make_pr(body="Routine cve remediation for the shared modules."), [])
+        c = classify_pr(make_pr(body="Routine cve remediation for the shared modules."))
         self.assertTrue(c["cve"])
         self.assertEqual(c["ids"], [])
-        self.assertFalse(classify_pr(make_pr(body="CVE scanning is noisy; no remediation needed."), [])["cve"])
+        self.assertFalse(classify_pr(make_pr(body="CVE scanning is noisy; no remediation needed."))["cve"])
 
 
 class ParseDependabotTitleTests(unittest.TestCase):
@@ -494,11 +508,12 @@ class ParseDependabotTitleTests(unittest.TestCase):
 class PrNeedsTests(unittest.TestCase):
     def test_ready_states(self):
         self.assertEqual(pr_needs(make_pr()), ["merge (approved, checks green)"])
-        self.assertEqual(pr_needs(make_pr(autoMerge=True)), ["auto-merge pending"])
+        self.assertEqual(pr_needs(make_pr(mergeByTrain=True)), ["the train merges it (approved, checks green)"])
         self.assertEqual(pr_needs(make_pr(checks=None)), ["merge (approved, checks green)"])
 
     def test_everything_outstanding_in_stable_order(self):
-        pr = make_pr(draft=True, mergeable="CONFLICTING", checks="FAILURE", reviewDecision="REVIEW_REQUIRED", autoMerge=True)
+        pr = make_pr(draft=True, mergeable="CONFLICTING", checks="FAILURE", reviewDecision="REVIEW_REQUIRED",
+                     mergeByTrain=True)
         self.assertEqual(pr_needs(pr), ["mark ready for review", "resolve merge conflicts", "fix failing checks", "approval"])
 
     def test_check_and_review_states(self):
@@ -506,7 +521,7 @@ class PrNeedsTests(unittest.TestCase):
             ({"checks": "ERROR"}, ["fix failing checks"]),
             ({"checks": "PENDING"}, ["wait for checks"]),
             ({"checks": "EXPECTED", "reviewDecision": "CHANGES_REQUESTED"}, ["wait for checks", "address requested changes"]),
-            ({"reviewDecision": None, "autoMerge": True}, ["approval"]),
+            ({"reviewDecision": None, "mergeByTrain": True}, ["approval"]),
             ({"mergeable": "UNKNOWN"}, ["merge (approved, checks green)"]),
         ]
         for overrides, expected in cases:
@@ -519,12 +534,40 @@ class PrNeedsTests(unittest.TestCase):
             1657: ["resolve merge conflicts", "fix failing checks"],
             1879: ["fix failing checks", "approval"],
             1841: ["merge (approved, checks green)"],
-            1833: ["auto-merge pending"],
+            1833: ["merge (approved, checks green)"],
             1865: ["mark ready for review", "approval"],
         }
         for n, expected in cases.items():
             with self.subTest(pr=n):
                 self.assertEqual(pr_needs(load_pr(n)), expected)
+
+
+class MergeEligibleTests(unittest.TestCase):
+    def test_bot_authors_with_the_label_or_a_train_branch(self):
+        cases = [
+            ({"author": "dependabot", "headRef": "dependabot/go_modules/x-1.1", "labels": [LABEL]}, True),
+            ({"author": "dependabot", "headRef": "dependabot/go_modules/x-1.1", "labels": ["dependencies"]}, False),
+            ({"author": "azure-monitor-assistant", "headRef": "bot/release-7.7.0"}, True),
+            ({"author": "azure-monitor-assistant", "headRef": "bot/release-notes-7.7.0"}, True),
+            ({"author": "azure-monitor-assistant", "headRef": "bot/me-mdsd-upgrade-2027-01-05"}, True),
+            ({"author": "azure-monitor-assistant", "headRef": "sre-agent/bump-x"}, False),
+            ({"author": "azure-monitor-assistant", "headRef": "sre-agent/bump-x", "labels": ["Release-Gating"]}, True),
+            ({"author": "renovate", "headRef": "bot/release-7.7.0", "labels": [LABEL]}, False),
+        ]
+        for overrides, expected in cases:
+            with self.subTest(**{k: str(v) for k, v in overrides.items()}):
+                self.assertEqual(merge_eligible(make_pr(authorIsBot=True, **overrides)), expected)
+
+    def test_humans_are_never_eligible(self):
+        self.assertFalse(merge_eligible(make_pr(labels=[LABEL], headRef="bot/release-7.7.0")))
+        self.assertFalse(merge_eligible(make_pr(author="dependabot", authorIsBot=False, labels=[LABEL])))
+
+    def test_configured_authors_and_label(self):
+        pr = make_pr(author="dependabot", authorIsBot=True, headRef="dependabot/go_modules/x-1.1",
+                     labels=["Block-Release"])
+        self.assertTrue(merge_eligible(pr, ["Dependabot[bot]"], label="block-release"))
+        self.assertFalse(merge_eligible(pr, ["azure-monitor-assistant[bot]"], label="block-release"))
+        self.assertFalse(merge_eligible(pr))
 
 
 class DecideGatingSetTests(unittest.TestCase):
@@ -557,7 +600,7 @@ class DecideGatingSetTests(unittest.TestCase):
             load_pr(1852),  # new non-CVE Dependabot PR after the freeze
             load_pr(1853),  # in the frozen set, label not applied yet
             load_pr(1868),  # CVE
-            load_pr(1879),  # CVE via alert
+            load_pr(1879),  # CVE: no version-update entry for its directory
             load_pr(1833, labels=[LABEL]),  # labeled by a human after the freeze
         ]
         gstate = {"labeled": {"1841": T0}, "waived": {}, "frozenSet": [1841, 1853], "rolled": []}
@@ -637,19 +680,18 @@ class DecideGatingSetTests(unittest.TestCase):
 
 class PurityTests(unittest.TestCase):
     def test_inputs_are_not_mutated(self):
-        node = load_node(1879)
-        node_before = copy.deepcopy(node)
-        pr = normalize_pr_graphql(node)
-        self.assertEqual(node, node_before)
+        fx = load_fixture(1879)
+        fx_before = copy.deepcopy(fx)
+        pr = normalize_pr_rest(fx["pull"], fx["files"], fx["status"])
+        self.assertEqual(fx, fx_before)
 
-        alerts_before = copy.deepcopy(ALERTS)
         gcfg = {"optMainModules": ["otelcollector/shared/configmap/mp"]}
         gcfg_before = copy.deepcopy(gcfg)
         pr_before = copy.deepcopy(pr)
-        classify_pr(pr, ALERTS, gcfg)
+        classify_pr(pr, gcfg)
         pr_needs(pr)
+        merge_eligible(pr)
         self.assertEqual(pr, pr_before)
-        self.assertEqual(ALERTS, alerts_before)
         self.assertEqual(gcfg, gcfg_before)
 
         prs = [load_pr(1841, labels=[LABEL]), load_pr(1852), load_pr(1853), load_pr(1879), load_pr(1833, labels=[LABEL])]
@@ -674,16 +716,19 @@ class PurityTests(unittest.TestCase):
         self.assertNotIn(1, result["gating"])
 
 
-def _ignore_all_dirs(text: str) -> list[str]:
-    """Directories of .github/dependabot.yml update entries that ignore every dependency."""
+def _dependabot_entries(text: str) -> list[dict]:
+    """The update entries of .github/dependabot.yml: ecosystem, directories, ignores and open-PR limit."""
     blocks: list[dict] = []
     current: dict | None = None
     for raw in text.splitlines():
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
             continue
-        if re.match(r"^\s*-\s+package-ecosystem:", line):
-            current = {"dirs": [], "all": False, "restricted": False, "listing": False}
+        m = re.match(r'^\s*-\s+package-ecosystem:\s*"?([^"]+?)"?\s*$', line)
+        if m:
+            # Dependabot's default open-pull-requests-limit is 5.
+            current = {"ecosystem": m.group(1), "dirs": [], "all": False, "restricted": False, "listing": False,
+                       "limit": 5}
             blocks.append(current)
             continue
         if current is None:
@@ -704,7 +749,25 @@ def _ignore_all_dirs(text: str) -> list[str]:
             current["all"] = True
         if "update-types" in line or "versions:" in line:
             current["restricted"] = True
-    return sorted({d.strip("/") for b in blocks if b["all"] and not b["restricted"] for d in b["dirs"]})
+        m = re.match(r"^\s*open-pull-requests-limit:\s*(\d+)\s*$", line)
+        if m:
+            current["limit"] = int(m.group(1))
+    return blocks
+
+
+def _ignore_all_dirs(text: str) -> list[str]:
+    """Directories of update entries that ignore every dependency."""
+    return sorted({d.strip("/") for b in _dependabot_entries(text) if b["all"] and not b["restricted"]
+                   for d in b["dirs"]})
+
+
+def _version_update_dirs(text: str) -> dict:
+    """Ecosystem -> directories of update entries that open version-update PRs."""
+    out: dict = {}
+    for b in _dependabot_entries(text):
+        if not (b["all"] and not b["restricted"]) and b["limit"] > 0:
+            out.setdefault(b["ecosystem"], set()).update(b["dirs"])
+    return {eco: sorted(dirs) for eco, dirs in out.items()}
 
 
 if __name__ == "__main__":

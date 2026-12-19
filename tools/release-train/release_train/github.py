@@ -1,41 +1,62 @@
-"""Minimal GitHub REST/GraphQL client. Every mutation goes through the guard."""
+"""Minimal GitHub REST client, scoped to one repository. Every mutation goes through the guard."""
 from __future__ import annotations
 
 import base64
+import json
 import urllib.parse
 
 from . import net
+from .guard import Stopped
+
+MAX_PR_FILES = 3000  # GitHub lists at most this many files of a pull request
+_PASSING = ("success", "neutral", "skipped")
+_DECIDING_REVIEWS = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+
+
+class ActorMismatch(Stopped):
+    """A write's response names another GitHub account than the agent's: nothing more may be written this run."""
 
 
 class GitHub:
     API = "https://api.github.com"
 
-    def __init__(self, token: str, owner: str, repo: str, guard, log, request=None, raw=None):
+    def __init__(self, token: str | None, owner: str, repo: str, guard, log, request=None, raw=None,
+                 actor: str | None = None):
         self.token = token
         self.owner = owner
         self.repo = repo
         self.guard = guard
         self.log = log
+        self.actor = actor
+        self.actor_mismatch = False
         self._request = request or net.request_json
         self._raw = raw or net.request
         self._permissions: dict = {}
         self._trees: dict = {}
+        self._status: dict = {}  # (number, head sha) -> (review, checks), for one tick
 
     @property
     def repo_url(self) -> str:
         return f"https://github.com/{self.owner}/{self.repo}"
 
     def _headers(self, accept: str | None = None) -> dict:
-        return {
-            "Authorization": f"Bearer {self.token}",
-            "Accept": accept or "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
+        headers = {"Accept": accept or "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        return headers
 
     def _url(self, path: str, params: dict | None = None) -> str:
-        url = path if path.startswith("http") else f"{self.API}{path}"
+        """The API URL for `path`; refuses anything but this repository's /repos/{owner}/{repo} or below it."""
+        url = f"{self.API}{path}"
+        parts = urllib.parse.urlsplit(url)
+        root = f"/repos/{self.owner}/{self.repo}"
+        segments = urllib.parse.unquote(parts.path).split("/")
+        if (parts.scheme != "https" or parts.netloc != "api.github.com" or parts.fragment or "\\" in url
+                or not (parts.path == root or parts.path.startswith(root + "/"))
+                or any(segment in (".", "..") for segment in segments)):
+            raise ValueError(f"refusing a GitHub API call outside {self.owner}/{self.repo}: {path[:200]}")
         if params:
-            url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
+            url += ("&" if parts.query else "?") + urllib.parse.urlencode(params)
         return url
 
     def rp(self, path: str = "") -> str:
@@ -51,27 +72,53 @@ class GitHub:
         for page in range(1, max_pages + 1):
             params["page"] = page
             data = self.get(path, params) or []
-            if isinstance(data, dict):  # e.g. {"total_count":..., "items": [...]}
-                data = data.get("items") or data.get("workflow_runs") or []
+            total = None
+            if isinstance(data, dict):  # {"total_count": ..., "check_runs": [...]}
+                total = data.get("total_count")
+                data = data.get("check_runs") or []
             out.extend(data)
-            if len(data) < params["per_page"]:
+            if len(data) < params["per_page"] or (total is not None and len(out) >= total):
                 break
         return out
 
     def mutate(self, method: str, path: str, body=None, desc: str = "", needs_result: bool = False,
                bypass: bool = False, params: dict | None = None):
+        url = self._url(path, params)  # before the guard, so a refused path is never logged or recorded as an action
+        if self.actor_mismatch:
+            raise ActorMismatch("an earlier GitHub write was made as another account: the run writes nothing more")
         if not self.guard.permit(desc or f"{method} {path}", needs_result=needs_result, bypass=bypass):
             return None
-        return self._request(method, self._url(path, params), self._headers(), body)
+        result = self._request(method, url, self._headers(), body)
+        if method.upper() == "POST":
+            self._check_actor(result)
+        return result
 
-    def graphql(self, query: str, variables: dict | None = None, desc: str | None = None, bypass: bool = False):
-        if desc is not None and not self.guard.permit(desc, bypass=bypass):
-            return None
-        data = self._request("POST", f"{self.API}/graphql", self._headers(), {"query": query, "variables": variables or {}},
-                             retries=None if desc is None else 0)
-        if data and data.get("errors"):
-            raise net.HttpError(200, "POST", "graphql", str(data["errors"])[:500])
-        return (data or {}).get("data")
+    def _check_actor(self, result):
+        """A created issue, comment, PR or reaction names its author: it must be the agent's GitHub App. (An updated
+        object names its original creator instead, so only creations are checked.)"""
+        user = result.get("user") if isinstance(result, dict) else None
+        login = user.get("login") if isinstance(user, dict) else None
+        if self.actor and isinstance(login, str) and login.lower() != self.actor.lower():
+            self.actor_mismatch = True
+            raise ActorMismatch(f"a GitHub write was made as {login}, not as {self.actor}: the run writes nothing "
+                                "more")
+
+    def rest_raw(self, method: str, path: str, body=None) -> tuple:
+        """(status, data, headers) for every HTTP status: `path` is relative to /repos/{owner}/{repo}, data is the
+        parsed JSON (None when empty or not JSON) and headers have lower-case names. Unguarded (the lease and the
+        startup checks use it); raises net.HttpError only on transport errors."""
+        url = self._url(self.rp(path))
+        try:
+            status, headers, raw = self._raw(method.upper(), url, self._headers(), body)
+        except net.HttpError as exc:
+            if not exc.status:
+                raise
+            status, headers, raw = exc.status, exc.headers, (exc.body or "").encode("utf-8")
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else None
+        except (ValueError, RecursionError):
+            data = None
+        return int(status), data, {str(k).lower(): v for k, v in (headers or {}).items()}
 
     # --- issues -------------------------------------------------------------
     def list_issues(self, labels: str, state: str = "open", max_pages: int = 5, since: str | None = None) -> list:
@@ -148,33 +195,10 @@ class GitHub:
                         f"create label '{name}'", bypass=bypass)
 
     # --- pulls --------------------------------------------------------------
-    # Fields gating.normalize_pr_graphql reads, plus the node id (auto-merge needs it).
-    PR_FIELDS = (
-        "id number title body url isDraft createdAt author{login __typename} headRefName baseRefName "
-        "labels(first:50){nodes{name}} assignees(first:20){nodes{login}} reviewDecision mergeable "
-        "autoMergeRequest{enabledAt} files(first:100){totalCount nodes{path}} headRefOid "
-        "commits(last:1){nodes{commit{statusCheckRollup{state}}}}"
-    )
-
     def open_pulls(self, base: str) -> list:
+        """Open PRs to `base`, oldest first (no mergeable fields: the list endpoint doesn't compute them)."""
         return self.paginate(self.rp("/pulls"), {"state": "open", "base": base, "sort": "created", "direction": "asc"},
                              max_pages=10)
-
-    def open_pulls_detailed(self, base: str, page_size: int = 40, max_pages: int = 10) -> list:
-        """Open PRs to `base` as raw GraphQL nodes, oldest first."""
-        query = ("query($o:String!,$r:String!,$b:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){"
-                 "pullRequests(states:OPEN,baseRefName:$b,first:$n,after:$c,orderBy:{field:CREATED_AT,direction:ASC}){"
-                 "pageInfo{hasNextPage endCursor} nodes{" + self.PR_FIELDS + "}}}}")
-        nodes, cursor = [], None
-        for _ in range(max_pages):
-            data = self.graphql(query, {"o": self.owner, "r": self.repo, "b": base, "n": page_size, "c": cursor}) or {}
-            conn = (data.get("repository") or {}).get("pullRequests") or {}
-            nodes.extend(n for n in conn.get("nodes") or [] if n)
-            page = conn.get("pageInfo") or {}
-            if not page.get("hasNextPage"):
-                break
-            cursor = page.get("endCursor")
-        return nodes
 
     def pulls_for_head(self, branch: str, state: str = "open") -> list:
         return self.get(self.rp("/pulls"), {"head": f"{self.owner}:{branch}", "state": state, "per_page": 20}) or []
@@ -182,58 +206,100 @@ class GitHub:
     def get_pull(self, number: int) -> dict:
         return self.get(self.rp(f"/pulls/{number}"))
 
-    def pull_files(self, number: int) -> list:
-        return self.paginate(self.rp(f"/pulls/{number}/files"), max_pages=30)
+    def pull_files(self, number: int) -> list | None:
+        """Changed file names, or None when the PR reaches GitHub's MAX_PR_FILES listing limit (the list is cut)."""
+        files = self.paginate(self.rp(f"/pulls/{number}/files"), max_pages=MAX_PR_FILES // 100)
+        if len(files) >= MAX_PR_FILES:
+            return None
+        return [f["filename"] for f in files]
 
     def pulls_for_commit(self, sha: str) -> list:
         return self.get(self.rp(f"/commits/{sha}/pulls")) or []
 
-    def create_pull(self, title: str, head: str, base: str, body: str, draft: bool = False) -> dict | None:
+    def reviews(self, number: int) -> list:
+        """Reviews of a PR, oldest first."""
+        return self.paginate(self.rp(f"/pulls/{number}/reviews"), max_pages=10)
+
+    def check_runs(self, sha: str) -> list:
+        """The latest check run of each check on a commit (GitHub's default filter=latest drops re-run attempts)."""
+        return self.paginate(self.rp(f"/commits/{sha}/check-runs"), max_pages=10)
+
+    def combined_status(self, sha: str) -> dict:
+        return self.get(self.rp(f"/commits/{sha}/status")) or {}
+
+    def pr_status(self, number: int, pull: dict | None = None) -> dict:
+        """What merging a PR depends on. `pull` is a `get_pull` response (the list endpoint has no mergeable fields);
+        the review and checks are cached by (number, head sha) for the life of this client, i.e. one tick.
+
+        review: per non-bot reviewer the last APPROVED, CHANGES_REQUESTED or DISMISSED review counts; any
+        CHANGES_REQUESTED wins, else any APPROVED, else REVIEW_REQUIRED.
+        checks: FAILURE, PENDING, SUCCESS, or None when no check run or status exists yet.
+        """
+        pull = pull or self.get_pull(number)
+        sha = (pull.get("head") or {}).get("sha")
+        key = (number, sha)
+        if key not in self._status:
+            self._status[key] = (self._review(number), self._checks(sha) if sha else None)
+        review, checks = self._status[key]
+        return {
+            "number": number,
+            "state": pull.get("state"),
+            "merged": bool(pull.get("merged")),
+            "draft": bool(pull.get("draft")),
+            "base": (pull.get("base") or {}).get("ref"),
+            "headSha": sha,
+            "mergeableState": pull.get("mergeable_state"),
+            "mergeable": pull.get("mergeable"),
+            "review": review,
+            "checks": checks,
+        }
+
+    def _review(self, number: int) -> str:
+        last: dict = {}
+        for review in self.reviews(number):
+            user = review.get("user") or {}
+            if not user.get("login") or user.get("type") == "Bot" or review.get("state") not in _DECIDING_REVIEWS:
+                continue
+            last[user["login"].lower()] = review["state"]
+        if "CHANGES_REQUESTED" in last.values():
+            return "CHANGES_REQUESTED"
+        if "APPROVED" in last.values():
+            return "APPROVED"
+        return "REVIEW_REQUIRED"
+
+    def _checks(self, sha: str) -> str | None:
+        runs = self.check_runs(sha)
+        combined = self.combined_status(sha)
+        state, statuses = combined.get("state"), combined.get("total_count") or 0
+        if state in ("failure", "error") or any(
+                run.get("status") == "completed" and run.get("conclusion") not in _PASSING for run in runs):
+            return "FAILURE"
+        if (state == "pending" and statuses > 0) or any(run.get("status") != "completed" for run in runs):
+            return "PENDING"
+        if runs or statuses:
+            return "SUCCESS"
+        return None
+
+    def create_pull(self, title: str, head: str, base: str, body: str) -> dict | None:
         return self.mutate("POST", self.rp("/pulls"), {"title": title, "head": head, "base": base, "body": body,
-                                                     "draft": draft, "maintainer_can_modify": True},
+                                                     "maintainer_can_modify": True},
                            f"open PR '{title}' ({head} -> {base})", needs_result=True)
 
     def update_pull(self, number: int, **fields):
         return self.mutate("PATCH", self.rp(f"/pulls/{number}"), fields, f"update PR #{number} ({', '.join(fields)})")
 
-    def request_team_review(self, number: int, team: str):
-        return self.mutate("POST", self.rp(f"/pulls/{number}/requested_reviewers"), {"team_reviewers": [team]},
-                           f"request review from @{self.owner}/{team} on #{number}")
-
-    def enable_auto_merge(self, node_id: str, number: int):
-        query = ("mutation($id:ID!){enablePullRequestAutoMerge(input:{pullRequestId:$id,mergeMethod:SQUASH})"
-                 "{pullRequest{number autoMergeRequest{enabledAt}}}}")
-        return self.graphql(query, {"id": node_id}, desc=f"enable auto-merge (squash) on #{number}")
-
-    def mark_ready(self, node_id: str, number: int):
-        query = "mutation($id:ID!){markPullRequestReadyForReview(input:{pullRequestId:$id}){pullRequest{isDraft}}}"
-        return self.graphql(query, {"id": node_id}, desc=f"mark PR #{number} ready for review")
-
-    def pr_status(self, numbers: list) -> dict:
-        """number -> {reviewDecision, mergeable, mergeStateStatus, checks, isDraft, autoMerge}."""
-        out = {}
-        for i in range(0, len(numbers), 20):
-            chunk = numbers[i:i + 20]
-            fields = " ".join(
-                f"p{n}: pullRequest(number:{int(n)}){{number isDraft reviewDecision mergeable mergeStateStatus "
-                f"autoMergeRequest{{enabledAt}} commits(last:1){{nodes{{commit{{statusCheckRollup{{state}}}}}}}}}}"
-                for n in chunk)
-            query = f"query($o:String!,$r:String!){{repository(owner:$o,name:$r){{{fields}}}}}"
-            data = self.graphql(query, {"o": self.owner, "r": self.repo}) or {}
-            for node in (data.get("repository") or {}).values():
-                if not node:
-                    continue
-                commits = ((node.get("commits") or {}).get("nodes") or [{}])
-                rollup = ((commits[0] or {}).get("commit") or {}).get("statusCheckRollup") or {}
-                out[node["number"]] = {
-                    "isDraft": node.get("isDraft"),
-                    "reviewDecision": node.get("reviewDecision"),
-                    "mergeable": node.get("mergeable"),
-                    "mergeStateStatus": node.get("mergeStateStatus"),
-                    "checks": rollup.get("state"),
-                    "autoMerge": bool(node.get("autoMergeRequest")),
-                }
-        return out
+    def merge_pull(self, number: int, head_sha: str, title: str) -> dict | None:
+        """Squash-merge at `head_sha`. 405 (not mergeable yet) and 409 (the head moved) return
+        {"merged": False, "status": <code>}: the caller tries again next tick. A dry run logs the merge it would make
+        and returns None, so the tick goes on to list every other merge."""
+        try:
+            return self.mutate("PUT", self.rp(f"/pulls/{number}/merge"),
+                               {"merge_method": "squash", "sha": head_sha, "commit_title": f"{title} (#{number})"},
+                               f"squash-merge PR #{number} at {head_sha[:8]}")
+        except net.HttpError as exc:
+            if exc.status in (405, 409):
+                return {"merged": False, "status": exc.status}
+            raise
 
     # --- git data -------------------------------------------------------------
     def branch_sha(self, branch: str) -> str:
@@ -287,12 +353,15 @@ class GitHub:
         return None
 
     def commit_files(self, branch: str, base_sha: str, files: dict, message: str, deletions=(),
-                     modes: dict | None = None) -> str | None:
-        """Create a commit on top of base_sha with full-file contents and point `branch` at it.
+                     modes: dict | None = None) -> str:
+        """Commit "the tree of base_sha + files - deletions" to `branch` and return the branch's new head.
 
-        Existing files keep their git mode; new files use `modes[path]` or 100644. Every write goes through
-        mutate(), so a stop that lands mid-commit leaves the branch as it was. Objects already written stay
-        unreferenced, and the next attempt starts again from base_sha.
+        Existing files keep their git mode; new files use `modes[path]` or 100644. The branch is never forced: a new
+        branch starts at base_sha; an existing one gets the commit on top of its head when it already contains
+        base_sha (nothing is written when its tree is already the new tree), on base_sha when it is behind it, and
+        as a merge commit [head, base_sha] when they diverged. A 422 from the fast-forward ref update (someone else
+        moved the branch) propagates and the caller retries next tick. Every write goes through mutate(), so a stop
+        that lands mid-commit leaves the branch as it was; objects already written stay unreferenced.
         """
         what = f"{branch} ({message.splitlines()[0]})"
         base_tree = self.get_commit(base_sha)["tree"]["sha"]
@@ -308,28 +377,30 @@ class GitHub:
             tree.append({"path": path, "mode": self.path_mode(base_tree, path) or "100644", "type": "blob", "sha": None})
         new_tree = self.mutate("POST", self.rp("/git/trees"), {"base_tree": base_tree, "tree": tree},
                                f"create the tree for {what}", needs_result=True)
+        head = self.ref_exists(branch)
+        parents = [base_sha]
+        if head:
+            status = self.compare(base_sha, head).get("status")
+            if status in ("ahead", "identical"):
+                if self.get_commit(head)["tree"]["sha"] == new_tree["sha"]:
+                    return head
+                parents = [head]
+            elif status != "behind":
+                parents = [head, base_sha]
         commit = self.mutate("POST", self.rp("/git/commits"),
-                             {"message": message, "tree": new_tree["sha"], "parents": [base_sha]},
+                             {"message": message, "tree": new_tree["sha"], "parents": parents},
                              f"create the commit for {what}", needs_result=True)
-        if self.ref_exists(branch):
-            self.mutate("PATCH", self.rp(f"/git/refs/heads/{branch}"), {"sha": commit["sha"], "force": True},
+        if head:
+            self.mutate("PATCH", self.rp(f"/git/refs/heads/{branch}"), {"sha": commit["sha"], "force": False},
                         f"move branch {what} to {commit['sha'][:8]}", needs_result=True)
         else:
             self.mutate("POST", self.rp("/git/refs"), {"ref": f"refs/heads/{branch}", "sha": commit["sha"]},
                         f"create branch {what} at {commit['sha'][:8]}", needs_result=True)
         return commit["sha"]
 
-    # --- misc -------------------------------------------------------------------
-    def dependabot_alerts(self) -> list:
-        try:
-            return self.paginate(self.rp("/dependabot/alerts"), {"state": "open"}, max_pages=10)
-        except net.HttpError as exc:
-            if exc.status in (403, 404):
-                self.log(f"WARN: cannot read Dependabot alerts ({exc.status}); CVE detection uses PR text only")
-                return []
-            raise
-
+    # --- releases -------------------------------------------------------------
     def release_by_tag(self, tag: str) -> dict | None:
+        """The published release with this tag (GitHub hides drafts from this endpoint), or None."""
         try:
             return self.get(self.rp(f"/releases/tags/{urllib.parse.quote(tag)}"))
         except net.HttpError as exc:
@@ -337,15 +408,11 @@ class GitHub:
                 return None
             raise
 
-    def create_release(self, tag: str, name: str, body: str, target: str, prerelease: bool = True) -> dict | None:
-        return self.mutate("POST", self.rp("/releases"), {"tag_name": tag, "name": name, "body": body,
-                                                        "target_commitish": target, "prerelease": prerelease},
-                           f"create GitHub prerelease {tag}", needs_result=True)
+    def releases(self) -> list:
+        """Releases, newest first, drafts included."""
+        return self.paginate(self.rp("/releases"), max_pages=5)
 
-    def upload_asset(self, release: dict, name: str, data: bytes, content_type: str = "application/octet-stream"):
-        if not self.guard.permit(f"upload release asset {name} ({len(data)} bytes) to {release.get('tag_name')}"):
-            return None
-        url = release["upload_url"].split("{", 1)[0] + "?" + urllib.parse.urlencode({"name": name})
-        headers = self._headers()
-        headers["Content-Type"] = content_type
-        return self._request("POST", url, headers, data, timeout=600)
+    def create_release(self, tag: str, name: str, body: str, target: str) -> dict | None:
+        return self.mutate("POST", self.rp("/releases"), {"tag_name": tag, "name": name, "body": body,
+                                                        "target_commitish": target, "draft": True, "prerelease": True},
+                           f"create draft GitHub prerelease {tag}", needs_result=True)

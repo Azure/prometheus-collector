@@ -4,23 +4,24 @@ Every tick builds a fresh Train from the issues and runs it once, like the sched
 """
 from __future__ import annotations
 
+import hashlib
 import html
 import json
 import unittest
 from datetime import timedelta
+from unittest import mock
 
-from release_train import releasenotes
-from release_train.machine import ACTION_BY, ENV_BY
+from release_train import memdsd, releasenotes
 from release_train.safefly import SafeFly
 from release_train.tz import fmt_pt, parse_iso
-from tests.fakes import NOTES_PATH, SKILL_PIPELINE, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World
+from tests.fakes import NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World
 from tests.test_core import load_cfg, utc
+from tests.test_memdsd import CURRENT, pin_files
 
 CY, NEXT_CY = "2027-01-12", "2027-01-26"
 START = utc(2027, 1, 5, 13, 45)  # go-live: Tue, 15 minutes before the first cycle's prep (06:00 PST)
 PREFIX = "[prometheus-collector release"
 STOP_LABEL, GATING_LABEL = "release-train-stopped", "release-gating"
-RUN_URL = f"{FakeAdo.BASE}/_build/results?buildId=1"
 OLD_TAG = "7.6.0-main-12-10-2026-4dbb8a7f"
 HOTFIX_TAG = "7.7.0-main-01-06-2027-0badc0de"
 ROLLOUT_PARAMS = {"releaseTrain": "stable", "rolloutType": "normal", "overrideExtensionVersion": "auto"}
@@ -266,13 +267,12 @@ class Drive:
 
 
 class ControlIssueTest(unittest.TestCase):
-    def test_go_live_creates_and_pins_the_control_issue(self):
+    def test_go_live_creates_the_control_issue(self):
         d = Drive(self).go_live()
         w = d.w
         issue = w.control_issue()
         self.assertEqual(issue["title"], "Release train control")
         self.assertEqual(labels(issue), {"release-train"})
-        self.assertEqual(w.gh.pinned, [issue["number"]])
         self.assertLessEqual({"release-train", STOP_LABEL, GATING_LABEL}, set(w.gh.repo_labels))
         self.assertIsNone(w.cycle_issue(CY), "the first cycle starts at its prep, not at go-live")
         self.assertEqual(w.emails, [])
@@ -286,9 +286,7 @@ class ControlIssueTest(unittest.TestCase):
         self.assertEqual(w.tick(dry_run=True), 0)
         self.assertIn("DRY-RUN: there is no control issue; the train state stays in memory for this run", w.logs)
         self.assertIn(f"DRY-RUN: cycle {CY} runs in memory only", w.logs)
-        self.assertEqual(w.control("stop", "a test", dry_run=True), 0)
-        self.assertIn("DRY-RUN: there is no control issue yet; nothing to change", w.logs)
-        writes = [c for c in w.gh.calls if c[0] != "GET" and not c[1].endswith("/graphql")]
+        writes = [c for c in w.gh.calls if c[0] != "GET"]
         self.assertEqual(writes, [])
         self.assertEqual((w.issues(), w.emails, w.ado.queued), ([], [], []))
 
@@ -392,78 +390,6 @@ class StopResumeTest(unittest.TestCase):
         self.assertNotIn("stopped", w.control_state())
         self.assertIn(f"{PREFIX}] RESUMED: release train resumed by @bob", w.subjects())
 
-    def test_pipeline_variable_stops_and_resumes_the_train(self):
-        d = Drive(self).go_live().prep()
-        w = d.w
-        w.env["RELEASE_TRAIN_ENABLED"] = "false"
-        d.later(minutes=15)
-        d.tick()
-        rec = w.control_state()["stopped"]
-        self.assertEqual((rec["source"], rec["by"], rec["reason"]),
-                         ("env", ENV_BY, "RELEASE_TRAIN_ENABLED is set to false"))
-        self.assertIn(f"{PREFIX}] STOPPED: release train stopped by {ENV_BY}", w.subjects())
-        w.env["RELEASE_TRAIN_ENABLED"] = "true"
-        d.later(minutes=15)
-        d.tick()
-        self.assertNotIn("stopped", w.control_state())
-        self.assertIn(f"{PREFIX}] RESUMED: release train resumed by {ENV_BY}", w.subjects())
-
-    def test_control_runs_stop_and_resume_without_the_tick_lock(self):
-        d = Drive(self).go_live().prep()
-        w = d.w
-        n = d.control_n()
-        stop_by, resume_by = ACTION_BY.format("stop"), ACTION_BY.format("resume")
-        d.later(minutes=5)
-        self.assertEqual(w.control("stop", "emergency release of 7.6.1"), 0)
-        rec = w.control_state()["stopped"]
-        self.assertEqual({k: rec.get(k) for k in ("source", "by", "reason", "url")},
-                         {"source": "action", "by": stop_by, "reason": "emergency release of 7.6.1", "url": RUN_URL})
-        self.assertIn(STOP_LABEL, labels(w.gh.items[n]))
-        self.assertEqual(w.subjects("STOPPED"), [f"{PREFIX}] STOPPED: release train stopped by {stop_by}"])
-
-        self.assertEqual(w.control("stop", "again"), 0)
-        self.assertTrue(w.bot_comments(n)[-1].startswith(
-            f"Stop requested by {stop_by}: the train is already stopped (since "), w.bot_comments(n)[-1])
-        d.later(minutes=10)
-        d.tick()
-        self.assertEqual(len(w.subjects("STOPPED")), 1)
-        self.assertEqual(w.control_state()["stopped"]["source"], "action")
-
-        self.assertEqual(w.control("resume"), 0)
-        self.assertNotIn(STOP_LABEL, labels(w.gh.items[n]))
-        self.assertEqual(w.bot_comments(n)[-1],
-                         f"Resume requested by {resume_by}: removed the `{STOP_LABEL}` label. The next tick (within "
-                         "15 minutes) re-syncs, resumes the train and emails a confirmation.")
-        self.assertIn("stopped", w.control_state(), "the next tick resumes the train")
-        d.later(minutes=15)
-        d.tick()
-        self.assertNotIn("stopped", w.control_state())
-        self.assertEqual(w.subjects("RESUMED"), [f"{PREFIX}] RESUMED: release train resumed by {resume_by}"])
-
-    def test_a_stop_from_a_control_run_during_a_tick_is_kept(self):
-        d = Drive(self).go_live().prep()
-        w = d.w
-        real, codes = w.gh.request, []
-
-        def request(method, url, *args, **kwargs):
-            # The control run lands while the tick is between loading the control issue and saving it.
-            if not codes and method == "GET" and "/issues/comments" in url:
-                codes.append(w.control("stop", "a control run during a tick"))
-            return real(method, url, *args, **kwargs)
-
-        w.gh.request = request
-        try:
-            d.later(minutes=15)
-            d.tick()
-        finally:
-            del w.gh.request
-        self.assertEqual(codes, [0])
-        st = w.control_state()
-        self.assertEqual((st["stopped"]["source"], st["stopped"]["reason"]), ("action", "a control run during a tick"))
-        self.assertGreaterEqual(st["controlRev"], 2)
-        self.assertEqual(len(w.subjects("STOPPED")), 1)
-        self.assertEqual(w.subjects("RESUMED"), [])
-
     def test_a_stop_while_a_branch_is_written_leaves_the_branch_as_it_was(self):
         """Every git write re-checks the stop: one that lands after the bump commit object is written still keeps the
         branch from being created, or moved when an earlier attempt left it behind. After the resume the PR opens once."""
@@ -508,7 +434,10 @@ class StopResumeTest(unittest.TestCase):
                 self.assertEqual((w.gh.refs[branch], w.gh.read(branch, VERSION_PATH)), (st["bump"]["headSha"], "7.7.0\n"))
                 self.assertEqual(w.open_bot_pulls(), [st["bump"]["pr"]])
                 self.assertEqual(w.gh.pulls[st["bump"]["pr"]]["head"], branch)
-                self.assertEqual(len(w.gh.called("PATCH" if earlier else "POST", r"/git/refs")), 1)
+                moves = w.gh.called("PATCH" if earlier else "POST", r"/git/refs")
+                self.assertEqual(len(moves), 1)
+                if earlier:
+                    self.assertIs(moves[0][3]["force"], False, "the train never force-moves a branch")
 
     def test_an_unreadable_stop_state_blocks_every_change_until_it_can_be_read(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
@@ -576,8 +505,11 @@ class StopResumeTest(unittest.TestCase):
         push = tl.stage("Push_Images", state="inProgress", result=None, start=w.now)
         tl.ev2_approval(push, approved=False, at=w.now)
         w.ado.set_timeline(rid, tl)
-        self.assertEqual(w.control("stop", "hotfix first", cancel_pending=True), 0)
+        d.comment("/release stop --cancel-pending hotfix first")
+        d.later(minutes=15)
+        d.tick()
         self.assertEqual(w.ado.cancelled, [])
+        self.assertEqual(w.control_state()["stopped"]["reason"], "hotfix first")
         notice = w.bot_comments(d.control_n())[-1]
         self.assertIn(f"Not cancelled: [Release (978) run {rid}]", notice)
         self.assertIn("already deploying", notice)
@@ -682,7 +614,7 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(w.cycle_issue(CY)["title"], f"Release train {CY} (v7.7.0)")
         self.assertEqual(d.new_subjects(), [f"{PREFIX} v7.7.0] DIGEST: release prep, cutoff Fri Jan 8 2027 13:00 PST"])
         self.assertIn(GATING_LABEL, labels(w.gh.items[d.dep]))
-        self.assertTrue(w.gh.pulls[d.dep]["auto_merge"])
+        self.assertEqual(d.st()["gating"]["prs"][0]["needs"], ["approval"])
         self.assertNotIn(GATING_LABEL, labels(w.gh.items[d.feat]))
         reminders = w.bot_comments(d.feat)
         self.assertEqual(len(reminders), 1)
@@ -722,13 +654,11 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(sorted(d.new_subjects()), [
             f"{PREFIX} v7.7.0] APPROVAL NEEDED: Release (978) Deploy_to_Prod_Clusters",
             f"{PREFIX} v7.7.0] APPROVAL NEEDED: Release (978) Push_Images"])
-        notes = w.open_bot_pulls()
-        self.assertEqual(len(notes), 1)
-        notes_n = notes[0]
-        self.assertEqual(w.gh.items[notes_n]["title"], "docs(release-notes): fill image tags for v7.7.0")
-        self.assertTrue(w.gh.pulls[notes_n]["draft"])
-        self.assertEqual(w.gh.pr_files(notes_n), [NOTES_PATH])
-        text = w.gh.read(w.gh.pulls[notes_n]["head"], NOTES_PATH)
+        # The release-notes branch is committed now; its PR opens once the images are on MCR.
+        self.assertEqual(w.open_bot_pulls(), [])
+        branch = d.st()["releaseNotes"]["branch"]
+        self.assertEqual(branch, "bot/release-notes-7.7.0")
+        text = w.gh.read(branch, NOTES_PATH)
         for suffix in ("", "-win", "-targetallocator", "-cfg"):
             self.assertIn(f"images:{d.tag}{suffix}`", text)
             self.assertIn(f"images:{OLD_TAG}{suffix}`", text)
@@ -749,9 +679,27 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(d.new_subjects(), [f"{PREFIX}] REMINDER: 2 approvals pending"])
 
         d.prod_deployed().images_published()
+        (notes_n,) = w.open_bot_pulls()
         self.assertEqual(d.new_subjects(), [f"{PREFIX} v7.7.0] APPROVAL NEEDED: release-notes PR #{notes_n}"])
+        self.assertEqual(w.gh.items[notes_n]["title"], "docs(release-notes): fill image tags for v7.7.0")
+        self.assertEqual(w.gh.pulls[notes_n]["head"], branch)
         self.assertFalse(w.gh.pulls[notes_n]["draft"])
-        self.assertTrue(w.gh.pulls[notes_n]["auto_merge"])
+        self.assertEqual(w.gh.pr_files(notes_n), [NOTES_PATH])
+        self.assertEqual(w.bot_comments(notes_n),
+                         [f"All four `{d.tag}` images resolve on MCR, so the tags in this PR are final."])
+        # The train squash-merges its own PR once a maintainer approves it and its checks are green.
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.gh.merges, [])
+        w.gh.approve(notes_n)
+        d.later(minutes=15)
+        d.tick()
+        self.assertTrue(w.gh.pulls[notes_n]["merged"])
+        self.assertEqual([(n, body["merge_method"]) for n, body in w.gh.merges], [(notes_n, "squash")])
+        self.assertEqual(w.gh.commits[w.gh.refs["main"]]["message"],
+                         f"docs(release-notes): fill image tags for v7.7.0 (#{notes_n})")
+        self.assertIn(f"merged #{notes_n} as {w.gh.refs['main'][:8]}", history(d.st()))
+        self.assertIn("merged", d.st()["releaseNotes"])
 
         d.finish_release()
         # The prod skill computes the soak end with bash arithmetic, so soakHours must be a JSON integer.
@@ -809,7 +757,7 @@ class CycleTest(unittest.TestCase):
         d.at(2027, 1, 8, 21, 0)
         self.assertEqual(d.tick().get("phase"), "SKIPPED")
         self.assertIn(f"{PREFIX} v7.7.0] SKIPPED: no changes since the last release", w.subjects())
-        self.assertEqual(w.ado.runs(SKILL_PIPELINE), [])
+        self.assertEqual(w.requests(), [])
         self.assertEqual(w.cycle_issue(CY)["state"], "closed")
 
     def test_a_change_merged_before_the_cutoff_is_released(self):
@@ -822,7 +770,7 @@ class CycleTest(unittest.TestCase):
         w.gh.push_main(message="fix: a bug (#1902)")
         d.at(2027, 1, 8, 21, 0)
         self.assertEqual(d.tick().get("phase"), "BUMP_SKILL")
-        self.assertEqual(len(w.ado.runs(SKILL_PIPELINE)), 1)
+        self.assertEqual(len(w.requests("bump")), 1)
 
     def test_prs_merged_after_the_bump_skill_read_main_are_in_the_release_notes(self):
         d = Drive(self).go_live().prep().cutoff()
@@ -849,10 +797,11 @@ class CycleTest(unittest.TestCase):
         w.gh.approve(fix)
         w.gh.merge_pr(fix)
         d.merge_bump().candidate().release()
-        notes_n = w.open_bot_pulls()[0]
-        section = releasenotes.section(w.gh.read(w.gh.pulls[notes_n]["head"], NOTES_PATH), "7.7.0")
+        section = releasenotes.section(w.gh.read(d.st()["releaseNotes"]["branch"], NOTES_PATH), "7.7.0")
         self.assertIn(f"  + fix: merged while the bump PR was open ({w.gh.items[fix]['html_url']})", section)
         self.assertEqual(section.count(feat), 1)
+        d.prod_deployed().images_published()
+        (notes_n,) = w.open_bot_pulls()
         self.assertIn("listed 1 PR(s) that ship in this release", w.gh.items[notes_n]["body"])
 
     def test_a_release_retried_on_a_weekend_waits_for_the_next_business_day(self):
@@ -903,6 +852,194 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(w.ado.runs(978), [])
         body = next(e["htmlBody"] for e in w.emails if "] ACTION REQUIRED: dev validation NOT_READY" in e["subject"])
         self.assertIn("READY verdict lacks required check(s): testkube-arc", body)
+
+
+class MergeTest(unittest.TestCase):
+    """The train squash-merges the bot PRs that gate the release or are its own, once approved and green."""
+
+    def test_the_train_merges_its_version_bump_pr_once_approved_and_green(self):
+        d = Drive(self).go_live().prep().cutoff().bump()
+        w, n = d.w, d.bump_pr
+        d.new_subjects()
+        d.later(minutes=15)
+        self.assertEqual(d.tick().get("phase"), "BUMP_PR")
+        w.gh.approve(n)
+        d.later(minutes=15)
+        st = d.tick()
+        main = w.gh.refs["main"]
+        self.assertEqual((st["phase"], st["bump"]["mergedSha"]), ("CANDIDATE", main))
+        self.assertEqual(w.gh.commits[main]["message"], f"chore: release 7.7.0 (#{n})")
+        self.assertEqual(w.gh.merges, [(n, {"merge_method": "squash", "sha": w.gh.pulls[n]["head_sha"],
+                                            "commit_title": f"chore: release 7.7.0 (#{n})"})])
+        self.assertIn(f"merged #{n} as {main[:8]}", history(st))
+        self.assertEqual(d.new_subjects(), [])
+
+    def test_the_train_merges_an_approved_green_gating_dependabot_pr(self):
+        d = Drive(self).go_live().prep().cutoff()
+        w = d.w
+        w.gh.approve(d.dep)
+        d.later(minutes=15)
+        st = d.tick()
+        main = w.gh.refs["main"]
+        self.assertTrue(w.gh.pulls[d.dep]["merged"])
+        self.assertEqual(w.gh.commits[main]["message"], f"{w.gh.items[d.dep]['title']} (#{d.dep})")
+        self.assertIn(f"merged #{d.dep} as {main[:8]}", history(st))
+        self.assertEqual(st["gating"]["prs"], [])
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.skills.run_pending(), 1, "nothing gates the release, so the version bump starts")
+
+    def test_human_prs_are_never_merged(self):
+        d = Drive(self).go_live().prep()
+        w = d.w
+        n = w.gh.add_pr("fix: a gating fix", author="carol", labels=[GATING_LABEL])
+        for pr in (n, d.feat):
+            w.gh.approve(pr)
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual({p["number"]: p["needs"] for p in st["gating"]["prs"]},
+                         {d.dep: ["approval"], n: ["merge (approved, checks green)"]})
+        self.assertEqual((w.gh.pulls[n]["merged"], w.gh.pulls[d.feat]["merged"]), (False, False))
+        self.assertEqual(w.gh.called("PUT", r"/merge$"), [])
+
+    def test_a_merge_github_refuses_is_retried_on_the_next_tick(self):
+        d = Drive(self).go_live().prep().cutoff().bump()
+        w, n = d.w, d.bump_pr
+        d.new_subjects()
+        w.gh.approve(n)
+        w.gh.fail("PUT", rf"/pulls/{n}/merge$", 405)
+        w.gh.fail("PUT", rf"/pulls/{n}/merge$", 409)
+        for code in (405, 409):
+            d.later(minutes=15)
+            self.assertEqual(d.tick().get("phase"), "BUMP_PR")
+            self.assertTrue(any(line.endswith(f"#{n} wasn't merged (HTTP {code}); retrying next tick")
+                                for line in w.logs))
+        d.later(minutes=15)
+        self.assertEqual(d.tick().get("phase"), "CANDIDATE")
+        self.assertEqual(len(w.gh.called("PUT", rf"/pulls/{n}/merge$")), 3)
+        self.assertEqual(d.new_subjects(), [])
+
+    def test_a_dry_run_lists_every_merge_and_goes_on_to_the_gate(self):
+        d = Drive(self).go_live()
+        w = d.w
+        other = w.gh.add_pr("Bump golang.org/x/text from 0.23.0 to 0.25.0 in /otelcollector/fluent-bit/src",
+                            head="dependabot/go_modules/otelcollector/fluent-bit/src/golang.org/x/text-0.25.0",
+                            author="dependabot[bot]", author_type="Bot",
+                            files={"otelcollector/fluent-bit/src/go.mod": "module y\n"})
+        d.prep()
+        d.at(2027, 1, 7, 21, 0)
+        d.tick()
+        for n in (d.dep, other):
+            w.gh.approve(n)
+        d.at(2027, 1, 8, 21, 0)
+        self.assertEqual(d.tick(dry_run=True)["phase"], "PREGATE", "a dry run saves nothing")
+        actions = w.last_train.guard.actions
+        self.assertCountEqual([a for a in actions if a.startswith("squash-merge ")],
+                              [f"squash-merge PR #{n} at {w.gh.head_sha(n)[:8]}" for n in (d.dep, other)])
+        self.assertEqual(w.gh.called("PUT", r"/merge$"), [])
+        self.assertFalse(any("wasn't merged" in line for line in w.logs))
+        # The tick goes on past the scan: the cutoff moves the cycle to GATE, where both PRs still block the bump.
+        self.assertEqual(w.last_train.runners[CY].st["phase"], "GATE")
+        self.assertTrue(any("ACTION REQUIRED: version bump blocked: 2 gating PR(s) open" in a for a in actions))
+
+
+class WindowsRehostTest(unittest.TestCase):
+    """A Windows ME/MA bump waits for a maintainer to upload the feed package to the draft release the train made."""
+
+    ME, MA = "2.2026.1211.1000", "47.16.2"
+
+    def drive(self, latest: dict) -> Drive:
+        """Before go-live: main has the real pin files and the feeds offer `latest`."""
+        d = Drive(self)
+        w = d.w
+        w.cfg["memdsd"]["enabled"] = True
+        w.gh.push_main(pin_files(), "chore: pin the ME/mdsd/MA versions")
+        patcher = mock.patch.object(memdsd, "discover", return_value=dict(CURRENT, **latest))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return d
+
+    @staticmethod
+    def feed_package(w: World, component: str, version: str) -> tuple:
+        """(tag, asset, bytes) of a Windows package on the msazure feed."""
+        names = memdsd.rehost_names(memdsd.REHOST_KINDS[component], version)
+        data = f"{names['asset']} from the feed".encode()
+        w.feed[memdsd.feed_package_url(names["feedId"], version)] = data
+        return names["tag"], names["asset"], data
+
+    def test_waits_for_the_upload_then_requests_the_upgrade(self):
+        d = self.drive({"mdsd": "1.47.0", "meWindows": self.ME})
+        w = d.w
+        tag, asset, data = self.feed_package(w, "meWindows", self.ME)
+        sha = hashlib.sha256(data).hexdigest()
+        d.go_live().prep()
+        md = d.st()["memdsd"]
+        self.assertEqual((md["status"], md["windowsDeadline"]), ("windows-wait", "2027-01-07T14:00:00Z"))
+        rel = w.gh.releases[tag]
+        self.assertEqual((rel["draft"], rel["prerelease"], rel["assets"]), (True, True, []))
+        self.assertIn(f"SHA256: `{sha}`", rel["body"])
+        upload = f"{PREFIX} v7.7.0] ACTION REQUIRED: upload {asset} to draft release {tag}"
+        self.assertEqual(w.subjects(tag), [upload])
+        body = html.unescape(next(e["htmlBody"] for e in w.emails if e["subject"] == upload))
+        for step in (f"gh release upload {tag} {asset} --repo Azure/prometheus-collector",
+                     f"gh release edit {tag} --draft=false --repo Azure/prometheus-collector", sha):
+            self.assertIn(step, body)
+        self.assertEqual(w.requests(), [])
+
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.subjects(tag), [upload], "the upload email is sent once")
+        w.gh.upload_asset(tag, asset, b"not the feed package")
+        d.later(minutes=15)
+        d.tick()
+        mismatch = f"{PREFIX} v7.7.0] ACTION REQUIRED: {asset} on release {tag} doesn't match the feed package"
+        self.assertEqual(w.subjects(tag), [upload, mismatch])
+        body = html.unescape(w.emails[-1]["htmlBody"])
+        self.assertIn(hashlib.sha256(b"not the feed package").hexdigest(), body)
+        self.assertIn(sha, body)
+
+        w.gh.upload_asset(tag, asset, data)
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(d.st()["memdsd"]["status"], "windows-wait", "the release is still a draft")
+        w.gh.publish_release(tag)
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(d.st()["memdsd"]["status"], "pending")
+        self.assertEqual(w.skills.run_pending(), 1)
+        inputs = dict(w.skills.handled)["memdsd"]
+        self.assertEqual(inputs["targets"], {"mdsd": "1.47.0", "meWindows": self.ME})
+        rehosted = inputs["rehosted"]["meWindows"]
+        self.assertEqual((rehosted["tag"], rehosted["sha256"], rehosted["feed"]["url"]),
+                         (tag, sha, memdsd.feed_package_url("mdmmetricsextension", self.ME)))
+        self.assertEqual(w.subjects(tag), [upload, mismatch])
+        self.assertEqual([c for c in w.gh.calls if "/assets" in c[1]], [], "the train never uploads")
+
+    def test_packages_not_published_by_the_deadline_move_to_the_next_cycle(self):
+        d = self.drive({"mdsd": "1.47.0", "meWindows": self.ME, "maWindows": self.MA})
+        w = d.w
+        me_tag = self.feed_package(w, "meWindows", self.ME)[0]
+        ma_tag, ma_asset, ma_data = self.feed_package(w, "maWindows", self.MA)
+        d.go_live().prep()
+        w.gh.upload_asset(ma_tag, ma_asset, ma_data)
+        w.gh.publish_release(ma_tag)
+        d.at(2027, 1, 7, 13, 45)
+        d.tick()
+        self.assertEqual(d.st()["memdsd"]["status"], "windows-wait")
+        d.at(2027, 1, 7, 14, 0)
+        d.tick()
+        md = d.st()["memdsd"]
+        self.assertEqual((md["status"], md["deferred"]), ("pending", ["meWindows"]))
+        deferred = [f"{PREFIX} v7.7.0] ACTION REQUIRED: Windows ME/MA bump moved to the next cycle"]
+        self.assertEqual(w.subjects("Windows ME/MA"), deferred)
+        self.assertEqual(w.skills.run_pending(), 1)
+        inputs = dict(w.skills.handled)["memdsd"]
+        self.assertEqual(inputs["targets"], {"mdsd": "1.47.0", "maWindows": self.MA})
+        self.assertEqual(sorted(inputs["rehosted"]), ["maWindows"])
+        self.assertTrue(w.gh.releases[me_tag]["draft"], "the next cycle reuses the draft")
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.subjects("Windows ME/MA"), deferred)
 
 
 class EmailRetryTest(unittest.TestCase):
@@ -985,13 +1122,13 @@ class EmailRetryTest(unittest.TestCase):
         d.new_subjects()
         w.fail_email("dev validation NOT_READY")
         self.assertGreaterEqual(w.tick(), 1)
-        self.assertNotIn("doneRunId", d.st()["devValidation"])
+        self.assertNotIn("doneRequestId", d.st()["devValidation"])
         self.assertEqual(d.new_subjects(), [])
         d.later(minutes=15)
         d.tick()
         self.assertEqual(d.new_subjects(), [f"{PREFIX} v7.7.0] ACTION REQUIRED: dev validation NOT_READY for {d.tag}"])
         dv = d.st()["devValidation"]
-        self.assertEqual(dv["doneRunId"], dv["runId"])
+        self.assertEqual(dv["doneRequestId"], dv["requestId"])
         d.later(minutes=15)
         self.assertEqual(d.tick().get("phase"), "VALIDATE_DEV")
         self.assertEqual(d.new_subjects(), [])
@@ -1000,19 +1137,19 @@ class EmailRetryTest(unittest.TestCase):
     def test_release_notes_emails_are_retried_without_repeating_the_pr_changes(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
         w = d.w
-        (notes_n,) = w.open_bot_pulls()
+        self.assertEqual(w.open_bot_pulls(), [])
         d.new_subjects()
-
-        def mcr_comments():
-            return [c for c in w.bot_comments(notes_n) if "images resolve on MCR" in c]
         w.fail_email("APPROVAL NEEDED: release-notes PR")
         w.publish_images(d.tag)
         d.later(minutes=15)
         self.assertGreaterEqual(w.tick(), 1)
+        (notes_n,) = w.open_bot_pulls()
+
+        def mcr_comments():
+            return [c for c in w.bot_comments(notes_n) if "images resolve on MCR" in c]
         rn = d.st()["releaseNotes"]
-        self.assertTrue(rn["prepared"])
+        self.assertEqual(rn["verified"], d.tag)
         self.assertNotIn("ready", rn)
-        self.assertFalse(w.gh.pulls[notes_n]["draft"])
         self.assertEqual(len(mcr_comments()), 1)
         self.assertEqual(d.new_subjects(), [])
         d.later(minutes=15)
@@ -1020,6 +1157,7 @@ class EmailRetryTest(unittest.TestCase):
         self.assertEqual(d.new_subjects(), [f"{PREFIX} v7.7.0] APPROVAL NEEDED: release-notes PR #{notes_n}"])
         self.assertIn("ready", d.st()["releaseNotes"])
         self.assertEqual(len(mcr_comments()), 1)
+        self.assertEqual(w.open_bot_pulls(), [notes_n])
 
         w.gh.close_pr(notes_n)
         w.fail_email(f"release-notes PR #{notes_n} was closed")
@@ -1089,21 +1227,22 @@ class SafeFlyTest(unittest.TestCase):
             "core.anticipated_start", "core.anticipated_end")
     CANARY = f"{PREFIX} v7.7.0] APPROVAL NEEDED: AKS extension rollout (1196) PROD_Managed_SDP"
 
-    def drive(self, api, configured: bool = True) -> Drive:
+    def drive(self, api, configured: bool = True, submit: bool = False) -> Drive:
         """The first cycle up to 978 publishing its images, with SafeFly calls going to `api`."""
         cfg = load_cfg()
         if configured:
             cfg["safefly"].update(serviceId="11111111-2222-4333-8444-555555555555",
                                   changeTypeId="66666666-7777-4888-9999-aaaaaaaaaaaa", leaseIds=["lease-1"],
                                   extraAnswers={"core.anticipated_start": "{start}", "core.anticipated_end": "{end}"})
+        cfg["safefly"]["submit"] = submit
         d = Drive(self, cfg=cfg)
         w = d.w
         w.safefly_factory = lambda guard: SafeFly(w.cfg, lambda: "sf-token", guard, w.log, request=api)
         return d.go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed().images_published()
 
-    def queue_rollout(self, api: FakeSafeFlyApi, configured: bool = True) -> Drive:
+    def queue_rollout(self, api: FakeSafeFlyApi, configured: bool = True, submit: bool = False) -> Drive:
         """The first cycle up to 1196 being queued (Tue Jan 12), with SafeFly calls going to `api`."""
-        return self.drive(api, configured).finish_release()
+        return self.drive(api, configured, submit).finish_release()
 
     def canary_steps(self, d: Drive) -> str:
         """The steps of the first email for the canary's EV2 approval; then the rollout completes."""
@@ -1136,6 +1275,42 @@ class SafeFlyTest(unittest.TestCase):
         self.assertIn(f"<li>Submit the SafeFly draft <a href=\"{url}\">SafeFly SF-1001</a> for this run. SafeFly "
                       "doesn't gate the EV2 approval.</li>", steps)
         self.assertEqual(len(api.saves), 2, "later ticks never draft again")
+        self.assertEqual(api.submits, [], "safefly.submit is off")
+
+    def test_submits_the_saved_draft_when_submit_is_on(self):
+        api = FakeSafeFlyApi(questions=self.FORM)
+        d = self.queue_rollout(api, submit=True)
+        rid, sf = d.aks["id"], d.st()["aks"]["safefly"]
+        (submit,) = api.submits
+        self.assertEqual(submit["url"], "https://safeflyv2.live.azure.com/api/v1.0/requests/submit")
+        self.assertEqual(submit["body"], api.saves[1]["body"])
+        self.assertEqual((sf["submitted"], sf.get("submitError")), ("2027-01-12T17:00:00Z", None))
+        self.assertIn(f"SafeFly request SF-1001 submitted for AKS rollout run {rid}", history(d.st()))
+        self.assertIn(f"<li>The SafeFly request <a href=\"{sf['url']}\">SafeFly SF-1001</a> for this run is submitted "
+                      "for its reviewers; SafeFly doesn't gate the EV2 approval.</li>", self.canary_steps(d))
+        self.assertEqual(len(api.submits), 1)
+
+    def test_a_failed_submit_is_not_retried_and_the_email_asks_for_it(self):
+        api = FakeSafeFlyApi(questions=self.FORM, fail_submit=500)
+        d = self.queue_rollout(api, submit=True)
+        sf = d.st()["aks"]["safefly"]
+        self.assertEqual((sf["submitError"], sf.get("submitted")), ("SafeFly submit failed: HTTP 500", None))
+        self.assertIn("SafeFly request SF-1001 wasn't submitted: SafeFly submit failed: HTTP 500", history(d.st()))
+        self.assertIn(f"<li>Submit the SafeFly draft <a href=\"{sf['url']}\">SafeFly SF-1001</a> for this run. The "
+                      "train couldn't submit it. SafeFly doesn't gate the EV2 approval.</li>", self.canary_steps(d))
+        self.assertEqual(len(api.submits), 1, "a failed submit is never retried")
+        self.assertEqual(d.phase(), "ROLLOUT_ARC")
+
+    def test_a_submit_the_guard_holds_back_is_not_recorded(self):
+        api = FakeSafeFlyApi(questions=self.FORM)
+        with mock.patch.object(SafeFly, "submit", return_value=None) as submit:
+            d = self.queue_rollout(api, submit=True)
+        sf = d.st()["aks"]["safefly"]
+        self.assertEqual(submit.call_count, 1)
+        self.assertEqual((sf.get("submitted"), sf.get("submitError")), (None, None))
+        self.assertFalse([e for e in history(d.st()) if "submitted for AKS rollout run" in e])
+        self.assertIn(f"<li>Submit the SafeFly draft <a href=\"{sf['url']}\">SafeFly SF-1001</a> for this run. SafeFly "
+                      "doesn't gate the EV2 approval.</li>", self.canary_steps(d))
 
     def test_drafting_failures_never_hold_up_the_rollout(self):
         api = FakeSafeFlyApi(questions=self.FORM, fail=dict.fromkeys(range(1, 10), 403))

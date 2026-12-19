@@ -66,21 +66,25 @@ Each merge into `main` will push the image to the public mcr and deploy to the d
 
 ## Automated release train
 
-The release train cuts a release every two weeks without anyone driving it. Each cycle aims for an AKS extension canary on a Tuesday: the first is Tue Jan 12, 2027, then every 14 days. The [release-train pipeline](../../.pipelines/azure-pipeline-release-train.yml) runs the [conductor](../../tools/release-train/README.md) every 15 minutes.
+The release train cuts a release every two weeks without anyone driving it. Each cycle aims for an AKS extension canary on a Tuesday: the first is Tue Jan 12, 2027, then every 14 days. The [engine](../../tools/release-train/README.md) runs on the Azure SRE Agent `ci-prom-release-train`. One scheduled task runs a tick every 30 minutes; a second runs the release skills when a tick asks for them.
 
 People still:
 - review and approve PRs
 - approve the ADO and EV2 approval gates
-- submit the SafeFly request that the train drafts
+- approve SafeFly requests (SafeFly reviewers)
+- submit the SafeFly draft when the train didn't
+- upload the Windows ME/MA packages when the train asks
 
-Every failure, and every wait for a person, is emailed to ci-prometheus-aks-addons@microsoft.com with the steps that unblock it.
+Every failure, and every wait for a person, is emailed to ci-prometheus-aks-addons@microsoft.com with the steps that unblock it. If the train itself stops running, a watchdog emails the same address.
 
 The train runs the version bump PR, release 978, the release-notes PR, AKS rollout 1196 and Arc rollout 1205. It doesn't do the other steps in [Release Process](#release-process): `.trivyignore` cleanup, addon-token-adapter versions, AgentBaker, AKS-RP, the control plane and remote write.
 
 Where to look:
 - **Tracking issue** `Release train <cycle> (v<version>)`, labelled `release-train`: the cycle's checklist, current step, runs and PRs. Cycle commands go here.
 - **Release train control** issue: stop and resume.
-- [Setup and troubleshooting](../../tools/release-train/infra/README.md).
+- **The run's thread in the agent**: details and validation evidence. Only the agent's users can read threads.
+- [Agent setup and troubleshooting](../../tools/release-train/agent/README.md).
+- [The email relay and the watchdog](../../tools/release-train/infra/README.md).
 
 ### Schedule
 
@@ -88,13 +92,13 @@ Times are Pacific unless marked UTC. `python3 tools/release-train/conductor.py c
 
 | When | What happens |
 |---|---|
-| Tue 06:00, a week before the canary | **Prep.** Opens the tracking issue, and opens an ME/mdsd/MA upgrade PR if newer packages exist. Labels gating PRs `release-gating`, enables their auto-merge and requests reviews. Comments the cutoff time on the other open PRs. Emails a digest |
+| Tue 06:00, a week before the canary | **Prep.** Opens the tracking issue, and opens an ME/mdsd/MA upgrade PR if newer packages exist. If the upgrade has new Windows packages, the train first asks for their upload, and opens the upgrade PR once they're in (see [Gating PRs](#gating-prs)). Labels gating PRs `release-gating`. Comments the cutoff time on the other open PRs. Emails a digest |
 | Thu 13:00 | **Final reminder and freeze.** Comments on gating PRs that are still open. PRs opened later gate the next cycle, except CVE fixes and PRs a maintainer labels |
 | Fri 13:00 | **Cutoff.** Once no gating PR is open, opens the version bump PR and asks for approval. PRs merged before the bump PR merges ship in this release; later merges go to the next release |
 | Friday evening and the weekend | The bump commit's build deploys to the dev clusters. The train runs the config tests (979) and the dev validation skill |
-| Mon 06:00 UTC (Sunday night) | **Release.** Queues 978 pinned to the candidate build, and opens the release-notes PR. That PR fills the `<TBD>` image tags and lists PRs that ship in this release but are missing from its notes. Asks for both 978 approvals: deploy to prod clusters, and `Push_Images` |
+| Mon 06:00 UTC (Sunday night) | **Release.** Queues 978 pinned to the candidate build, and pushes the release-notes branch. Asks for both 978 approvals: deploy to prod clusters, and `Push_Images`. Once MCR serves all four image tags, opens the release-notes PR and asks for its approval. That PR fills the `<TBD>` image tags and lists PRs that ship in this release but are missing from its notes |
 | Mon to Tue | 24-hour soak on the prod CI cluster, then the prod validation skill |
-| Tue, early afternoon | **Rollout.** Queues 1196 and drafts the SafeFly request. The email asks you to approve the EV2 request, which starts the canary, and to submit the SafeFly draft |
+| Tue, early afternoon | **Rollout.** Queues 1196 and drafts the SafeFly request, and submits it when `safefly.submit` is on in `config.json` (off until SafeFly confirms that the agent's identity can submit). The email asks you to approve the EV2 request, which starts the canary. A submitted request goes to SafeFly's reviewers; otherwise the email asks you to submit the draft |
 | 5–9 days later | 1196's PROD stage finishes, and the sovereign-cloud stages ask for approval |
 | After 1196 | Queues Arc rollout 1205 |
 
@@ -110,13 +114,17 @@ Times are Pacific unless marked UTC. `python3 tools/release-train/conductor.py c
 These PRs must be merged, closed or waived before the bump PR opens:
 - otelcollector and target allocator upgrades
 - MetricsExtension, mdsd and Windows Geneva MA upgrades
-- CVE fixes: PRs that cite CVE or GHSA IDs, SRE Agent remediation PRs, and Dependabot PRs for open alerts
+- CVE fixes: PRs that cite CVE or GHSA IDs, SRE Agent remediation PRs, and Dependabot security updates (a GHSA or CVE ID in the PR body, or a directory with no version-update entry in `.github/dependabot.yml`)
 - all Dependabot PRs to `main`, except ones that only touch the modules `upgrade.sh` regenerates from upstream; the digest asks to close those
 - any PR a maintainer labels `release-gating`
 
 Draft PRs never gate. To waive a PR, remove its `release-gating` label; the train doesn't add it back. While a gating PR is open after the cutoff, the train emails daily.
 
+The train merges its own PRs and the gating PRs that bots opened (Dependabot, and the azure-monitor-assistant app behind the otelcollector upgrade workflow and the SRE Agent's PRs), once a person has approved them and every check is green. Authors merge their own PRs.
+
 Each PR's author and assignees get one comment per cycle with the cutoff time, on open non-draft PRs to `main`. Gating PRs get a final reminder on Thursday instead. Dependabot PRs have no human owner, so they're only listed in the emails.
+
+**Windows ME/MA packages.** Windows images download the ME and MA packages from GitHub releases, and the train can't upload release files. For each new Windows package, the train creates a draft prerelease, `Prometheus-ME-Windows-<version>` or `Prometheus-MA-Windows-<version>`, and emails the steps: download the package from the msazure `Official` feed, upload it to the draft, and publish the release. The train checks the uploaded file's SHA-256 before it opens the upgrade PR. A package that isn't uploaded and verified within 48 hours of prep, or by the gating freeze if that comes first, moves to the next cycle, which reuses its draft release. The Linux bump, and the other Windows package if it's ready, go ahead.
 
 ### Approvals
 
@@ -130,7 +138,7 @@ The train emails each approval as soon as it starts waiting, at any hour, with a
 
 - Reminders stop when the approval is granted, the run ends, the cycle is skipped, or the train is stopped.
 - A rerun of a stage asks for a new approval, which gets a new email.
-- The train drafts a SafeFly request for each 1196 run. Submit it from the link in the rollout email; it doesn't gate the EV2 approval. If drafting failed, the email says how to create it with the `create-safefly-request` skill.
+- The train drafts a SafeFly request for each 1196 run, and submits it when `safefly.submit` is on. SafeFly reviewers approve it; it doesn't gate the EV2 approval. If submission is off or fails, the rollout email asks you to submit the draft from its link. If drafting failed, the email says how to create the request with the `create-safefly-request` skill.
 
 ### Commands
 
@@ -148,23 +156,23 @@ Comment a command on a release-train issue, at the start of a line. Only users w
 
 ### Stop and resume
 
-Stop the train at any time, for example to ship an emergency release. Any of these works:
+Stop the train at any time, for example to ship an emergency release. Either of these works:
 - comment `/release stop <reason>` on any open release-train issue
 - add the `release-train-stopped` label to any open release-train issue
-- set the pipeline variable `RELEASE_TRAIN_ENABLED` to `false`
-- queue the release-train pipeline with `action: stop`. This takes effect at once; it doesn't wait for a running tick
 
 A stop halts everything the train does, including approval emails and reminders. One email lists the runs in flight, their pending approvals and the open bot PRs, and says how to cancel an EV2 rollout.
 
-A stop doesn't cancel runs, unless you add `--cancel-pending` or queue it with `cancelPending`. Then the train's 978, 1196 and 1205 runs that are only waiting for an approval are cancelled. Runs that are deploying are never cancelled.
+A stop doesn't cancel runs, unless you add `--cancel-pending`. Then the train's 978, 1196 and 1205 runs that are only waiting for an approval are cancelled. Runs that are deploying are never cancelled.
+
+For a hard stop, where nothing runs at all, comment `/release stop <reason>` first, then pause both scheduled tasks, `release-train-driver` and `release-train-worker`, in the agent portal. Stopping first makes the watchdog email once a day instead of every 6 hours.
 
 A 978 run that the train didn't queue, such as a hotfix, stops the train by itself. 1196 and 1205 runs pinned to the cycle's candidate are followed like the train's own.
 
-Resume with `/release resume`, by removing the label, or with `action: resume`. If `RELEASE_TRAIN_ENABLED` is `false`, set it back to `true` as well; a stop made only with the variable ends when it's set back.
+Resume with `/release resume`, or by removing the label. After a hard stop, resume both scheduled tasks, then comment `/release resume`.
 
 On resume, the train checks for releases made while it was stopped. A cycle whose version, or a newer one, already shipped is closed as superseded; the next cycle runs on schedule. Any other cycle continues where it stopped.
 
-To skip a time gate once, queue the pipeline with `forceStep`; see the [conductor README](../../tools/release-train/README.md#command-line).
+To skip a time gate once, ask the agent in a chat to run the runbook's live `tick --force-step <STEP>`; see the [engine README](../../tools/release-train/README.md#command-line).
 
 ### Emails
 
@@ -172,15 +180,17 @@ Subjects look like `[prometheus-collector release v7.7.0] FAILED: ...`. Each ema
 
 | Email | What to do |
 |---|---|
-| APPROVAL NEEDED: version bump PR, or release-notes PR | Review and approve; auto-merge is on |
-| APPROVAL NEEDED: `<pipeline> <stage>`, or REMINDER | Approve the gate from the link. For `PROD_Managed_SDP`, also submit the SafeFly draft |
+| APPROVAL NEEDED: version bump PR, or release-notes PR | Review and approve; the train merges it once its checks are green |
+| APPROVAL NEEDED: `<pipeline> <stage>`, or REMINDER | Approve the gate from the link. For `PROD_Managed_SDP`, the email links the SafeFly request; submit the draft only if the email says the train didn't |
 | ACTION REQUIRED: gating PRs, or version bump blocked | Merge or close each listed PR, or remove its `release-gating` label |
 | ACTION REQUIRED: version bump PR closed | Reopen it, `/release retry` for a new one, or `/release skip` |
 | ACTION REQUIRED: `otelcollector/VERSION` changed under the bump PR | `/release restart` |
-| ACTION REQUIRED: version bump skill still running after 3 hours | Cancel the skill run if it's stuck, then `/release retry` |
 | ACTION REQUIRED: no build for the version bump commit | Queue build 440 on `main` for the commit, or `/release retarget <440 runId>` |
 | ACTION REQUIRED: validation NOT_READY or UNVERIFIED | Follow the steps in the email, then `/release retry`, `/release override-validation <reason>` or `/release retarget <440 runId>` |
 | ACTION REQUIRED: release-notes PR closed, or can't fill the image tags | Fill the `<TBD>` image tags in `RELEASENOTES.md` by hand. The release isn't affected |
+| ACTION REQUIRED: upload `<asset>` to draft release `<tag>` | Follow the email's steps. The train checks the file's SHA-256 and continues |
+| ACTION REQUIRED: `<asset>` on release `<tag>` doesn't match the feed package | Delete that asset from the release, and upload the feed's file again |
+| ACTION REQUIRED: Windows ME/MA bump moved to the next cycle | Nothing to do this cycle: the email lists the packages that moved, and the rest of the upgrade goes ahead. Upload them before the next cycle's prep to include them then |
 | FAILED: ME/mdsd/MA upgrade step | `/release retry` before the cutoff, or run the `upgrade-me-mdsd` skill by hand |
 | FAILED: version bump PR could not be prepared | `/release retry`, or open the bump PR by hand; the train continues once it merges |
 | FAILED: candidate build | Rerun the build's failed stages, `/release retarget <440 runId>`, or `/release skip` |
@@ -189,7 +199,12 @@ Subjects look like `[prometheus-collector release v7.7.0] FAILED: ...`. Each ema
 | SKIPPED: no changes since the last release | Nothing to do. `/release restart` releases anyway |
 | SUPERSEDED or MISSED | Nothing to do; the next cycle ships the changes |
 | STOPPED or RESUMED | Confirmation. STOPPED lists what's in flight |
-| ERROR: conductor error | Check the pipeline run's log, and see [Troubleshooting](../../tools/release-train/infra/README.md#8-troubleshooting) |
+| ERROR: conductor error | Open the agent thread linked in the email (only the agent's users can read it), and see [Troubleshooting](../../tools/release-train/agent/README.md#13-troubleshooting) |
+| `[prometheus-collector release] WATCHDOG: no completed tick for <N>h`, or `heartbeat missing` | Check the scheduled tasks, the monthly AAU limit and the GitHub connection; see [Troubleshooting](../../tools/release-train/agent/README.md#13-troubleshooting). Expected once a day while the tasks are paused after a stop |
+| An Azure Monitor alert for failed release-train Logic App runs | Open the workflow's run history; see the [infrastructure README](../../tools/release-train/infra/README.md). Often the Office 365 connection needs authorizing again |
+| `[prometheus-collector release] TEST: email delivery` | Sent by `test-email`; nothing to do |
+
+When a skill request expires, after 3 attempts or once its deadline passes, the step's normal failure email says so. `/release retry` makes a new request.
 
 ## Release Process
 

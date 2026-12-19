@@ -1,9 +1,10 @@
-"""SafeFly V2 draft client: the anticipated window, the two saves, their failures and dry runs."""
+"""SafeFly V2 client: the anticipated window, the draft's two saves, the submit, their failures and dry runs."""
 from __future__ import annotations
 
 import json
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest import mock
 
 from release_train.guard import DryRunStop, Guard, Stopped
 from release_train.safefly import SafeFly, SafeFlyError, fmt_time, window
@@ -177,6 +178,52 @@ class DraftTest(unittest.TestCase):
         with self.assertRaises(DryRunStop) as ctx:
             self.client(api, Guard(True, self.logs.append)).draft(RUN_ID, RUN_URL, "t", "d", VALUES, created=created)
         self.assertEqual((ctx.exception.draft["id"], api.saves, self.tokens), ("req-7", [], []))
+
+    def test_submit_sends_the_body_the_answers_were_saved_with(self):
+        api = FakeSafeFlyApi(questions=FORM)
+        client = self.client(api)
+        draft = client.draft(RUN_ID, RUN_URL, "the title", "the description", VALUES)
+        self.assertIs(client.submit(draft, RUN_ID), True)
+        (submit,) = api.submits
+        self.assertEqual((submit["method"], submit["url"], submit["headers"]),
+                         ("POST", "https://safefly.example/api/v1.0/requests/submit",
+                          {"Authorization": "Bearer sf-token"}))
+        self.assertEqual(submit["body"], api.saves[1]["body"])
+        self.assertTrue(api.drafts[draft["id"]]["submitted"])
+        self.assertEqual(self.guard.actions[-1], f"submit SafeFly request SF-1001 for AKS rollout run {RUN_ID}")
+
+    def test_a_rejected_submit_is_a_short_error(self):
+        api = FakeSafeFlyApi(questions=FORM, fail_submit=500)
+        client = self.client(api)
+        draft = client.draft(RUN_ID, RUN_URL, "the title", "the description", VALUES)
+        with self.assertRaises(SafeFlyError) as ctx:
+            client.submit(draft, RUN_ID)
+        self.assertEqual(str(ctx.exception), "SafeFly submit failed: HTTP 500")
+        self.assertEqual(len(api.submits), 1)
+
+    def test_a_submit_the_guard_doesnt_permit_sends_nothing(self):
+        api = FakeSafeFlyApi(questions=FORM)
+        client = self.client(api)
+        draft = client.draft(RUN_ID, RUN_URL, "the title", "the description", VALUES)
+        with mock.patch.object(self.guard, "permit", return_value=False):
+            self.assertIsNone(client.submit(draft, RUN_ID))
+        self.assertEqual(api.submits, [])
+
+    def test_only_a_draft_saved_by_the_same_client_is_submitted(self):
+        api = FakeSafeFlyApi(questions=FORM)
+        draft = self.draft(api)
+        with self.assertRaises(SafeFlyError) as ctx:
+            self.client(api).submit(draft, RUN_ID)
+        self.assertEqual(str(ctx.exception), "SafeFly draft SF-1001 wasn't saved in this run, so it can't be submitted")
+        self.assertEqual(api.submits, [])
+
+    def test_submit_rechecks_the_stop(self):
+        api, stops = FakeSafeFlyApi(questions=FORM), iter((None, None, "stopped by @bob"))
+        client = self.client(api, Guard(False, self.logs.append, stop_check=lambda: next(stops), recheck_seconds=0))
+        draft = client.draft(RUN_ID, RUN_URL, "the title", "the description", VALUES)
+        with self.assertRaises(Stopped):
+            client.submit(draft, RUN_ID)
+        self.assertEqual(api.submits, [])
 
 
 if __name__ == "__main__":

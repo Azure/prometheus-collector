@@ -9,16 +9,17 @@ import base64
 import copy
 import difflib
 import hashlib
-import io
 import itertools
 import json
 import os
 import re
-import zipfile
+import shutil
+import tempfile
+import weakref
 from datetime import datetime, timedelta
 from urllib.parse import parse_qs, unquote, urlsplit
 
-from release_train import releasenotes
+from release_train import agentwork, releasenotes
 from release_train import state as state_mod
 from release_train import verdict as verdict_mod
 from release_train.ado import Ado
@@ -26,14 +27,12 @@ from release_train.github import GitHub
 from release_train.guard import Guard
 from release_train.machine import Train
 from release_train.net import HttpError
-from release_train.skills import SkillRunner
 from release_train.tz import UTC, as_utc, iso, parse_iso
 from tests.test_core import FakeClock, load_cfg
 
 OWNER = "Azure"
 REPO = "prometheus-collector"
 BOT = "azure-monitor-assistant[bot]"
-SKILL_PIPELINE = 9999
 VERSION_PATH = "otelcollector/VERSION"
 NOTES_PATH = "RELEASENOTES.md"
 NOTES_SAMPLE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "releasenotes",
@@ -83,10 +82,6 @@ def _page(items: list, params: dict) -> list:
     return items[(page - 1) * per: page * per]
 
 
-class _GraphQLError(Exception):
-    pass
-
-
 class _Recorder:
     """Call log plus one-shot failure injection shared by the fakes."""
 
@@ -124,10 +119,9 @@ class FakeGitHub(_Recorder):
         self.permissions: dict = {}  # login (lower case) -> role
         self.repo_labels: dict = {}
         self.reactions: list = []
-        self.review_requests: dict = {}
-        self.pinned: list = []
-        self.alerts: list = []
-        self.releases: dict = {}
+        self.checks: dict = {}  # commit sha -> SUCCESS / PENDING / FAILURE (no entry: no CI yet)
+        self.merges: list = []  # (number, PUT /merge body) per merge the train asked for
+        self.releases: dict = {}  # tag -> release, drafts included
         self.blobs: dict = {}
         self.trees: dict = {}  # sha -> {path: (mode, blob sha)}
         self.subtrees: dict = {}  # synthetic sha -> (root tree sha, directory)
@@ -362,9 +356,11 @@ class FakeGitHub(_Recorder):
         item["assignees"] = [{"login": a} for a in assignees]
         self.pulls[item["number"]] = {
             "head": head, "base": base, "draft": draft, "merged": False, "merged_at": None,
-            "merge_commit_sha": None, "merged_by": None, "review": review, "checks": checks,
-            "mergeable": mergeable, "auto_merge": None, "head_sha": self.refs[head],
+            "merge_commit_sha": None, "merged_by": None, "review": review, "mergeable": mergeable,
+            "head_sha": self.refs[head],
         }
+        if checks:
+            self.checks[self.refs[head]] = checks
         return item["number"]
 
     def head_sha(self, n: int) -> str:
@@ -372,13 +368,19 @@ class FakeGitHub(_Recorder):
         return pr["head_sha"] if pr["merged"] else self.refs.get(pr["head"], pr["head_sha"])
 
     def approve(self, n: int, checks: str = "SUCCESS"):
-        self.pulls[n].update(review="APPROVED", checks=checks)
+        """A maintainer approves the PR, and CI on its current head commit ends with `checks`."""
+        self.pulls[n]["review"] = "APPROVED"
+        self.checks[self.head_sha(n)] = checks
 
     def merge_pr(self, n: int, by: str = "bob") -> str:
+        """A maintainer squash-merges the PR."""
+        if self.items[n]["state"] != "open" or self.pulls[n]["merged"]:
+            raise AssertionError(f"PR #{n} is not open")
+        return self._squash(n, f"{self.items[n]['title']} (#{n})", by)
+
+    def _squash(self, n: int, message: str, by: str) -> str:
         """Squash-merge like the repo does: one commit on the base with the PR's changes."""
         item, pr = self.items[n], self.pulls[n]
-        if item["state"] != "open" or pr["merged"]:
-            raise AssertionError(f"PR #{n} is not open")
         head = self.refs.get(pr["head"], pr["head_sha"])
         changes, deletions = self.changed(self.merge_base(head, pr["base"]), head)
         base = self.refs[pr["base"]]
@@ -386,7 +388,7 @@ class FakeGitHub(_Recorder):
         files.update(changes)
         for path in deletions:
             files.pop(path, None)
-        sha = self.put_commit(self.put_tree(files), [base], f"{item['title']} (#{n})")
+        sha = self.put_commit(self.put_tree(files), [base], message)
         self.refs[pr["base"]] = sha
         pr.update(merged=True, merged_at=self.now(), merge_commit_sha=sha, merged_by=by, head_sha=head)
         item.update(state="closed", state_reason="completed", closed_at=self.now(), updated_at=self.now())
@@ -401,25 +403,43 @@ class FakeGitHub(_Recorder):
         changes, deletions = self.changed(self.merge_base(head, pr["base"]), head)
         return sorted(set(changes) | set(deletions))
 
-    def _pull_view(self, n: int) -> dict:
+    def merge_state(self, n: int) -> str:
+        """GitHub's mergeable_state: what stands between the PR and a merge."""
         item, pr = self.items[n], self.pulls[n]
-        return {
+        if item["state"] != "open" or pr["mergeable"] == "UNKNOWN":
+            return "unknown"
+        if pr["mergeable"] == "CONFLICTING":
+            return "dirty"
+        if pr["draft"]:
+            return "draft"
+        if pr["review"] not in (None, "APPROVED"):
+            return "blocked"
+        if self.checks.get(self.head_sha(n)) not in (None, "SUCCESS"):
+            return "unstable"
+        return "clean"
+
+    def _pull_view(self, n: int, listing: bool = False) -> dict:
+        """A PR as GET /pulls/{n} returns it; the list endpoints leave out the merge fields."""
+        item, pr = self.items[n], self.pulls[n]
+        view = {
             "number": n, "id": n, "node_id": item["node_id"], "html_url": item["html_url"],
             "url": item["pull_request"]["url"], "title": item["title"], "body": item["body"],
-            "state": item["state"], "draft": pr["draft"], "merged": pr["merged"], "merged_at": pr["merged_at"],
+            "state": item["state"], "draft": pr["draft"], "merged_at": pr["merged_at"],
             "merge_commit_sha": pr["merge_commit_sha"],
-            "mergeable": None if pr["mergeable"] == "UNKNOWN" else pr["mergeable"] == "MERGEABLE",
             "head": {"ref": pr["head"], "sha": self.head_sha(n), "label": f"{OWNER}:{pr['head']}"},
             "base": {"ref": pr["base"], "sha": self.refs.get(pr["base"]), "label": f"{OWNER}:{pr['base']}"},
             "user": item["user"], "labels": item["labels"], "assignees": item["assignees"],
             "created_at": item["created_at"], "updated_at": item["updated_at"], "closed_at": item["closed_at"],
-            "auto_merge": pr["auto_merge"],
         }
+        if not listing:
+            view.update(merged=pr["merged"], mergeable_state=self.merge_state(n),
+                        mergeable=None if pr["mergeable"] == "UNKNOWN" else pr["mergeable"] == "MERGEABLE")
+        return view
 
     def _list_pulls(self, params: dict) -> list:
         state = params.get("state") or "open"
         rows = []
-        for n in sorted(self.pulls, reverse=True):
+        for n in sorted(self.pulls):
             item, pr = self.items[n], self.pulls[n]
             if state != "all" and item["state"] != state:
                 continue
@@ -427,7 +447,9 @@ class FakeGitHub(_Recorder):
                 continue
             if params.get("base") and params["base"] != pr["base"]:
                 continue
-            rows.append(self._pull_view(n))
+            rows.append(self._pull_view(n, listing=True))
+        key = "updated_at" if params.get("sort") == "updated" else "created_at"
+        rows.sort(key=lambda p: (p[key], p["number"]), reverse=(params.get("direction") or "desc") == "desc")
         return rows
 
     def _create_pull(self, data: dict, url: str) -> dict:
@@ -444,9 +466,10 @@ class FakeGitHub(_Recorder):
         n = item["number"]
         self.pulls[n] = {
             "head": head, "base": base, "draft": bool(data.get("draft")), "merged": False, "merged_at": None,
-            "merge_commit_sha": None, "merged_by": None, "review": "REVIEW_REQUIRED", "checks": "PENDING",
-            "mergeable": "MERGEABLE", "auto_merge": None, "head_sha": self.refs[head],
+            "merge_commit_sha": None, "merged_by": None, "review": "REVIEW_REQUIRED", "mergeable": "MERGEABLE",
+            "head_sha": self.refs[head],
         }
+        self.checks.setdefault(self.refs[head], "PENDING")
         return self._pull_view(n)
 
     def _patch_pull(self, n: int, data: dict):
@@ -463,89 +486,46 @@ class FakeGitHub(_Recorder):
             item["closed_at"] = self.now() if data["state"] == "closed" else None
         item["updated_at"] = self.now()
 
-    # --- GraphQL ---------------------------------------------------------------------------------------------
-    @staticmethod
-    def _graphql_login(user: dict) -> str:
-        login = user["login"]
-        return login[: -len("[bot]")] if login.endswith("[bot]") else login
+    def _merge(self, n: int, data: dict, url: str) -> dict:
+        """PUT /pulls/{n}/merge: 405 unless the PR is clean (open, approved, green), 409 when `sha` isn't its head."""
+        if self.merge_state(n) != "clean":
+            raise HttpError(405, "PUT", url, '{"message":"Pull Request is not mergeable"}')
+        if data.get("sha") and data["sha"] != self.head_sha(n):
+            raise HttpError(409, "PUT", url, '{"message":"Head branch was modified. Review and try the merge again."}')
+        if data.get("merge_method") != "squash":
+            raise AssertionError(f"PR #{n}: the repo only allows squash merges, not {data.get('merge_method')}")
+        self.merges.append((n, dict(data)))
+        sha = self._squash(n, data.get("commit_title") or f"{self.items[n]['title']} (#{n})", BOT)
+        return {"sha": sha, "merged": True, "message": "Pull Request successfully merged"}
 
-    def _pr_node(self, n: int) -> dict:
-        item, pr = self.items[n], self.pulls[n]
-        files = self.pr_files(n)
-        rollup = {"state": pr["checks"]} if pr["checks"] else None
-        return {
-            "id": item["node_id"], "number": n, "title": item["title"], "body": item["body"],
-            "url": item["html_url"], "isDraft": pr["draft"], "createdAt": item["created_at"],
-            "author": {"login": self._graphql_login(item["user"]),
-                       "__typename": "Bot" if item["user"]["type"] == "Bot" else "User"},
-            "headRefName": pr["head"], "baseRefName": pr["base"],
-            "labels": {"nodes": [{"name": label["name"]} for label in item["labels"]]},
-            "assignees": {"nodes": [{"login": a["login"]} for a in item["assignees"]]},
-            "reviewDecision": pr["review"], "mergeable": pr["mergeable"], "autoMergeRequest": pr["auto_merge"],
-            "files": {"totalCount": len(files), "nodes": [{"path": p} for p in files]},
-            "headRefOid": self.head_sha(n),
-            "commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]},
-        }
+    def _reviews(self, n: int) -> list:
+        state = self.pulls[n]["review"]
+        if state not in ("APPROVED", "CHANGES_REQUESTED"):
+            return []
+        return [{"id": n * 100 + 1, "user": {"login": "bob", "type": "User"}, "state": state,
+                 "commit_id": self.head_sha(n), "submitted_at": self.items[n]["updated_at"]}]
 
-    def _pr_status(self, n: int) -> dict:
-        node, pr = self._pr_node(n), self.pulls[n]
-        if pr["mergeable"] == "CONFLICTING":
-            merge_state = "DIRTY"
-        elif pr["draft"]:
-            merge_state = "DRAFT"
-        elif pr["review"] not in (None, "APPROVED"):
-            merge_state = "BLOCKED"
-        elif pr["checks"] not in (None, "SUCCESS"):
-            merge_state = "UNSTABLE"
-        else:
-            merge_state = "CLEAN"
-        out = {k: node[k] for k in ("number", "isDraft", "reviewDecision", "mergeable", "autoMergeRequest",
-                                    "commits")}
-        out["state"] = "MERGED" if pr["merged"] else self.items[n]["state"].upper()
-        out["mergeStateStatus"] = merge_state
-        return out
+    def _check_runs(self, sha: str) -> list:
+        state = self.checks.get(sha)
+        if state is None:
+            return []
+        run = {"SUCCESS": ("completed", "success"), "PENDING": ("in_progress", None),
+               "FAILURE": ("completed", "failure")}[state]
+        return [{"id": int(sha[:8], 16), "name": "build", "head_sha": sha, "status": run[0], "conclusion": run[1]}]
 
-    def _pr_connection(self, variables: dict) -> dict:
-        base = variables.get("b")
-        numbers = [n for n in sorted(self.pulls) if self.items[n]["state"] == "open" and self.pulls[n]["base"] == base]
-        first = int(variables.get("n") or 50)
-        start = int(variables.get("c") or 0)
-        page = numbers[start:start + first]
-        end = start + len(page)
-        return {"pageInfo": {"hasNextPage": end < len(numbers), "endCursor": str(end) if page else None},
-                "nodes": [self._pr_node(n) for n in page]}
+    # --- releases ---------------------------------------------------------------------------------------------
+    def upload_asset(self, tag: str, name: str, data: bytes = b"", digest: str | None = None) -> dict:
+        """What `gh release upload` does: attach an asset; GitHub records its SHA-256 as the asset's digest."""
+        release = self.releases[tag]
+        asset = {"id": next(self._seq), "name": name, "size": len(data), "state": "uploaded",
+                 "digest": digest or "sha256:" + hashlib.sha256(data).hexdigest(),
+                 "browser_download_url": f"{self.WEB}/releases/download/{tag}/{name}"}
+        release["assets"] = [a for a in release["assets"] if a["name"] != name] + [asset]
+        return asset
 
-    def _number_for_node(self, node_id) -> int:
-        m = re.fullmatch(r"(?:PR|I)_(\d+)", str(node_id or ""))
-        if not m or int(m.group(1)) not in self.items:
-            raise _GraphQLError(f"Could not resolve to a node with the global id of '{node_id}'")
-        return int(m.group(1))
-
-    def _graphql(self, data: dict) -> dict:
-        query = data.get("query") or ""
-        variables = data.get("variables") or {}
-        if "pinIssue" in query:
-            n = self._number_for_node(variables.get("id"))
-            if n not in self.pinned:
-                self.pinned.append(n)
-            return {"pinIssue": {"issue": {"number": n}}}
-        if "enablePullRequestAutoMerge" in query:
-            n = self._number_for_node(variables.get("id"))
-            if n not in self.pulls or self.items[n]["state"] != "open":
-                raise _GraphQLError("Pull request is not open")
-            self.pulls[n]["auto_merge"] = {"enabledAt": self.now(), "mergeMethod": "SQUASH"}
-            return {"enablePullRequestAutoMerge": {"pullRequest": {"number": n}}}
-        if "markPullRequestReadyForReview" in query:
-            n = self._number_for_node(variables.get("id"))
-            self.pulls[n]["draft"] = False
-            return {"markPullRequestReadyForReview": {"pullRequest": {"number": n, "isDraft": False}}}
-        if "pullRequests(" in query:
-            return {"repository": {"pullRequests": self._pr_connection(variables)}}
-        aliases = re.findall(r"(\w+)\s*:\s*pullRequest\(\s*number\s*:\s*(\d+)\s*\)", query)
-        if aliases:
-            return {"repository": {alias: (self._pr_status(int(num)) if int(num) in self.pulls else None)
-                                   for alias, num in aliases}}
-        raise AssertionError(f"unexpected GraphQL query: {query[:300]}")
+    def publish_release(self, tag: str):
+        """What `gh release edit <tag> --draft=false` does."""
+        self.releases[tag].update(draft=False, published_at=self.now())
 
     # --- transport ---------------------------------------------------------------------------------------------
     def request(self, method: str, url: str, headers: dict | None = None, body=None, **kwargs):
@@ -556,11 +536,6 @@ class FakeGitHub(_Recorder):
         path = unquote(parts.path)
         self.calls.append((method, path, params, data))
         self._check_faults(method, path, url)
-        if path == "/graphql":
-            try:
-                return _json({"data": self._graphql(data)})
-            except _GraphQLError as exc:
-                return {"data": None, "errors": [{"message": str(exc)}]}
         prefix = f"/repos/{OWNER}/{REPO}"
         if not path.startswith(prefix):
             raise AssertionError(f"unexpected GitHub URL {url}")
@@ -699,20 +674,20 @@ class FakeGitHub(_Recorder):
             return _page(self._list_pulls(params), params)
         if rel == "/pulls" and method == "POST":
             return self._create_pull(data, url)
-        m = match(r"/pulls/(\d+)")
-        if m and method in ("GET", "PATCH"):
+        m = match(r"/pulls/(\d+)(/files|/reviews|/merge)?")
+        if m and (method, m.group(2)) in (("GET", None), ("PATCH", None), ("GET", "/files"), ("GET", "/reviews"),
+                                         ("PUT", "/merge")):
             n = int(m.group(1))
             if n not in self.pulls:
                 raise self._missing(method, url)
+            if m.group(2) == "/files":
+                return _page([{"filename": p} for p in self.pr_files(n)], params)
+            if m.group(2) == "/reviews":
+                return _page(self._reviews(n), params)
+            if m.group(2) == "/merge":
+                return self._merge(n, data, url)
             if method == "PATCH":
                 self._patch_pull(n, data)
-            return self._pull_view(n)
-        m = match(r"/pulls/(\d+)/requested_reviewers")
-        if m and method == "POST":
-            n = int(m.group(1))
-            if n not in self.pulls:
-                raise self._missing(method, url)
-            self.review_requests.setdefault(n, []).append(data)
             return self._pull_view(n)
 
         # git data
@@ -776,7 +751,9 @@ class FakeGitHub(_Recorder):
                 raise HttpError(422, method, url, '{"message":"Reference does not exist"}')
             if new not in self.commits:
                 raise HttpError(422, method, url, '{"message":"Object does not exist"}')
-            if not data.get("force") and self.refs[branch] not in self.ancestors(new):
+            if data.get("force") is not False:
+                raise AssertionError(f"the train moves {branch} without force: {data}")
+            if self.refs[branch] not in self.ancestors(new):
                 raise HttpError(422, method, url, '{"message":"Update is not a fast forward"}')
             self.refs[branch] = new
             return {"ref": f"refs/heads/{branch}", "object": {"sha": new, "type": "commit"}}
@@ -810,8 +787,15 @@ class FakeGitHub(_Recorder):
         m = match(r"/commits/([0-9a-f]{40})/pulls")
         if m and method == "GET":
             sha = m.group(1)
-            return [self._pull_view(n) for n, pr in sorted(self.pulls.items())
+            return [self._pull_view(n, listing=True) for n, pr in sorted(self.pulls.items())
                     if sha in (pr["merge_commit_sha"], self.head_sha(n))]
+        m = match(r"/commits/([0-9a-f]{40})/check-runs")
+        if m and method == "GET":
+            runs = self._check_runs(m.group(1))
+            return {"total_count": len(runs), "check_runs": _page(runs, params)}
+        m = match(r"/commits/([0-9a-f]{40})/status")
+        if m and method == "GET":
+            return {"state": "pending", "sha": m.group(1), "total_count": 0, "statuses": []}
         m = match(r"/compare/(.+?)\.\.\.(.+)")
         if m and method == "GET":
             base, head = self.resolve(m.group(1)), self.resolve(m.group(2))
@@ -826,20 +810,24 @@ class FakeGitHub(_Recorder):
             return {"status": status, "ahead_by": len(ahead), "behind_by": len(behind),
                     "total_commits": len(ahead), "commits": [self._commit_summary(s) for s in reversed(ahead)]}
 
-        # misc
-        if rel == "/dependabot/alerts" and method == "GET":
-            state = params.get("state") or "open"
-            return _page([a for a in self.alerts if a.get("state", "open") == state], params)
+        # releases
         m = match(r"/releases/tags/(.+)")
         if m and method == "GET":
-            if m.group(1) not in self.releases:
+            release = self.releases.get(m.group(1))
+            if release is None or release["draft"]:
                 raise self._missing(method, url)
-            return self.releases[m.group(1)]
+            return release
+        if rel == "/releases" and method == "GET":
+            return _page(sorted(self.releases.values(), key=lambda r: r["id"], reverse=True), params)
         if rel == "/releases" and method == "POST":
-            rid = next(self._seq)
-            release = dict(data, id=rid, html_url=f"{self.WEB}/releases/tag/{data['tag_name']}",
-                           upload_url=f"https://uploads.github.com/repos/{OWNER}/{REPO}/releases/{rid}/assets{{?name,label}}",
-                           assets=[])
+            if data["tag_name"] in self.releases:
+                raise HttpError(422, method, url,
+                                '{"message":"Validation Failed","errors":[{"code":"already_exists"}]}')
+            release = {"id": next(self._seq), "tag_name": data["tag_name"], "name": data.get("name"),
+                       "body": data.get("body"), "target_commitish": data.get("target_commitish"),
+                       "draft": bool(data.get("draft")), "prerelease": bool(data.get("prerelease")),
+                       "html_url": f"{self.WEB}/releases/tag/{data['tag_name']}", "assets": [],
+                       "created_at": self.now(), "published_at": None if data.get("draft") else self.now()}
             self.releases[data["tag_name"]] = release
             return release
         raise AssertionError(f"unexpected GitHub call {method} {rel}")
@@ -923,7 +911,6 @@ class FakeAdo(_Recorder):
         self.alias = alias
         self.builds: dict = {}
         self.timelines: dict = {}
-        self.artifacts: dict = {}  # (build id, artifact name) -> {relative path: bytes or text}
         self.pins: dict = {}  # build id -> resources.pipelines of the run
         self.queued: list = []
         self.cancelled: list = []
@@ -992,25 +979,6 @@ class FakeAdo(_Recorder):
             raise AssertionError(f"unexpected ADO URL {url}")
         return _json(self._route(method, path[len(self.PREFIX):], params, data, url))
 
-    def raw(self, method: str, url: str, headers: dict | None = None, body=None, **kwargs):
-        method = method.upper()
-        parts = urlsplit(url)
-        params = _params(parts.query)
-        path = unquote(parts.path)
-        self.calls.append((method, path, params, None))
-        self._check_faults(method, path, url)
-        m = re.fullmatch(re.escape(self.PREFIX) + r"build/builds/(\d+)/artifacts", path)
-        if method == "GET" and m:
-            key = (int(m.group(1)), params.get("artifactName"))
-            if key not in self.artifacts:
-                raise HttpError(404, method, url, "ArtifactNotFoundException")
-            buf = io.BytesIO()
-            with zipfile.ZipFile(buf, "w") as zf:
-                for rel, content in self.artifacts[key].items():
-                    zf.writestr(f"{key[1]}/{rel}", content if isinstance(content, bytes) else content.encode("utf-8"))
-            return 200, {"Content-Type": "application/zip"}, buf.getvalue()
-        raise AssertionError(f"unexpected raw ADO call {method} {url}")
-
     def _build(self, build_id: int, method: str, url: str) -> dict:
         if build_id not in self.builds:
             raise HttpError(404, method, url, f"The requested build {build_id} could not be found.")
@@ -1063,14 +1031,6 @@ class FakeAdo(_Recorder):
             bid = int(m.group(1))
             self._build(bid, method, url)
             return {"id": f"timeline-{bid}", "records": self.timelines.get(bid, [])}
-        m = re.fullmatch(r"build/builds/(\d+)/artifacts", rel)
-        if m and method == "GET":
-            bid, name = int(m.group(1)), params.get("artifactName")
-            self._build(bid, method, url)
-            if (bid, name) not in self.artifacts:
-                raise HttpError(404, method, url, "ArtifactNotFoundException")
-            return {"id": 1, "name": name, "resource": {"type": "Container", "downloadUrl": (
-                f"{self.BASE}/_apis/build/builds/{bid}/artifacts?artifactName={name}&api-version=7.1&%24format=zip")}}
         if rel == "build/builds" and method == "GET":
             rows = self._list(params)
             return {"count": len(rows), "value": rows}
@@ -1127,34 +1087,63 @@ def _notes_date(value, now: datetime) -> str:
     return f"{as_utc(now):%m-%d-%Y}"
 
 
+def _fake_clone(url: str, repo_dir: str, sha: str):
+    os.mkdir(repo_dir)
+
+
 class SkillBot:
-    """Plays the action=skill pipeline runs: completes each queued run with a skill-output artifact."""
+    """Plays the agent's skill worker: claims every skill request a worker could claim now (as `conductor.py
+    claim-skill` does), writes the skill's out/ files in the request directory, and hands the directory to the next
+    live tick (as `conductor.py skill-result` does; a directory stays handed in until a tick uses it, like the
+    worker's skill-result retry)."""
 
     def __init__(self, world: "World"):
         self.world = world
-        self.verdicts: dict = {}  # skill key -> READY / NOT_READY / UNVERIFIED, or a callable(inputs) -> files
-        self.handled: list = []  # (key, inputs) per completed run
+        self.verdicts: dict = {}  # skill key -> READY / NOT_READY / UNVERIFIED / CRASH, or a callable(inputs) -> files
+        self.handled: list = []  # (key, inputs) per request the worker ran
+        self._root = None
+
+    @property
+    def root(self) -> str:
+        if self._root is None:
+            self._root = tempfile.mkdtemp(prefix="rt-requests-")
+            weakref.finalize(self, shutil.rmtree, self._root, True)
+        return self._root
 
     def run_pending(self) -> int:
-        cfg = self.world.cfg["skills"]
-        keys = {name: key for key, name in cfg.items() if key != "artifactName"}
-        artifact = cfg.get("artifactName", "skill-output")
+        w = self.world
+        minutes = float(w.cfg["agentwork"]["claimMinutes"])
         done = 0
-        for build in self.world.ado.runs(SKILL_PIPELINE):
-            if build["status"] == "completed":
-                continue
-            params = build["templateParameters"]
-            if params.get("action") != "skill":
-                raise AssertionError(f"skill run {build['id']} without action=skill: {params}")
-            key = keys[params["skillName"]]
-            inputs = json.loads(base64.b64decode(params["skillInputsB64"]).decode("utf-8"))
+        while True:
+            cycles = {}
+            for issue in w.issues(w.cfg["labels"]["train"]):
+                st = state_mod.extract(issue["body"]) or {}
+                if st.get("cycle"):
+                    cycles[st["cycle"]] = (issue, st)
+            picked = agentwork.pick({cid: st for cid, (_, st) in cycles.items()}, w.now)
+            if picked is None:
+                return done
+            cid, rid, rec = picked
+            issue, st = cycles[cid]
+            attempt = int(rec.get("attempts") or 0) + 1
+            rec.update(attempts=attempt, status="claimed",
+                       claim={"run": "skillbot", "attempt": attempt, "at": iso(w.now),
+                              "until": iso(w.now + timedelta(minutes=minutes))})
+            w.gh._patch_issue(issue, {"body": state_mod.render(state_mod.visible(issue["body"]), st, 65000)})
+            prepared = agentwork.prepare_dir(w.cfg, self.root, rid, rec, attempt, cid, clone=_fake_clone)
+            key, inputs = rec["kind"], rec.get("inputs") or {}
             plan = self.verdicts.get(key, "READY")
-            files = plan(inputs) if callable(plan) else self.outputs(key, params["skillName"], inputs, plan)
-            self.world.ado.artifacts[(build["id"], artifact)] = files
-            self.world.ado.complete(build["id"], "succeeded")
+            if plan == "CRASH":  # the worker dies after its claim and hands nothing in
+                self.handled.append((key, inputs))
+                done += 1
+                continue
+            files = plan(inputs) if callable(plan) else self.outputs(key, rec["skill"], inputs, plan)
+            for name, content in files.items():
+                with open(os.path.join(prepared["dir"], "out", name), "wb") as fh:
+                    fh.write(content if isinstance(content, bytes) else content.encode("utf-8"))
+            w.injected[rid] = prepared["dir"]
             self.handled.append((key, inputs))
             done += 1
-        return done
 
     def outputs(self, key: str, name: str, inputs: dict, verdict: str = "READY") -> dict:
         echo = dict(inputs)
@@ -1172,7 +1161,7 @@ class SkillBot:
             "blockers": [] if ready else [f"{key} found a problem"],
             "unblockSteps": [] if ready else ["Fix the problem, then comment /release retry"],
         }
-        files = {"verdict.json": json.dumps(doc), "transcript.md": f"{name} transcript\n"}
+        files = {"verdict.json": json.dumps(doc)}
         if key == "bump":
             files.update(self.bump_files(inputs))
         return files
@@ -1191,16 +1180,25 @@ class SkillBot:
 # --- SafeFly ----------------------------------------------------------------------------------------------------
 class FakeSafeFlyApi:
     """SafeFly V2 `POST /requests/save`: a save without requestId creates a draft and returns its form questions; a
-    save with requestId stores the answers. `fail` maps save numbers (1-based) to the HTTP status they fail with."""
+    save with requestId stores the answers. `fail` maps save numbers (1-based) to the HTTP status they fail with.
+    `POST /requests/submit` submits a draft; `fail_submit` is the HTTP status every submit fails with."""
 
-    def __init__(self, questions=(), fail: dict | None = None):
+    def __init__(self, questions=(), fail: dict | None = None, fail_submit: int | None = None):
         self.questions = [{"name": name, "id": f"q{i}"} for i, name in enumerate(questions, 1)]
         self._names = {q["id"]: q["name"] for q in self.questions}
         self.fail = dict(fail or {})
+        self.fail_submit = fail_submit
         self.saves: list = []
+        self.submits: list = []
         self.drafts: dict = {}
 
     def __call__(self, method: str, url: str, headers: dict | None = None, body=None):
+        if url.endswith("/requests/submit"):
+            self.submits.append({"method": method, "url": url, "headers": dict(headers or {}), "body": _json(body)})
+            if self.fail_submit:
+                raise HttpError(self.fail_submit, method, url, "the request failed")
+            self.drafts[body["requestId"]]["submitted"] = True
+            return {"id": body["requestId"]}
         self.saves.append({"method": method, "url": url, "headers": dict(headers or {}), "body": _json(body)})
         status = self.fail.get(len(self.saves))
         if status:
@@ -1216,7 +1214,7 @@ class FakeSafeFlyApi:
 
 # --- the world ------------------------------------------------------------------------------------------------
 class World:
-    """A simulated repository and ADO project, with a fresh conductor per tick (like the scheduled pipeline)."""
+    """A simulated repository and ADO project, with a fresh conductor per tick (like the agent's scheduled task)."""
 
     def __init__(self, start: datetime, cfg: dict | None = None, seed: bool = True):
         self.cfg = copy.deepcopy(cfg) if cfg is not None else load_cfg()
@@ -1225,11 +1223,12 @@ class World:
         self.gh = FakeGitHub(lambda: self.now)
         self.ado = FakeAdo(lambda: self.now, git=self.gh, alias=self.cfg["ado"]["pipelineResourceAlias"])
         self.skills = SkillBot(self)
+        self.injected: dict = {}  # skill request id -> request directory, handed to each live tick until used
         self.emails: list = []
         self._email_faults: list = []
         self.logs: list = []
         self.mcr: set = set()
-        self.env: dict = {}
+        self.feed: dict = {}  # msazure feed package URL -> bytes
         self.safefly_factory = None  # guard -> SafeFly client for each tick; None leaves SafeFly drafting off
         self.last_train: Train | None = None
         self.gh.permissions.update({"alice": "write", "bob": "admin", "mallory": "read"})
@@ -1251,6 +1250,8 @@ class World:
         self._email_faults += [text] * times
 
     def fetch(self, url: str, headers: dict | None = None) -> bytes:
+        if url in self.feed:
+            return self.feed[url]
         base = self.cfg["releaseNotes"]["mcrManifestBase"]
         if url.startswith(base) and url[len(base):] in self.mcr:
             return b"{}"
@@ -1260,27 +1261,25 @@ class World:
         for suffix in releasenotes.SUFFIXES:
             self.mcr.add(tag + suffix)
 
-    def train(self, dry_run: bool = False, force_step: str | None = None, env: dict | None = None) -> Train:
+    def train(self, dry_run: bool = False, force_step: str | None = None) -> Train:
         guard = Guard(dry_run, self.log, recheck_seconds=0, clock=FakeClock())
         gh = GitHub("token", OWNER, REPO, guard, self.log, request=self.gh.request, raw=self.gh.raw)
-        ado = Ado(self.cfg, "token", guard, self.log, request=self.ado.request, raw=self.ado.raw)
-        merged_env = dict(self.env)
-        merged_env.update(env or {})
-        train = Train(self.cfg, gh, ado, guard, self.now, self.log, env=merged_env,
-                      skills=SkillRunner(self.cfg, ado, SKILL_PIPELINE, self.log),
+        ado = Ado(self.cfg, "token", guard, self.log, request=self.ado.request)
+        train = Train(self.cfg, gh, ado, guard, self.now, self.log,
                       safefly=self.safefly_factory(guard) if self.safefly_factory else None,
-                      email_url="https://logic.example/x", post=self.post, feed_headers=None,
-                      force_step=force_step, run_url=f"{FakeAdo.BASE}/_build/results?buildId=1")
+                      post=self.post, feed_headers=None, force_step=force_step,
+                      injected=None if dry_run else dict(self.injected))
         train.fetch = self.fetch
         self.last_train = train
         return train
 
     def tick(self, **kwargs) -> int:
-        return self.train(**kwargs).tick()
-
-    def control(self, action: str, reason: str = "", cancel_pending: bool = False, requester: str = "Jane Doe",
-                dry_run: bool = False) -> int:
-        return self.train(dry_run=dry_run).control(action, reason, cancel_pending, requester)
+        train = self.train(**kwargs)
+        try:
+            return train.tick()
+        finally:
+            for rid in train.agentwork.consumed:
+                self.injected.pop(rid, None)
 
     def advance(self, **delta) -> datetime:
         self.now += timedelta(**delta)
@@ -1314,6 +1313,16 @@ class World:
     def cycle_state(self, cycle_id: str) -> dict:
         issue = self.cycle_issue(cycle_id)
         return (state_mod.extract(issue["body"]) or {}) if issue else {}
+
+    def requests(self, kind: str | None = None) -> list:
+        """Every skill request in the cycle states (oldest first), optionally of one kind, with its id and cycle."""
+        rows = []
+        for issue in self.issues(state="all"):
+            st = state_mod.extract(issue["body"]) or {}
+            for rid, rec in (st.get("requests") or {}).items():
+                if kind is None or rec.get("kind") == kind:
+                    rows.append(dict(rec, id=rid, cycle=st.get("cycle")))
+        return sorted(rows, key=lambda r: (r.get("requestedAt") or "", r["id"]))
 
     def subjects(self, text: str = "") -> list:
         return [e.get("subject", "") for e in self.emails if text in e.get("subject", "")]

@@ -1,4 +1,4 @@
-"""Mutation guard: every write re-checks the stop state and honors --dry-run."""
+"""Mutation guard: every write re-checks the stop state and the lease, and honors --dry-run."""
 from __future__ import annotations
 
 import time
@@ -17,10 +17,12 @@ class DryRunStop(Exception):
 
 
 class Guard:
-    def __init__(self, dry_run: bool, log, stop_check=None, recheck_seconds: float = 20, clock=time.monotonic):
+    def __init__(self, dry_run: bool, log, stop_check=None, recheck_seconds: float = 20, clock=time.monotonic,
+                 lease_check=None):
         self.dry_run = dry_run
         self.log = log
         self.stop_check = stop_check
+        self.lease_check = lease_check  # raises (a Stopped subclass) unless this run may still write
         self.recheck_seconds = recheck_seconds
         self.clock = clock
         self._last_check = None
@@ -59,11 +61,14 @@ class Guard:
     def permit(self, desc: str, needs_result: bool = False, bypass: bool = False) -> bool:
         """True when the caller may perform the mutation now.
 
-        Raises Stopped when the train is stopped (unless bypass), and DryRunStop for
-        dry-run creations whose result is needed. Other dry-run mutations return False.
+        Raises Stopped when the train is stopped (unless bypass) or, in a live run, when the lease check fails
+        (even with bypass), and DryRunStop for dry-run creations whose result is needed. Other dry-run mutations
+        return False.
         """
         if not bypass:
             self._check_stop()
+        if not self.dry_run and self.lease_check is not None:
+            self.lease_check()
         if self.dry_run:
             self.log(f"DRY-RUN: would {desc}")
             self.actions.append(desc)

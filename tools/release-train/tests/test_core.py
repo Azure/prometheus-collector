@@ -1,11 +1,14 @@
 import json
 import os
 import unittest
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
+from unittest import mock
 
 from release_train import commands, net, state, tz
 from release_train.cycle import fill_template
+from release_train.github import ActorMismatch, GitHub
 from release_train.guard import DryRunStop, Guard, Stopped
 from release_train.notifier import ApprovalTracker, Email, Link, Notifier, Table, approval_email
 from release_train.schedule import Calendar
@@ -78,8 +81,27 @@ class GuardTests(unittest.TestCase):
         reason["value"] = None
         self.assertTrue(g.permit("e"))
 
+    def test_the_lease_is_checked_before_every_live_write_even_with_bypass(self):
+        calls = []
+
+        def lease_check():
+            calls.append(len(calls))
+            if len(calls) == 3:
+                raise Stopped("the release-train lease is no longer held")
+
+        live = Guard(dry_run=False, log=lambda _m: None, lease_check=lease_check)
+        self.assertTrue(live.permit("a"))
+        self.assertTrue(live.permit("state write", bypass=True))
+        with self.assertRaises(Stopped):
+            live.permit("b", bypass=True)
+        self.assertEqual((live.actions, len(calls)), (["a", "state write"], 3))
+        dry = Guard(dry_run=True, log=lambda _m: None, lease_check=lambda: self.fail("a dry run holds no lease"))
+        self.assertFalse(dry.permit("c"))
+
 
 class NotifierTests(unittest.TestCase):
+    URL = "https://prod-00.westus2.logic.azure.com/workflows/abc/triggers/manual/paths/invoke"
+
     def setUp(self):
         self.cfg = load_cfg()
         self.posts = []
@@ -88,8 +110,7 @@ class NotifierTests(unittest.TestCase):
 
     def notifier(self, dry_run=False, now=None):
         g = Guard(dry_run=dry_run, log=lambda _m: None)
-        return Notifier(self.cfg, "https://logic.example/x", g, self.gstate, now or self.now, lambda _m: None,
-                        post=self.posts.append)
+        return Notifier(self.cfg, g, self.gstate, now or self.now, lambda _m: None, post=self.posts.append)
 
     def test_payload_escaping_and_dedup(self):
         n = self.notifier()
@@ -129,14 +150,45 @@ class NotifierTests(unittest.TestCase):
         self.assertEqual(self.posts, [])
         self.assertEqual(self.gstate["emails"], {})
 
-    def test_email_override(self):
-        from release_train import config
+    def test_the_logic_app_gets_a_bearer_token_and_a_401_is_retried_once_with_a_new_token(self):
+        self.cfg["email"]["logicAppUrl"] = self.URL
+        tokens = iter(["t1", "t2", "t3"])
+        calls, logs = [], []
 
-        cfg = config.load(CONFIG, env={"RT_EMAIL_OVERRIDE": "a@example.com, b@example.com"})
-        self.assertEqual(cfg["email"]["to"], ["a@example.com", "b@example.com"])
-        n = Notifier(cfg, "u", Guard(False, lambda _m: None), {}, self.now, lambda _m: None, post=self.posts.append)
-        n.send(Email(subject="s", title="t"))
-        self.assertEqual(self.posts[0]["to"], "a@example.com;b@example.com")
+        def request(method, url, headers=None, body=None, **_kwargs):
+            calls.append((method, url, dict(headers or {}), body))
+            if len(calls) == 2:
+                raise net.HttpError(401, method, url, "expired")
+            return 202, {}, b""
+
+        n = Notifier(self.cfg, Guard(False, lambda _m: None), self.gstate, self.now, logs.append,
+                     token_fn=lambda: next(tokens))
+        with mock.patch.object(net, "request", request):
+            self.assertTrue(n.send(Email(subject="one", title="t")))
+            self.assertTrue(n.send(Email(subject="two", title="t")))
+        self.assertEqual([c[2]["Authorization"] for c in calls], ["Bearer t1", "Bearer t1", "Bearer t2"])
+        self.assertEqual({c[1] for c in calls}, {self.cfg["email"]["logicAppUrl"]})
+        self.assertEqual([c[3]["subject"] for c in calls], ["one", "two", "two"])
+        self.assertEqual(sorted(calls[0][3]), ["htmlBody", "importance", "subject", "to"])
+        self.assertIn("email: the Logic App refused the token (HTTP 401); retrying once with a new token", logs)
+
+        def refused(method, url, headers=None, body=None, **_kwargs):
+            calls.append(headers["Authorization"])
+            raise net.HttpError(401, method, url, "no")
+
+        calls.clear()
+        with mock.patch.object(net, "request", refused), self.assertRaises(net.HttpError):
+            n.send(Email(subject="three", title="t"))
+        self.assertEqual(calls, ["Bearer t2", "Bearer t3"], "a second 401 is not retried")
+
+    def test_an_email_without_a_logic_app_url_fails(self):
+        self.assertIsNone(self.cfg["email"]["logicAppUrl"])
+        n = Notifier(self.cfg, Guard(False, lambda _m: None), self.gstate, self.now, lambda _m: None,
+                     token_fn=lambda: self.fail("no token without a URL"))
+        with mock.patch.object(net, "request", lambda *_a, **_k: self.fail("nothing is posted")):
+            with self.assertRaisesRegex(RuntimeError, "email.logicAppUrl"):
+                n.send(Email(subject="s", title="t"), key="k")
+        self.assertEqual(self.gstate["emails"], {}, "an email that wasn't sent isn't recorded")
 
 
 def wait_entry(run, stage="Deploy_to_Prod_Clusters", since="2027-01-11T06:02:00Z", cycle="2027-01-12", kind="environment",
@@ -156,7 +208,7 @@ class ApprovalTrackerTests(unittest.TestCase):
         self.posts = []
 
     def tick(self, now, current, checked=None, closed=()):
-        n = Notifier(self.cfg, "u", Guard(False, lambda _m: None), self.gstate, now, lambda _m: None,
+        n = Notifier(self.cfg, Guard(False, lambda _m: None), self.gstate, now, lambda _m: None,
                      post=self.posts.append)
         tracker = ApprovalTracker(n, self.cal, self.gstate, lambda _m: None)
         if checked is None:
@@ -300,6 +352,219 @@ class NetTests(unittest.TestCase):
                 moved = follow(target)
                 self.assertFalse(moved.has_header("Authorization"))
                 self.assertEqual(moved.get_header("Accept"), "x")
+
+
+class GitHubClientTests(unittest.TestCase):
+    ROOT = "/repos/Azure/prometheus-collector"
+    SHA = "b" * 40
+
+    def client(self, routes=None) -> GitHub:
+        """A client whose replies come from `routes` (URL path -> reply)."""
+        def request(method, url, headers=None, body=None, **_kwargs):
+            return json.loads(json.dumps((routes or {})[urllib.parse.urlsplit(url).path]))
+
+        return GitHub(None, "Azure", "prometheus-collector", Guard(False, lambda _m: None), lambda _m: None,
+                      request=request)
+
+    def status(self, reviews=(), runs=(), combined=None) -> dict:
+        gh = self.client({
+            f"{self.ROOT}/pulls/7/reviews": list(reviews),
+            f"{self.ROOT}/commits/{self.SHA}/check-runs": {"total_count": len(runs), "check_runs": list(runs)},
+            f"{self.ROOT}/commits/{self.SHA}/status": combined or {"state": "pending", "total_count": 0},
+        })
+        return gh.pr_status(7, {"state": "open", "head": {"sha": self.SHA}})
+
+    def test_only_this_repository_is_reachable(self):
+        gh = self.client()
+        self.assertEqual(gh._url(f"{self.ROOT}/pulls", {"state": "open"}),
+                         f"https://api.github.com{self.ROOT}/pulls?state=open")
+        for path in ("/graphql", "/search/issues", "/rate_limit", "/user", "/app/installations",
+                     "/repos/Azure/prometheus-collector-fork/pulls", f"{self.ROOT}/../other/pulls",
+                     f"{self.ROOT}/%2E%2E/other/pulls", f"{self.ROOT}\\..\\other", f"@evil.example{self.ROOT}",
+                     f"https://uploads.github.com{self.ROOT}/releases/1/assets"):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                gh._url(path)
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                logs: list = []
+                gh = GitHub(None, "Azure", "prometheus-collector", Guard(dry_run, logs.append), logs.append,
+                            request=lambda *_a, **_k: self.fail("a refused path is never requested"))
+                with self.assertRaises(ValueError):
+                    gh.mutate("PUT", "/repos/Azure/other/pulls/1/merge", {}, "squash-merge PR #1 at 0123abcd")
+                self.assertEqual((gh.guard.actions, logs), ([], []), "a refused path is no action")
+
+    def test_the_review_is_each_humans_last_deciding_review(self):
+        def review(login, state, kind="User"):
+            return {"user": {"login": login, "type": kind}, "state": state}
+
+        for reviews, want in (
+                ([], "REVIEW_REQUIRED"),
+                ([review("alice", "APPROVED"), review("alice", "COMMENTED")], "APPROVED"),
+                ([review("alice", "APPROVED"), review("alice", "DISMISSED")], "REVIEW_REQUIRED"),
+                ([review("alice", "DISMISSED"), review("Alice", "APPROVED")], "APPROVED"),
+                ([review("alice", "CHANGES_REQUESTED"), review("alice", "APPROVED")], "APPROVED"),
+                ([review("alice", "APPROVED"), review("bob", "CHANGES_REQUESTED")], "CHANGES_REQUESTED"),
+                ([review("Copilot", "APPROVED", "Bot")], "REVIEW_REQUIRED"),
+                ([review("alice", "APPROVED"), review("Copilot", "CHANGES_REQUESTED", "Bot")], "APPROVED")):
+            with self.subTest(reviews=reviews):
+                self.assertEqual(self.status(reviews=reviews)["review"], want)
+
+    def test_checks_combine_check_runs_and_commit_statuses(self):
+        def run(status, conclusion=None):
+            return {"status": status, "conclusion": conclusion}
+
+        ok = run("completed", "success")
+        for runs, combined, want in (
+                ([], None, None),
+                ([ok, run("completed", "neutral"), run("completed", "skipped")], None, "SUCCESS"),
+                ([ok, run("queued")], None, "PENDING"),
+                ([run("in_progress"), run("completed", "cancelled")], None, "FAILURE"),
+                ([], {"state": "pending", "total_count": 1}, "PENDING"),
+                ([], {"state": "success", "total_count": 2}, "SUCCESS"),
+                ([ok], {"state": "error", "total_count": 1}, "FAILURE")):
+            with self.subTest(runs=runs, combined=combined):
+                self.assertEqual(self.status(runs=runs, combined=combined)["checks"], want)
+
+    def test_branch_writes_only_fast_forward(self):
+        from tests.fakes import OWNER, REPO, VERSION_PATH, FakeGitHub
+
+        fake = FakeGitHub(lambda: utc(2027, 1, 8, 21))
+        fake.seed()
+        gh = GitHub("t", OWNER, REPO, Guard(False, lambda _m: None), lambda _m: None, request=fake.request,
+                    raw=fake.raw)
+        base, branch = fake.refs["main"], "bot/release-7.7.0"
+
+        def write(version, base_sha):
+            return gh.commit_files(branch, base_sha, {VERSION_PATH: version}, "chore: release 7.7.0")
+
+        first = write("7.7.0\n", base)
+        self.assertEqual(fake.commits[first]["parents"], [base])
+        self.assertEqual(write("7.7.0\n", base), first, "the same content adds no commit")
+        second = write("7.7.1\n", base)
+        self.assertEqual(fake.commits[second]["parents"], [first])
+        new_base = fake.push_main()
+        third = write("7.7.1\n", new_base)
+        self.assertEqual(fake.commits[third]["parents"], [second, new_base], "diverged: a merge commit")
+        self.assertEqual(fake.files_at(third),
+                         dict(fake.files_at(new_base), **{VERSION_PATH: fake.files_at(second)[VERSION_PATH]}))
+        fake.refs[branch] = base
+        fourth = write("7.7.1\n", new_base)
+        self.assertEqual(fake.commits[fourth]["parents"], [new_base], "behind: the commit goes on the new base")
+        self.assertEqual(fake.refs[branch], fourth)
+
+    def test_rest_raw_returns_every_http_status_unguarded(self):
+        seen = []
+
+        def raw(method, url, headers=None, body=None, **_kwargs):
+            path = urllib.parse.urlsplit(url).path
+            seen.append((method, path, body, headers.get("Authorization")))
+            if path == self.ROOT:
+                return 200, {"X-RateLimit-Limit": "5000"}, b'{"permissions": {"push": true}}'
+            if path.endswith("/git/ref/heads/missing"):
+                raise net.HttpError(404, method, url, '{"message": "Not Found"}', {"X-GitHub-Request-Id": "r1"})
+            if path.endswith("/git/refs"):
+                return 201, {}, b""
+            if path.endswith("/git/trees"):
+                raise net.HttpError(502, method, url, "<html>bad gateway</html>")
+            raise net.HttpError(0, method, url, "connection reset")
+
+        # A dry-run guard whose log fails the test: rest_raw never asks the guard.
+        gh = GitHub("t", "Azure", "prometheus-collector", Guard(True, self.fail), self.fail, raw=raw)
+        self.assertEqual(gh.rest_raw("get", ""), (200, {"permissions": {"push": True}}, {"x-ratelimit-limit": "5000"}))
+        self.assertEqual(gh.rest_raw("GET", "/git/ref/heads/missing"),
+                         (404, {"message": "Not Found"}, {"x-github-request-id": "r1"}))
+        self.assertEqual(gh.rest_raw("POST", "/git/refs", {"ref": "refs/x", "sha": self.SHA}), (201, None, {}))
+        self.assertEqual(gh.rest_raw("POST", "/git/trees", {"tree": []}), (502, None, {}))
+        with self.assertRaises(net.HttpError):
+            gh.rest_raw("GET", "/git/ref/heads/other")
+        with self.assertRaises(ValueError):
+            gh.rest_raw("GET", "/../other/git/refs")
+        self.assertEqual([(s[0], s[1][len(self.ROOT):]) for s in seen], [
+            ("GET", ""), ("GET", "/git/ref/heads/missing"), ("POST", "/git/refs"), ("POST", "/git/trees"),
+            ("GET", "/git/ref/heads/other")])
+        self.assertEqual((seen[2][2], seen[2][3]), ({"ref": "refs/x", "sha": self.SHA}, "Bearer t"))
+
+    def test_a_write_made_as_another_account_stops_every_later_write(self):
+        calls, login = [], {"value": "Release-Bot[bot]"}
+
+        def request(method, url, headers=None, body=None, **_kwargs):
+            calls.append(method)
+            if method == "POST":
+                return {"id": len(calls), "user": {"login": login["value"]}}
+            return {"number": 7, "user": {"login": "a-human"}}
+
+        def client(actor):
+            return GitHub("t", "Azure", "prometheus-collector", Guard(False, lambda _m: None), lambda _m: None,
+                          request=request, actor=actor)
+
+        gh = client("release-bot[bot]")
+        gh.comment(7, "hello")  # the login is compared without case
+        gh.update_issue(7, title="x")  # an update names the issue's creator, so it isn't checked
+        login["value"] = "someone-else"
+        with self.assertRaisesRegex(ActorMismatch, "someone-else"):
+            gh.comment(7, "again")
+        self.assertTrue(gh.actor_mismatch)
+        with self.assertRaises(ActorMismatch):
+            gh.update_issue(7, bypass=True, title="y")
+        self.assertEqual(calls, ["POST", "PATCH", "POST"], "nothing is written after the mismatch")
+        self.assertIsNotNone(client(None).comment(7, "a run without an actor checks nothing"))
+
+
+class ConfigTests(unittest.TestCase):
+    def test_merge_safefly_submit_and_windows_upload_settings_are_checked(self):
+        from release_train import config
+
+        self.assertEqual(config.validate(load_cfg()), [])
+        logins = "merge.botAuthors must be a non-empty list of GitHub logins"
+        hours = "memdsd.windowsUploadHours must be a positive number"
+        for section, key, value, error in (
+                ("safefly", "submit", "yes", "safefly.submit must be true or false"),
+                ("merge", "botAuthors", [], logins),
+                ("merge", "botAuthors", "dependabot[bot]", logins),
+                ("merge", "botAuthors", ["dependabot[bot]", " "], logins),
+                ("memdsd", "windowsUploadHours", 0, hours),
+                ("memdsd", "windowsUploadHours", True, hours),
+                ("memdsd", "windowsUploadHours", "48", hours)):
+            with self.subTest(key=key, value=value):
+                cfg = load_cfg()
+                cfg[section][key] = value
+                self.assertEqual(config.validate(cfg), [error])
+
+    def test_agent_email_lease_and_skill_request_settings_are_checked(self):
+        from release_train import config
+
+        url = "email.logicAppUrl must be null or an https:// URL on *.logic.azure.com without a sig parameter"
+        lease = "lease needs 0 < minRemainingMinutes < renewBelowMinutes < ttlMinutes"
+        deadlines = "agentwork.deadlineHours must give a positive number of hours for exactly the skills keys"
+        logic_app = "https://prod-00.westus2.logic.azure.com:443/workflows/abc/triggers/manual/paths/invoke"
+        for section, key, value, errors in (
+                ("email", "logicAppUrl", logic_app + "?api-version=2016-10-01", []),
+                ("email", "logicAppUrl", "https://logic.example.com/x", [url]),
+                ("email", "logicAppUrl", "http://prod-00.westus2.logic.azure.com/x", [url]),
+                ("email", "logicAppUrl", logic_app + "?api-version=2016-10-01&sig=abc", [url]),
+                ("email", "tokenResource", " ", ["email.tokenResource is required"]),
+                ("agent", "uamiClientId", "not-a-guid", ["agent.uamiClientId must be a GUID"]),
+                ("agent", "githubActor", "", ["agent.githubActor is required"]),
+                ("agent", "portalUrl", "http://portal.example", ["agent.portalUrl must start with https://"]),
+                ("lease", "renewBelowMinutes", 30, [lease]),
+                ("lease", "minRemainingMinutes", 0, [lease]),
+                ("lease", "keepEpochs", 0, ["lease.keepEpochs must be an integer >= 1"]),
+                ("lease", "waitLockSeconds", -1, ["lease.waitLockSeconds must be a number >= 0"]),
+                ("agentwork", "deadlineHours", {"bump": 8, "devValidation": 8, "prodValidation": 8}, [deadlines]),
+                ("agentwork", "deadlineHours", {"bump": 8, "devValidation": 8, "prodValidation": 8, "memdsd": 0},
+                 [deadlines]),
+                ("agentwork", "maxAttempts", 1.5, ["agentwork.maxAttempts must be an integer >= 1"]),
+                ("agentwork", "claimMinutes", 0, ["agentwork.claimMinutes must be a positive number"]),
+                ("agentwork", "requestsRoot", "", ["agentwork.requestsRoot is required"]),
+                ("agentwork", "retainDays", 0, ["agentwork.retainDays must be a number >= 1"]),
+                ("skills", "memdsd", "", ["skills.memdsd is required"])):
+            with self.subTest(key=f"{section}.{key}", value=value):
+                cfg = load_cfg()
+                cfg[section][key] = value
+                self.assertEqual(config.validate(cfg), errors)
+        cfg = load_cfg()
+        del cfg["agentwork"], cfg["lease"]
+        self.assertEqual(config.validate(cfg), ["missing config.lease", "missing config.agentwork"])
 
 
 def comment(body, login="alice", issue=42, cid=1, user_type="User"):

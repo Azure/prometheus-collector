@@ -1,14 +1,11 @@
-"""Dispatch Copilot CLI skills as `action=skill` pipeline runs and read their outputs.
+"""Skill outputs and the guardrails of their patches.
 
-A tick never runs a skill itself: it queues a separate run of the release-train
-pipeline pinned to a base commit, and a later tick reads the `skill-output`
-artifact (verdict.json, transcript.md, skill-run.json and, for PR skills,
-changes.patch, pr-title.txt and pr-body.md).
+A tick never runs a skill itself: it records a skill request (agentwork.py), the agent's worker runs the skill in
+the request's directory, and `conductor.py skill-result` hands the files the skill left in `out/` (verdict.json and,
+for PR skills, changes.patch, pr-title.txt and pr-body.md) to the tick as a SkillOutput.
 """
 from __future__ import annotations
 
-import base64
-import json
 import os
 import re
 import shutil
@@ -16,6 +13,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 
+from . import memdsd
 from . import verdict as verdict_mod
 
 _DIFF_HEADER = re.compile(r"^diff --git a/(.+?) b/(.+)$")
@@ -29,7 +27,7 @@ class PatchError(Exception):
 
 @dataclass
 class SkillOutput:
-    run_id: int
+    run_id: str  # the skill request id
     verdict: verdict_mod.Verdict
     files: dict = field(default_factory=dict)
     link: str = ""
@@ -39,49 +37,16 @@ class SkillOutput:
         return data.decode("utf-8", "replace") if data is not None else None
 
 
-def encode_inputs(inputs: dict) -> str:
-    return base64.b64encode(json.dumps(inputs, sort_keys=True, separators=(",", ":")).encode("utf-8")).decode("ascii")
-
-
-class SkillRunner:
-    def __init__(self, cfg: dict, ado, pipeline_id: int | None, log):
-        self.cfg = cfg
-        self.ado = ado
-        self.pipeline_id = pipeline_id
-        self.artifact = cfg["skills"].get("artifactName", "skill-output")
-        self.log = log
-
-    def name(self, key: str) -> str:
-        return self.cfg["skills"][key]
-
-    def queue(self, key: str, inputs: dict, base_sha: str, desc: str) -> int | None:
-        if not self.pipeline_id:
-            raise RuntimeError("SYSTEM_DEFINITIONID (release-train pipeline id) is not set; cannot queue skill runs")
-        params = {"action": "skill", "skillName": self.name(key), "skillInputsB64": encode_inputs(inputs)}
-        run = self.ado.queue(self.pipeline_id, desc, ref="refs/heads/main", version=base_sha, params=params)
-        return int(run["id"]) if run else None
-
-    def poll(self, run_id: int, key: str, expected: dict | None = None, required=None) -> SkillOutput | None:
-        """None while the run is in progress; otherwise its parsed (fail-closed) output. `required` defaults to the
-        skill's REQUIRED checks."""
-        build = self.ado.build(run_id)
-        if build.get("status") != "completed":
-            return None
-        link = self.ado.results_url(run_id)
-        files = self.ado.artifact_files(run_id, self.artifact) or {}
-        raw = files.get("verdict.json")
-        if raw is None:
-            v = verdict_mod.Verdict("NOT_READY", problems=[
-                f"skill run {run_id} finished ({build.get('result')}) without a verdict.json artifact"])
-        else:
-            v = verdict_mod.parse(raw, expected_skill=self.name(key), expected=expected,
-                                  required=verdict_mod.REQUIRED.get(key, ()) if required is None else required)
-        # 1ES steps that run after the skill (SBOM, scans, publish) can fail the job after a READY
-        # verdict was written; a run that didn't succeed never counts as READY.
-        if v.ready and build.get("result") not in ("succeeded", "partiallySucceeded"):
-            v.problems.append(f"skill run {run_id} finished with result {build.get('result')!r}")
-            v.status = "NOT_READY"
-        return SkillOutput(run_id=int(run_id), verdict=v, files=files, link=link)
+def guardrail_paths(cfg: dict, kind: str) -> list | None:
+    """The paths a skill's changes.patch may touch (config.json "guardrails"); None for a skill that opens no PR.
+    The ME/mdsd skill may not touch the pin files: the engine bumps those pins itself."""
+    paths = (cfg.get("guardrails") or {}).get(kind)
+    if paths is None:
+        return None
+    if kind == "memdsd":
+        pins = set(memdsd.PIN_FILES.values())
+        return [p for p in paths if p not in pins]
+    return list(paths)
 
 
 # --- patches -----------------------------------------------------------------------

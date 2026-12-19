@@ -1,7 +1,6 @@
-"""Token helpers backed by the Azure CLI (pipeline: AzureCLI@2 with workload identity)."""
+"""Azure CLI helpers: the agent's managed-identity login and access tokens."""
 from __future__ import annotations
 
-import json
 import shutil
 import subprocess
 
@@ -20,23 +19,14 @@ def az(args: list, run=subprocess.run, timeout: float = 120) -> str:
     return proc.stdout
 
 
+def login_identity(client_id: str, run=subprocess.run) -> None:
+    """Signs the Azure CLI in as the user-assigned managed identity `client_id` (no subscription needed)."""
+    az(["login", "--identity", "--client-id", client_id, "--allow-no-subscriptions", "--output", "none"], run=run)
+
+
 def access_token(resource: str, run=subprocess.run) -> str:
     out = az(["account", "get-access-token", "--resource", resource, "--query", "accessToken", "-o", "tsv"], run=run)
     token = out.strip()
     if not token:
         raise AzError(f"empty access token for {resource}")
     return token
-
-
-def ado_token(env: dict, run=subprocess.run) -> str:
-    """System.AccessToken in the pipeline; an Entra token from the Azure CLI locally."""
-    for name in ("RT_ADO_TOKEN", "SYSTEM_ACCESSTOKEN"):
-        if env.get(name):
-            return env[name]
-    return access_token(ADO_RESOURCE, run=run)
-
-
-def keyvault_sign(key_id: str, digest_b64: str, run=subprocess.run) -> dict:
-    out = az(["keyvault", "key", "sign", "--id", key_id, "--algorithm", "RS256", "--digest", digest_b64, "-o", "json"],
-             run=run)
-    return json.loads(out)

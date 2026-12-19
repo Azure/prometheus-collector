@@ -1,8 +1,8 @@
-"""SafeFly V2 draft (R2D) for an AKS extension rollout (1196) run.
+"""SafeFly V2 request (R2D) for an AKS extension rollout (1196) run.
 
-Draft only: the train never submits a request and never reads its status, so SafeFly
-never gates the EV2 approval. A human submits the draft from the portal.
-Payload shape follows safefly-helpers submit_sf_v2_request.ps1 (save, then save with answers).
+The train drafts the request (save, then save with answers) and, when `safefly.submit` is on in the config, submits
+it. It never reads the request's status, so SafeFly never gates the EV2 approval. Without submit, a human submits the
+draft from the portal. Payload shape follows safefly-helpers submit_sf_v2_request.ps1.
 """
 from __future__ import annotations
 
@@ -46,6 +46,7 @@ class SafeFly:
         self.guard = guard
         self.log = log
         self._request = request or net.request_json
+        self._saved: dict = {}
 
     def portal_url(self, display_id: str) -> str:
         return self.sf["portalUrl"].format(displayId=display_id)
@@ -115,14 +116,33 @@ class SafeFly:
             exc.draft = dict(draft)
             raise
         del draft["questions"]
+        saved = dict(body, requestId=draft["id"], answers=answers)
         try:
             headers = headers or {"Authorization": f"Bearer {self.token_fn()}"}
-            self._request("POST", url, headers, dict(body, requestId=draft["id"], answers=answers))
+            self._request("POST", url, headers, saved)
         except Exception as exc:  # the draft exists: hand it back whatever failed, so no duplicate is created
             why = (f"HTTP {exc.status}: {exc.body[:300]}" if isinstance(exc, net.HttpError)
                    else f"{type(exc).__name__}: {str(exc)[:300]}")
             raise SafeFlyError(f"SafeFly draft {draft['displayId']} was created but saving its answers failed: {why}",
                                draft) from None
+        self._saved[draft["id"]] = saved
         if draft["missing"]:
             self.log(f"SafeFly form has no question(s) {', '.join(draft['missing'])}; left unanswered")
         return draft
+
+    def submit(self, draft: dict, run_id: int) -> bool | None:
+        """Submit a draft that draft() saved in this run, with the body its answers were saved with. Returns True once
+        SafeFly took it, and None when the guard didn't permit it. Raises SafeFlyError when SafeFly rejects it; the
+        caller doesn't retry."""
+        body = self._saved.get(draft["id"])
+        if body is None:
+            raise SafeFlyError(f"SafeFly draft {draft['displayId']} wasn't saved in this run, so it can't be submitted")
+        if not self.guard.permit(f"submit SafeFly request {draft['displayId']} for AKS rollout run {run_id}",
+                                 needs_result=True):
+            return None
+        try:
+            self._request("POST", self.sf["baseUrl"].rstrip("/") + "/requests/submit",
+                          {"Authorization": f"Bearer {self.token_fn()}"}, body)
+        except net.HttpError as exc:
+            raise SafeFlyError(f"SafeFly submit failed: HTTP {exc.status}") from None
+        return True

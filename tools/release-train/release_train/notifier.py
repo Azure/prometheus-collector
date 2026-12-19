@@ -1,4 +1,4 @@
-"""Email rendering, dedup/throttle and delivery through the Logic App."""
+"""Email rendering, dedup/throttle and delivery through the Logic App (OAuth with an Entra token)."""
 from __future__ import annotations
 
 import html
@@ -79,23 +79,40 @@ def subject(version: str | None, kind: str, text: str) -> str:
 
 
 class Notifier:
-    def __init__(self, cfg: dict, url: str | None, guard, gstate: dict, now: datetime, log, footer_links=None,
-                 post=None):
+    def __init__(self, cfg: dict, guard, gstate: dict, now: datetime, log, footer_links=None, post=None,
+                 token_fn=None):
         self.to = cfg["email"]["to"]
         self.retention = timedelta(days=int(cfg["email"].get("dedupRetentionDays", 14)))
-        self.url = url
+        self.url = cfg["email"].get("logicAppUrl")
         self.guard = guard
         self.state = gstate.setdefault("emails", {})
         self.now = now
         self.log = log
         self.footer_links = footer_links or []
         self.post = post or self._post
+        self.token_fn = token_fn  # an Entra token the Logic App's OAuth policy accepts (the agent's managed identity)
+        self._token: str | None = None
         self.sent: list = []
 
+    def _headers(self, fresh: bool = False) -> dict:
+        if self.token_fn is None:
+            return {}
+        if fresh or self._token is None:
+            self._token = self.token_fn()
+        return {"Authorization": f"Bearer {self._token}"}
+
     def _post(self, payload: dict):
+        """POST the email to the Logic App with a bearer token, fetched on the first send and reused; a 401 fetches a
+        new token and retries once."""
         if not self.url:
-            raise RuntimeError("RT_LOGICAPP_URL is not configured")
-        net.request("POST", self.url, body=payload, timeout=60, retries=2)
+            raise RuntimeError("email.logicAppUrl isn't set")
+        try:
+            net.request("POST", self.url, self._headers(), body=payload, timeout=60, retries=2)
+        except net.HttpError as exc:
+            if exc.status != 401 or self.token_fn is None:
+                raise
+            self.log("email: the Logic App refused the token (HTTP 401); retrying once with a new token")
+            net.request("POST", self.url, self._headers(fresh=True), body=payload, timeout=60, retries=2)
 
     def due(self, key: str | None, repeat: timedelta | None) -> bool:
         if not key or key not in self.state:

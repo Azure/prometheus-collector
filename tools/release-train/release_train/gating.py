@@ -5,6 +5,7 @@ Pure functions only: the conductor owns all network I/O and state persistence.
 from __future__ import annotations
 
 import copy
+import fnmatch
 import posixpath
 import re
 
@@ -26,6 +27,12 @@ DEFAULTS: dict = {
         "otelcollector/prom-config-validator-builder",
         "mixins/kubernetes/scripts",
     ],
+    # Mirrors the version-update entries in .github/dependabot.yml (Dependabot ecosystem -> directories). A
+    # Dependabot PR for any other (ecosystem, directory) pair is a security update.
+    "versionUpdateDirs": {
+        "gomod": ["/otelcollector/fluent-bit/src", "/internal/referenceapp/golang"],
+        "github-actions": ["/"],
+    },
     "optMainModules": [
         "otelcollector",
         "otelcollector/shared",
@@ -48,6 +55,20 @@ _DEPENDABOT_DIR_RE = re.compile(r"^\s+in\s+(?P<dir>/\S*)(?:\s+in\s+the\s+\S+\s+g
 _DEPENDABOT_ROOT_RE = re.compile(r"^(?:\s+in\s+the\s+\S+\s+group)?\s*$", re.IGNORECASE)
 _GO_MODULE_FILES = ("go.mod", "go.sum")
 _MAX_NOTE_IDS = 8
+# Dependabot head branches are dependabot/<package manager>/...; .github/dependabot.yml names ecosystems differently.
+_DEPENDABOT_ECOSYSTEMS = {
+    "go_modules": "gomod", "github_actions": "github-actions", "npm_and_yarn": "npm", "docker": "docker",
+    "pip": "pip", "nuget": "nuget", "cargo": "cargo", "bundler": "bundler", "maven": "maven", "gradle": "gradle",
+    "composer": "composer", "terraform": "terraform",
+}
+_MANIFEST_GLOBS = (
+    "go.mod", "go.sum", "package.json", "package-lock.json", "yarn.lock", "requirements*.txt", "Dockerfile*",
+    "*.csproj", "packages.config", "Cargo.toml", "Cargo.lock", "Gemfile*", "pom.xml", "build.gradle*", "composer.*",
+    "*.tf",
+)
+# Bot PRs the train merges once they are approved and green: gating-labeled or on one of these branches.
+MERGE_PREFIXES = ("bot/release-", "bot/release-notes-", "bot/me-mdsd-upgrade-")
+DEFAULT_BOT_AUTHORS = ("dependabot[bot]", "azure-monitor-assistant[bot]")
 
 
 def _cfg(gcfg: dict | None) -> dict:
@@ -81,38 +102,37 @@ def _path(path: str) -> str:
     return path.strip("/")
 
 
-def normalize_pr_graphql(node: dict) -> dict:
-    """Flatten one pullRequests node from the conductor's GraphQL query."""
-    author = node.get("author")
-    files = None
-    files_conn = node.get("files")
-    if files_conn is not None:
-        paths = [f["path"] for f in files_conn.get("nodes") or [] if f and f.get("path")]
-        total = files_conn.get("totalCount")
-        files = None if total is not None and total > len(paths) else paths
-    commits = (node.get("commits") or {}).get("nodes") or []
-    rollup = ((commits[-1] or {}).get("commit") or {}).get("statusCheckRollup") if commits else None
-    mergeable = node.get("mergeable")
+def normalize_pr_rest(pull: dict, files: list | None = None, status: dict | None = None) -> dict:
+    """Flatten a REST pull request. `files` (from pull_files) and `status` (from GitHub.pr_status) are None when
+    not fetched; the caller sets mergeByTrain."""
+    user = pull.get("user")
+    status = status or {}
+    if status.get("mergeableState") == "dirty":
+        mergeable = "CONFLICTING"
+    elif status.get("mergeable") is True:
+        mergeable = "MERGEABLE"
+    else:
+        mergeable = "UNKNOWN"
     return {
-        "number": node.get("number"),
-        "title": node.get("title") or "",
-        "body": node.get("body") or "",
-        "url": node.get("url") or "",
-        "draft": bool(node.get("isDraft")),
-        "createdAt": node.get("createdAt"),
-        # GraphQL returns a null author for deleted accounts, which GitHub shows as "ghost".
-        "author": _login(author.get("login")) if author else "ghost",
-        "authorIsBot": bool(author) and author.get("__typename") == "Bot",
-        "headRef": node.get("headRefName") or "",
-        "baseRef": node.get("baseRefName") or "",
-        "labels": [n["name"] for n in (node.get("labels") or {}).get("nodes") or [] if n and n.get("name")],
-        "assignees": [n["login"] for n in (node.get("assignees") or {}).get("nodes") or [] if n and n.get("login")],
-        "reviewDecision": node.get("reviewDecision") or None,
-        "mergeable": mergeable if mergeable in ("MERGEABLE", "CONFLICTING") else "UNKNOWN",
-        "autoMerge": node.get("autoMergeRequest") is not None,
-        "files": files,
-        "headSha": node.get("headRefOid"),
-        "checks": (rollup.get("state") or None) if rollup else None,
+        "number": pull.get("number"),
+        "title": pull.get("title") or "",
+        "body": pull.get("body") or "",
+        "url": pull.get("html_url") or "",
+        "draft": bool(pull.get("draft")),
+        "createdAt": pull.get("created_at"),
+        # The API returns a null user for deleted accounts, which GitHub shows as "ghost".
+        "author": _login(user.get("login")) if user else "ghost",
+        "authorIsBot": bool(user) and user.get("type") == "Bot",
+        "headRef": (pull.get("head") or {}).get("ref") or "",
+        "baseRef": (pull.get("base") or {}).get("ref") or "",
+        "labels": [x["name"] for x in pull.get("labels") or [] if x and x.get("name")],
+        "assignees": [x["login"] for x in pull.get("assignees") or [] if x and x.get("login")],
+        "reviewDecision": status.get("review") or None,
+        "mergeable": mergeable,
+        "mergeByTrain": False,
+        "files": list(files) if files is not None else None,
+        "headSha": (pull.get("head") or {}).get("sha"),
+        "checks": status.get("checks") or None,
     }
 
 
@@ -137,6 +157,21 @@ def parse_dependabot_title(title: str | None) -> tuple[str | None, str | None]:
 def _is_dependabot(pr: dict, cfg: dict) -> bool:
     logins = {_login(x) for x in _as_list(cfg["dependabotLogins"])}
     return _login(pr.get("author")) in logins and (pr.get("headRef") or "").startswith(cfg["dependabotBranchPrefix"])
+
+
+def is_dependabot(pr: dict, gcfg: dict | None = None) -> bool:
+    """A Dependabot PR: the only kind whose changed files classify_pr reads."""
+    return _is_dependabot(pr, _cfg(gcfg))
+
+
+def merge_eligible(pr: dict, bot_authors=None, label: str = "release-gating") -> bool:
+    """Whether the train may merge a normalized PR once it is approved and green: a bot author in `bot_authors`
+    (default DEFAULT_BOT_AUTHORS, compared through _login) that carries `label` or is on a MERGE_PREFIXES branch."""
+    authors = {_login(x) for x in _as_list(DEFAULT_BOT_AUTHORS if bot_authors is None else bot_authors)}
+    if not pr.get("authorIsBot") or _login(pr.get("author")) not in authors:
+        return False
+    labels = {str(x).lower() for x in pr.get("labels") or []}
+    return label.lower() in labels or (pr.get("headRef") or "").startswith(MERGE_PREFIXES)
 
 
 def _is_sre_agent(pr: dict, cfg: dict) -> bool:
@@ -211,32 +246,29 @@ def _opt_main_modules_touched(files: list[str] | None, title_dir: str | None, cf
     return sorted(dirs & modules)
 
 
-def _mentions(text: str, name: str) -> bool:
-    # Path-aware boundaries so go.opentelemetry.io/otel doesn't match go.opentelemetry.io/otel/metric.
-    return re.search(r"(?<![\w.@/-])" + re.escape(name) + r"(?![\w/-])", text, re.IGNORECASE) is not None
+def _slash_dir(path: str) -> str:
+    return "/" + _path(path)
 
 
-def _linked_alerts(pr: dict, alerts, title_dir: str | None) -> list[dict]:
-    if not alerts:
+def _version_update_gaps(pr: dict, title_dir: str | None, cfg: dict) -> list[str]:
+    """The "<ecosystem> <directory>" pairs a Dependabot PR touches that have no version-update entry.
+
+    This stands in for a security-alert lookup: the train has no Dependabot alerts access.
+    """
+    head = pr.get("headRef") or ""
+    prefix = cfg["dependabotBranchPrefix"]
+    eco = _DEPENDABOT_ECOSYSTEMS.get(head[len(prefix):].split("/", 1)[0]) if head.startswith(prefix) else None
+    if eco is None:
         return []
-    files = pr.get("files")
-    if files is not None:
-        dirs = {posixpath.dirname(_path(f)) for f in files}
-    elif title_dir is not None:
-        dirs = {title_dir}
+    if eco == "github-actions":
+        dirs = {"/"}
     else:
-        return []
-    text = (pr.get("title") or "") + "\n" + (pr.get("body") or "")
-    linked = []
-    for alert in alerts:
-        if not isinstance(alert, dict) or (alert.get("state") or "").lower() != "open":
-            continue
-        dep = alert.get("dependency") or {}
-        name = ((dep.get("package") or {}).get("name") or "").strip()
-        manifest = _path(dep.get("manifest_path") or "")
-        if name and manifest and posixpath.dirname(manifest) in dirs and _mentions(text, name):
-            linked.append(alert)
-    return linked
+        dirs = {_slash_dir(posixpath.dirname(_path(f))) for f in pr.get("files") or []
+                if any(fnmatch.fnmatchcase(posixpath.basename(_path(f)), g) for g in _MANIFEST_GLOBS)}
+        if not dirs and title_dir is not None:
+            dirs = {_slash_dir(title_dir)}
+    covered = {_slash_dir(d) for d in _as_list((cfg.get("versionUpdateDirs") or {}).get(eco))}
+    return [f"{eco} {d}" for d in sorted(dirs - covered)]
 
 
 def _join_names(names: list[str]) -> str:
@@ -271,7 +303,7 @@ def _ids_text(ids) -> str:
     return ", ".join(ids[:_MAX_NOTE_IDS]) + f" and {len(ids) - _MAX_NOTE_IDS} more"
 
 
-def classify_pr(pr: dict, alerts: list | None, gcfg: dict | None = None) -> dict:
+def classify_pr(pr: dict, gcfg: dict | None = None) -> dict:
     """Auto-detect whether a normalized PR gates the release (before label/waiver/freeze logic)."""
     cfg = _cfg(gcfg)
     title = pr.get("title") or ""
@@ -328,16 +360,9 @@ def classify_pr(pr: dict, alerts: list | None, gcfg: dict | None = None) -> dict
         notes.append('Title or body says "CVE remediation"')
 
     if "dependabot" in categories:
-        for alert in _linked_alerts(pr, alerts, title_dir):
-            adv = alert.get("security_advisory") or {}
-            alert_ids = [i.upper() for i in (adv.get("ghsa_id"), adv.get("cve_id")) if i]
+        for gap in _version_update_gaps(pr, title_dir, cfg):
             categories.add("cve")
-            ids.update(alert_ids)
-            dep = alert.get("dependency") or {}
-            notes.append(
-                f"Linked to open Dependabot alert #{alert.get('number')} ({', '.join(alert_ids) or 'no advisory id'}) "
-                f"for {(dep.get('package') or {}).get('name')} in {_path(dep.get('manifest_path') or '')}"
-            )
+            notes.append(f"Dependabot security update: no version-update entry for {gap}")
 
     if _is_sre_agent(pr, cfg) and not categories:
         notes.append('SRE agent PR without CVE/GHSA/GO/QID ids or "CVE remediation"; not auto-gating')
@@ -373,7 +398,8 @@ def pr_needs(pr: dict, gcfg: dict | None = None) -> list[str]:
     elif review == "CHANGES_REQUESTED":
         needs.append("address requested changes")
     if not needs:
-        needs.append("auto-merge pending" if pr.get("autoMerge") else "merge (approved, checks green)")
+        needs.append("the train merges it (approved, checks green)" if pr.get("mergeByTrain")
+                     else "merge (approved, checks green)")
     return needs
 
 

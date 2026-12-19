@@ -33,6 +33,11 @@ def extract(body: str | None) -> dict | None:
         return None
 
 
+def visible(body: str | None) -> str:
+    """An issue body without its state block: the part people read."""
+    return _STATE_RE.sub("", (body or "").replace("\r\n", "\n")).rstrip()
+
+
 def encode(state: dict) -> str:
     text = json.dumps(state, sort_keys=True, separators=(",", ":"))
     return text.replace("<", "\\u003c").replace(">", "\\u003e")

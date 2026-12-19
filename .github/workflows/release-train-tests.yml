@@ -7,11 +7,8 @@ on:
       - 'tools/release-train/**'
       # test_gating checks the conductor's ignored modules against dependabot.yml.
       - '.github/dependabot.yml'
-      # test_timeline_verdict checks the conductor's required verdict checks against these skills.
-      - '.github/skills/create-release-version-pr/SKILL.md'
-      - '.github/skills/upgrade-me-mdsd/SKILL.md'
-      - '.github/skills/validate-release-ready-image-ci-dev/SKILL.md'
-      - '.github/skills/validate-release-ready-image-ci-prod/SKILL.md'
+      # test_timeline_verdict and test_agent_definition check the skills.
+      - '.github/skills/**'
       - '.github/workflows/release-train-tests.yml'
   push:
     branches:
@@ -19,10 +16,7 @@ on:
     paths:
       - 'tools/release-train/**'
       - '.github/dependabot.yml'
-      - '.github/skills/create-release-version-pr/SKILL.md'
-      - '.github/skills/upgrade-me-mdsd/SKILL.md'
-      - '.github/skills/validate-release-ready-image-ci-dev/SKILL.md'
-      - '.github/skills/validate-release-ready-image-ci-prod/SKILL.md'
+      - '.github/skills/**'
       - '.github/workflows/release-train-tests.yml'
   workflow_dispatch:
 permissions:
@@ -36,8 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 3.9 is the oldest Python the release-train pipeline accepts; 3.10 is python3 on its ubuntu-2204 agents.
-        python-version: ['3.9', '3.10', '3.14']
+        # 3.9 is the oldest Python the engine supports; 3.12 is python3 in the agent's terminal (Ubuntu 24.04).
+        python-version: ['3.9', '3.12', '3.14']
     steps:
       - name: Checkout-code
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -49,7 +43,3 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run-unit-tests
         run: python -m unittest discover -s tools/release-train/tests -t tools/release-train -v
-      - name: Check-shell-script
-        run: |
-          bash -n tools/release-train/skills/run_skill.sh
-          shellcheck tools/release-train/skills/run_skill.sh

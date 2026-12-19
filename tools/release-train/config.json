@@ -1,10 +1,32 @@
 {
   "schemaVersion": 1,
   "repo": {"owner": "Azure", "name": "prometheus-collector", "defaultBranch": "main"},
+  "agent": {
+    "uamiClientId": "bdf85de3-711a-40fe-b0f6-1d0848d36a17",
+    "githubActor": "azure-monitor-assistant[bot]",
+    "portalUrl": "https://sre.azure.com/agents/subscriptions/13d371f9-5a39-46d5-8e1b-60158c49db84/resourceGroups/containerinsights-sre/providers/Microsoft.App/agents/ci-prom-release-train"
+  },
+  "lease": {
+    "ttlMinutes": 20,
+    "renewBelowMinutes": 10,
+    "minRemainingMinutes": 5,
+    "keepEpochs": 5,
+    "reReadSeconds": 60,
+    "waitLockSeconds": 600
+  },
+  "agentwork": {
+    "deadlineHours": {"bump": 8, "devValidation": 8, "prodValidation": 8, "memdsd": 12},
+    "maxAttempts": 3,
+    "claimMinutes": 90,
+    "requestsRoot": "~/release-train/requests",
+    "retainDays": 7
+  },
   "email": {
     "to": ["ci-prometheus-aks-addons@microsoft.com"],
     "subjectPrefix": "[prometheus-collector release",
-    "dedupRetentionDays": 14
+    "dedupRetentionDays": 14,
+    "logicAppUrl": null,
+    "tokenResource": "https://management.azure.com/"
   },
   "labels": {
     "gating": "release-gating",
@@ -12,8 +34,8 @@
     "stopped": "release-train-stopped"
   },
   "controlIssueTitle": "Release train control",
-  "reviewTeam": "prometheus-collector-devs",
   "botLogins": ["azure-monitor-assistant"],
+  "merge": {"botAuthors": ["dependabot[bot]", "azure-monitor-assistant[bot]"]},
   "calendar": {
     "anchorTarget": "2027-01-12",
     "cadenceDays": 14,
@@ -84,7 +106,6 @@
       "ciprom-dev-aks-otlp": {"job": "otelClusterDeploy", "branches": ["refs/heads/main"]},
       "ci-dev-arc-wcus": {"job": "arcDeploy", "branches": ["refs/heads/main"]}
     },
-    "releaseTrainPipelineId": null,
     "releaseProdStage": "Deploy_to_Prod_Clusters",
     "releasePushStage": "Push_Images",
     "aksProdStage": "PROD_Managed_SDP",
@@ -94,8 +115,7 @@
     "bump": "create-release-version-pr",
     "devValidation": "validate-release-ready-image-cidev",
     "prodValidation": "validate-release-ready-image-ciprod",
-    "memdsd": "upgrade-me-mdsd",
-    "artifactName": "skill-output"
+    "memdsd": "upgrade-me-mdsd"
   },
   "guardrails": {
     "bump": ["otelcollector/VERSION", "RELEASENOTES.md"],
@@ -113,6 +133,7 @@
   },
   "safefly": {
     "enabled": true,
+    "submit": false,
     "baseUrl": "https://safeflyv2.live.azure.com/api/v1.0",
     "tokenResource": "api://f6f1426c-4d1b-44d8-8e36-db5824a21fe2",
     "portalUrl": "https://ms.portal.azure.com/#view/Microsoft_SafeflyV2/ChangeRequestView.ReactView/requestId/{displayId}",
@@ -137,7 +158,8 @@
     "enabled": true,
     "pmcBase": "https://packages.microsoft.com/azurelinux/3.0/prod/ms-non-oss",
     "feedBase": "https://msazure.pkgs.visualstudio.com/_packaging/Official/nuget/v3/flat2/",
-    "feedTokenResource": "499b84ac-1321-427f-aa17-267ca6975798"
+    "feedTokenResource": "499b84ac-1321-427f-aa17-267ca6975798",
+    "windowsUploadHours": 48
   },
   "releaseNotes": {
     "mcrManifestBase": "https://mcr.microsoft.com/v2/azuremonitor/containerinsights/ciprod/prometheus-collector/images/manifests/",
