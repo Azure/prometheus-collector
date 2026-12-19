@@ -1954,7 +1954,10 @@ class CycleRunner:
         return reply
 
     def _close_pr(self, number, why: str) -> str:
-        """Close one of the train's PRs; returns a reply fragment."""
+        """Close one of the train's PRs; returns a reply fragment.
+
+        A GitHub error doesn't fail the command: retrying a skip or restart on a later tick would leave the cycle
+        running meanwhile, and the train could merge the PR."""
         try:
             if self.gh.get_pull(number).get("state") != "open":
                 return ""
@@ -1964,6 +1967,10 @@ class CycleRunner:
             raise  # the whole command is retried once the stop state can be read
         except Stopped:
             return f" PR #{number} stays open because the train is stopped; close it by hand."
+        except HttpError as exc:
+            self.log(f"WARN: can't close PR #{number}: {exc}")
+            return (f" Closing PR #{number} failed ({f'HTTP {exc.status}' if exc.status else 'a network error'}); "
+                    "close it by hand if it's still open.")
         return f" Closed PR #{number}."
 
     @staticmethod

@@ -62,7 +62,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `testkube-summary` | 2 | Job `TestKube_Summary`, matched by YAML name. Optional: anything but `succeeded` is `warn`. |
 | `config-processing-979` | 3 | Run `configTestsRunId` completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, no `metadata.resourceVersion` apply error, and it ran inside the `ci-dev-aks-tests` window. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, outside the window, a task log that can't be downloaded, or a window whose end isn't known (`complete: false`) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
 | `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced or rolled back (including an old image coming back or no candidate image running), if C or the final re-check has a gap (see Gaps), or if the final re-check returns no image samples or none from the last 15 minutes. |
-| `pod-status` | 6 | At `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
+| `pod-status` | 6 | At `evalAt`: in the KubePodInventory rows from the 10 minutes before `evalAt` (older inventory is missing evidence), every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 6 | AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
 | `container-logs` | 7 | ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. The signature query keeps at most 3,000 rows: fatal first, then B, then C newest first. If it hits that limit, a fatal or new-in-the-last-hour signature still fails, and otherwise the check is skipped. |
 | `probes` | 7 | Liveness and readiness probe counts in the chart templates are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` probe failures in C and B come from KubeEvents `Count` increases: each update of an event (a new `LastSeen`) adds its increase over the event's previous update, looked up over 28 days; an update with no earlier one adds its full `Count` if the event started in the last 27 days, otherwise 1. Updates and minutes inside the avoid window count toward neither the failures nor the hourly rates. None in C pass; all within 10 minutes after a container start, or an hourly rate no higher than B's, warn; otherwise fail. The check is skipped if the event query hits its 50,000-row limit. |
@@ -709,11 +709,12 @@ def a_status():
     miss += [(f'AMW {k}: {why(k)}', 'amw', why(k)) for k, v in q.items() if v is None]
     dd = {m.get('daemonset'): v for m, v in q['p-dsd'] or []}
     r = rows('kpi')
+    top = max(ts(x.get('TimeGenerated')) for x in r) if r else None
     if r is None: miss.append((f"KubePodInventory: {why('kpi')}", 'la', why('kpi')))
     elif not r: miss.append(('KubePodInventory has no ama-metrics rows', 'la', 'no usable data'))
+    elif top < EVAL - 10 * MIN: miss.append((f'KubePodInventory is stale: its newest ama-metrics row is from {iso(top)}, over 10 minutes before evalAt', 'la', 'no usable data'))
     else:
-        top = max(ts(x.get('TimeGenerated')) for x in r)
-        r = [x for x in r if ts(x.get('TimeGenerated')) >= top - 10 * MIN]
+        r = [x for x in r if ts(x.get('TimeGenerated')) >= EVAL - 10 * MIN]
         ctl = {re.sub(r'-[a-z0-9]{5,10}$', '', x.get('ControllerName') or '') if x.get('ControllerKind') == 'ReplicaSet'
                else x.get('ControllerName') for x in r}
         exp = ['ama-metrics', 'ama-metrics-ksm', 'ama-metrics-operator-targets', 'ama-metrics-node'] + (['ama-metrics-win-node'] if dd.get('ama-metrics-win-node', 0) > 0 else [])

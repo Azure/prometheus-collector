@@ -149,7 +149,7 @@ Comment a command on one of the train's issues (the control issue or a tracking 
 | `/release stop [--cancel-pending] <reason>` | Control issue or any open tracking issue | Stops the train. See [Stop and resume](#stop-and-resume) |
 | `/release resume` | Control issue or any open tracking issue | Resumes it |
 | `/release retry` | Tracking issue | Retries the current step: the ME/mdsd/MA upgrade, the bump skill, the candidate build, 979, a validation, 978 or a rollout |
-| `/release skip` | Tracking issue | Ends the cycle and closes an unmerged bump PR. Runs already queued keep going; cancel them in ADO if needed |
+| `/release skip` | Tracking issue | Ends the cycle and closes an unmerged bump PR. If GitHub won't close the PR, the cycle still ends and the reply asks you to close it. Runs already queued keep going; cancel them in ADO if needed |
 | `/release restart` | Tracking issue | Starts the cycle again from the cutoff, with the minor version after `otelcollector/VERSION` on `main`. Use it after an emergency release, or to release a skipped cycle |
 | `/release override-validation <reason>` | Tracking issue | Accepts a failed 979 run, or a NOT_READY or UNVERIFIED validation |
 | `/release retarget <440 runId>` | Tracking issue | Until 978 is queued: releases another `main` build of this version that contains the bump commit. Its extra PRs are added to the release notes |

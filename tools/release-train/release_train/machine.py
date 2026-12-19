@@ -1067,6 +1067,8 @@ class Train:
             text = runner.apply_command(cmd)
         except StopUnknown:
             raise  # the stop state couldn't be read: _handle retries the command on a later tick
+        except HttpError:
+            raise  # a GitHub or ADO call failed: _handle retries the command later (it still applies only once)
         except Stopped:
             if not self.gstate.get("stopped"):
                 self._stopped_mid_tick = True

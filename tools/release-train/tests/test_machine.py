@@ -635,6 +635,41 @@ class StopResumeTest(unittest.TestCase):
         d.tick()
         self.assertEqual(len(w.bot_comments(cycle_n)), before + 1)
 
+    def test_a_command_whose_read_fails_is_retried_instead_of_answered_with_an_internal_error(self):
+        d = Drive(self).go_live().prep().cutoff()
+        w = d.w
+        n = int(w.cycle_issue(CY)["number"])
+        before = len(w.bot_comments(n))
+        d.comment("/release restart", n=n)
+        w.gh.fail("GET", rf"/contents/{VERSION_PATH}$", 503)
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertEqual(len(w.bot_comments(n)), before, "the command is retried, not answered")
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.bot_comments(n)[before:], [
+            f"> /release restart\n\n@alice: Restarted as v7.7.0 ({VERSION_PATH} on main is 7.6.0). The gate is checked "
+            "on the next tick, without the no-op check; then the train opens the version bump PR."])
+        self.assertEqual(d.st()["restarts"], 1)
+
+    def test_a_skip_applies_on_its_tick_even_when_the_version_bump_pr_cant_be_closed(self):
+        d = Drive(self).go_live().prep().cutoff().bump()
+        w, pr = d.w, d.bump_pr
+        n = int(w.cycle_issue(CY)["number"])
+        w.gh.approve(pr)  # approved and green: the train would merge it on this tick if the skip waited for a retry
+        d.comment("/release skip", n=n)
+        w.gh.fail("PATCH", rf"/pulls/{pr}$", 503)
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "SKIPPED")
+        self.assertEqual(w.bot_comments(n)[-1], (
+            "> /release skip\n\n@alice: Skipped. The train stops working on this cycle and stops the approval "
+            f"reminders for its runs; the next cycle starts on schedule. Closing PR #{pr} failed (HTTP 503); close it "
+            "by hand if it's still open."))
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.gh.called("PUT", rf"/pulls/{pr}/merge$"), [])
+        self.assertEqual((w.gh.items[pr]["state"], w.gh.pulls[pr]["merged"]), ("open", False))
+
     def test_commands_need_write_access_and_bot_comments_are_ignored(self):
         d = Drive(self).go_live()
         w = d.w

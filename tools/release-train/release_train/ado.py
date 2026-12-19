@@ -52,7 +52,11 @@ class Ado:
         return self.get(f"pipelines/{int(pipeline_id)}/runs/{int(run_id)}")
 
     def pinned(self, pipeline_id: int, run_id: int) -> tuple:
-        """(pinned 440 run id, image tag) of a run's pipeline resource, or (None, None)."""
+        """(pinned 440 run id, image tag) of a run's pipeline resource, or (None, None).
+
+        Unlike the PipelineReference schema in the REST docs, the resource's `pipeline.id` (also in its `url`) is
+        the consumed run's build ID, not the 440 definition's ID; only `name`, `folder` and `revision` describe the
+        definition. `version` is that run's build number, the image tag, which two runs of one commit can share."""
         res = ((self.run(pipeline_id, run_id).get("resources") or {}).get("pipelines") or {}).get(self.alias) or {}
         pid = (res.get("pipeline") or {}).get("id")
         return (int(pid) if pid else None), res.get("version")

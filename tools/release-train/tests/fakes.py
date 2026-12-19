@@ -944,10 +944,12 @@ class FakeAdo(_Recorder):
         return build
 
     def pin(self, build_id: int, run_id: int, alias: str | None = None):
-        """Record the run's pipeline resource the way the Runs API reports it (pipeline.id is the 440 run id)."""
+        """Record the run's pipeline resource the way the Runs API reports it: pipeline.id (also in the url) is the
+        440 run id and version its build number; name, folder and revision describe the 440 definition."""
         source = self.builds.get(int(run_id))
         self.pins[int(build_id)] = {alias or self.alias: {
-            "pipeline": {"id": int(run_id), "name": "Azure.prometheus-collector"},
+            "pipeline": {"url": f"{self.BASE}/_apis/pipelines/{int(run_id)}?revision=24", "id": int(run_id),
+                         "revision": 24, "name": "Azure.prometheus-collector", "folder": "\\"},
             "version": source["buildNumber"] if source else str(run_id),
         }}
 
