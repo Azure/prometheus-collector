@@ -14,7 +14,8 @@ ACTIVE = "inProgress,notStarted,cancelling,postponed"  # every BuildStatus but c
 
 class Ado:
     def __init__(self, cfg: dict, token, guard, log, request=None):
-        """`token` is the bearer token, or a function that returns it (called for every request)."""
+        """`token` is the bearer token, or a function that returns it (called for every request). A write gets its
+        token before the guard permits it, so the guard's check comes after any wait for the token."""
         a = cfg["ado"]
         self.base = f"{a['organizationUrl'].rstrip('/')}/{urllib.parse.quote(a['project'])}"
         self.alias = a["pipelineResourceAlias"]
@@ -107,15 +108,16 @@ class Ado:
         body = {"resources": {"repositories": {"self": self_repo}}, "templateParameters": params or {}}
         if pin_run:
             body["resources"]["pipelines"] = {self.alias: {"runId": int(pin_run)}}
+        headers = self._headers()
         if preview:
             body["previewRun"] = True
-            return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), self._headers(), body)
+            return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), headers, body)
         if not self.guard.permit(desc, needs_result=True, bypass=bypass):
             return None
-        return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), self._headers(), body)
+        return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), headers, body)
 
     def cancel(self, build_id: int, desc: str, bypass: bool = False):
+        headers = self._headers()
         if not self.guard.permit(desc, bypass=bypass):
             return None
-        return self._request("PATCH", self.url(f"build/builds/{int(build_id)}"), self._headers(),
-                             {"status": "cancelling"})
+        return self._request("PATCH", self.url(f"build/builds/{int(build_id)}"), headers, {"status": "cancelling"})

@@ -2,7 +2,8 @@
 
 The train drafts the request (save, then save with answers) and, when `safefly.submit` is on in the config, submits
 it. It never reads the request's status, so SafeFly never gates the EV2 approval. Without submit, a human submits the
-draft from the portal. Payload shape follows safefly-helpers submit_sf_v2_request.ps1.
+draft from the portal. Every POST needs the guard's permission, and the guard checks again once the POST's token is
+here. Payload shape follows safefly-helpers submit_sf_v2_request.ps1.
 """
 from __future__ import annotations
 
@@ -51,6 +52,13 @@ class SafeFly:
     def portal_url(self, display_id: str) -> str:
         return self.sf["portalUrl"].format(displayId=display_id)
 
+    def _auth(self) -> dict:
+        """The bearer header for a POST the guard permitted. Getting the token can take longer than the guard's
+        stop-check interval, so the guard checks again (the stop state and the lease) once it is here."""
+        headers = {"Authorization": f"Bearer {self.token_fn()}"}
+        self.guard.confirm()
+        return headers
+
     def answers(self, run_id: int, run_url: str, values: dict) -> dict:
         wanted = {k: str(v) for k, v in (self.sf.get("fixedAnswers") or {}).items()}
         wanted.update({
@@ -80,10 +88,10 @@ class SafeFly:
         """Create the draft, then save its answers; returns {id, displayId, url, answered, missing}. In a dry run the
         guard raises DryRunStop before anything is sent.
 
-        Both saves re-check the stop. Once the draft exists, the exception carries it as `.draft`, so the caller
-        records it instead of creating a duplicate on the next tick: SafeFlyError when saving the answers failed, and
-        Stopped (or DryRunStop) when the train was stopped before they were saved. The latter keeps the form's
-        `questions`; pass it back as `created` to save just the answers.
+        Both saves re-check the stop, and again once a new token is here. Once the draft exists, the exception carries
+        it as `.draft`, so the caller records it instead of creating a duplicate on the next tick: SafeFlyError when
+        saving the answers failed, and Stopped (or DryRunStop) when the train was stopped, or the lease lost, before
+        they were saved. The latter keeps the form's `questions`; pass it back as `created` to save just the answers.
         """
         url = self.sf["baseUrl"].rstrip("/") + "/requests/save"
         body = self.payload(title, description)
@@ -93,7 +101,7 @@ class SafeFly:
         else:
             if not self.guard.permit(f"save a SafeFly V2 draft for AKS rollout run {run_id}", needs_result=True):
                 return None
-            headers = {"Authorization": f"Bearer {self.token_fn()}"}
+            headers = self._auth()
             try:
                 first = self._request("POST", url, headers, body) or {}
             except net.HttpError as exc:
@@ -118,8 +126,11 @@ class SafeFly:
         del draft["questions"]
         saved = dict(body, requestId=draft["id"], answers=answers)
         try:
-            headers = headers or {"Authorization": f"Bearer {self.token_fn()}"}
+            headers = headers or self._auth()
             self._request("POST", url, headers, saved)
+        except Stopped as exc:  # stopped while the token was fetched: nothing was sent, so keep what resuming needs
+            exc.draft = dict(draft, questions=questions)
+            raise
         except Exception as exc:  # the draft exists: hand it back whatever failed, so no duplicate is created
             why = (f"HTTP {exc.status}: {exc.body[:300]}" if isinstance(exc, net.HttpError)
                    else f"{type(exc).__name__}: {str(exc)[:300]}")
@@ -132,17 +143,17 @@ class SafeFly:
 
     def submit(self, draft: dict, run_id: int) -> bool | None:
         """Submit a draft that draft() saved in this run, with the body its answers were saved with. Returns True once
-        SafeFly took it, and None when the guard didn't permit it. Raises SafeFlyError when SafeFly rejects it; the
-        caller doesn't retry."""
+        SafeFly took it, and None when the guard didn't permit it; the guard's exceptions propagate, including from its
+        check once the token is here. Raises SafeFlyError when SafeFly rejects it; the caller doesn't retry."""
         body = self._saved.get(draft["id"])
         if body is None:
             raise SafeFlyError(f"SafeFly draft {draft['displayId']} wasn't saved in this run, so it can't be submitted")
         if not self.guard.permit(f"submit SafeFly request {draft['displayId']} for AKS rollout run {run_id}",
                                  needs_result=True):
             return None
+        headers = self._auth()
         try:
-            self._request("POST", self.sf["baseUrl"].rstrip("/") + "/requests/submit",
-                          {"Authorization": f"Bearer {self.token_fn()}"}, body)
+            self._request("POST", self.sf["baseUrl"].rstrip("/") + "/requests/submit", headers, body)
         except net.HttpError as exc:
             raise SafeFlyError(f"SafeFly submit failed: HTTP {exc.status}") from None
         return True

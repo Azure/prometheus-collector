@@ -7,9 +7,10 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from release_train.guard import DryRunStop, Guard, Stopped
+from release_train.lease import LeaseLost
 from release_train.safefly import SafeFly, SafeFlyError, fmt_time, window
 from tests.fakes import FakeSafeFlyApi
-from tests.test_core import load_cfg, utc
+from tests.test_core import FakeClock, load_cfg, utc
 
 PST = timezone(timedelta(hours=-8))
 RUN_ID = 135500
@@ -151,7 +152,8 @@ class DraftTest(unittest.TestCase):
                                              "JSONDecodeError: Expecting value: line 1 column 1 (char 0)")
 
     def test_a_stop_before_the_answers_hands_back_the_draft_to_finish_later(self):
-        api, stops = FakeSafeFlyApi(questions=FORM), iter((None, "stopped by @bob"))
+        # The stop state is read before the draft's POST, again once its token is here, and before the answers.
+        api, stops = FakeSafeFlyApi(questions=FORM), iter((None, None, "stopped by @bob"))
         with self.assertRaises(Stopped) as ctx:
             self.draft(api, Guard(False, self.logs.append, stop_check=lambda: next(stops), recheck_seconds=0))
         (req_id, saved), = api.drafts.items()
@@ -218,12 +220,57 @@ class DraftTest(unittest.TestCase):
         self.assertEqual(api.submits, [])
 
     def test_submit_rechecks_the_stop(self):
-        api, stops = FakeSafeFlyApi(questions=FORM), iter((None, None, "stopped by @bob"))
+        # Three reads while drafting (the second once the token is here), then the one before the submit.
+        api, stops = FakeSafeFlyApi(questions=FORM), iter((None, None, None, "stopped by @bob"))
         client = self.client(api, Guard(False, self.logs.append, stop_check=lambda: next(stops), recheck_seconds=0))
         draft = client.draft(RUN_ID, RUN_URL, "the title", "the description", VALUES)
         with self.assertRaises(Stopped):
             client.submit(draft, RUN_ID)
         self.assertEqual(api.submits, [])
+
+    def test_each_post_is_checked_again_once_its_token_is_here(self):
+        """Getting a token can outlast the guard's stop-check interval: once it is here, the guard checks the stop
+        state and the lease again, and a stop or a lost lease sends nothing. A resumed draft keeps its questions, so
+        a later tick can still save its answers."""
+        created = {"id": "req-7", "displayId": "SF-7", "url": self.portal("SF-7"), "questions": {"ev2.build": "q1"}}
+
+        def run(step, lose):
+            clock, slow, lost = FakeClock(), [step != "submit"], []
+
+            def token():
+                if slow[0]:
+                    clock.t += 25.0
+                    lost.append(lose)
+                return "sf-token"
+
+            def lease_check():
+                if "lease" in lost:
+                    raise LeaseLost("another run holds the lease")
+
+            api = FakeSafeFlyApi(questions=FORM)
+            api.drafts["req-7"] = {"displayId": "SF-7", "answers": {}}
+            guard = Guard(False, self.logs.append, stop_check=lambda: "stopped by @bob" if "stop" in lost else None,
+                          clock=clock, lease_check=lease_check)
+            client = SafeFly(self.cfg, token, guard, self.logs.append, request=api)
+            try:
+                if step == "create":
+                    client.draft(RUN_ID, RUN_URL, "the title", "the description", VALUES)
+                elif step == "resume":
+                    client.draft(RUN_ID, RUN_URL, "the title", "the description", VALUES, created=dict(created))
+                else:
+                    draft = client.draft(RUN_ID, RUN_URL, "the title", "the description", VALUES)
+                    slow[0] = True
+                    client.submit(draft, RUN_ID)
+            except Stopped as exc:
+                return (type(exc).__name__, (getattr(exc, "draft", None) or {}).get("questions"), len(api.saves),
+                        api.submits, api.drafts["req-7"]["answers"])
+            self.fail(f"the {step} POST was sent")
+
+        for lose, name in (("stop", "Stopped"), ("lease", "LeaseLost")):
+            with self.subTest(lose=lose):
+                self.assertEqual(run("create", lose), (name, None, 0, [], {}))
+                self.assertEqual(run("resume", lose), (name, created["questions"], 0, [], {}))
+                self.assertEqual(run("submit", lose), (name, None, 2, [], {}))
 
 
 if __name__ == "__main__":

@@ -62,6 +62,14 @@ class Guard:
             self._stopped_reason = reason
             raise Stopped(reason)
 
+    def confirm(self, bypass: bool = False):
+        """permit()'s checks again, for a write it allowed, when something slow such as getting a token came in
+        between: raises as permit() does, and logs and records nothing, since it's the same write."""
+        if not bypass:
+            self._check_stop()
+        if not self.dry_run and self.lease_check is not None:
+            self.lease_check()
+
     def permit(self, desc: str, needs_result: bool = False, bypass: bool = False) -> bool:
         """True when the caller may perform the mutation now.
 
@@ -69,10 +77,7 @@ class Guard:
         (even with bypass), and DryRunStop for dry-run creations whose result is needed. Other dry-run mutations
         return False.
         """
-        if not bypass:
-            self._check_stop()
-        if not self.dry_run and self.lease_check is not None:
-            self.lease_check()
+        self.confirm(bypass)
         if self.dry_run:
             self.log(f"DRY-RUN: would {desc}")
             self.actions.append(desc)

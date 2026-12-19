@@ -11,6 +11,7 @@ from unittest import mock
 
 from release_train import commands, net, state, tz
 from release_train import github as github_mod
+from release_train.ado import Ado
 from release_train.cycle import fill_template
 from release_train.github import ActorMismatch, GitHub, IncompleteListing, StaleBase
 from release_train.guard import DryRunStop, Guard, Stopped
@@ -220,12 +221,60 @@ class NotifierTests(unittest.TestCase):
                     outcome = type(exc).__name__
             return outcome, posts, checks, sorted(gstate["emails"])
 
-        self.assertEqual(send(stop=True), ("Stopped", ["Bearer t1"], ["stop", "lease", "stop"], []))
+        self.assertEqual(send(stop=True), ("Stopped", ["Bearer t1"], ["stop", "lease", "lease", "stop"], []))
         self.assertEqual(send(lose_lease=True),
-                         ("LeaseLost", ["Bearer t1"], ["stop", "lease", "stop", "lease"], []))
+                         ("LeaseLost", ["Bearer t1"], ["stop", "lease", "lease", "stop", "lease"], []))
         self.assertEqual(send(stop=True, bypass=True),
-                         (True, ["Bearer t1", "Bearer t2"], ["lease", "lease"], ["k"]))
-        self.assertEqual(send(), (True, ["Bearer t1", "Bearer t2"], ["stop", "lease", "stop", "lease"], ["k"]))
+                         (True, ["Bearer t1", "Bearer t2"], ["lease", "lease", "lease"], ["k"]))
+        self.assertEqual(send(), (True, ["Bearer t1", "Bearer t2"], ["stop", "lease", "lease", "stop", "lease"],
+                                  ["k"]))
+
+    def test_a_send_is_checked_again_once_its_first_token_is_here(self):
+        """Getting the first token can outlast the guard's stop-check interval: once it is here, the send is checked
+        again like the permit before it (the stop state unless bypassed, and the lease), before anything is posted.
+        The check records no second action; a send with the token already in hand isn't checked twice."""
+        self.cfg["email"]["logicAppUrl"] = self.URL
+
+        def send(stop=False, lose_lease=False, bypass=False):
+            clock, checks, posts, gstate = FakeClock(), [], [], {}
+
+            def stop_check():
+                checks.append("stop")
+                return "@bob stopped the train" if stop and clock.t else None
+
+            def lease_check():
+                checks.append("lease")
+                if lose_lease and clock.t:
+                    raise LeaseLost("another run holds the lease")
+
+            def token():
+                checks.append("token")
+                clock.t += 25.0  # a slow token
+                return "t1"
+
+            def request(method, url, headers=None, body=None, **_kwargs):
+                posts.append(body["subject"])
+                return 202, {}, b""
+
+            guard = Guard(False, lambda _m: None, stop_check=stop_check, clock=clock, lease_check=lease_check)
+            n = Notifier(self.cfg, guard, gstate, self.now, lambda _m: None, token_fn=token)
+            outcomes = []
+            with mock.patch.object(net, "request", request):
+                for subject in ("one", "two"):
+                    try:
+                        outcomes.append(n.send(Email(subject=subject, title="t"), key=subject, bypass=bypass))
+                    except Stopped as exc:
+                        outcomes.append(type(exc).__name__)
+                        break
+            return outcomes, posts, checks, sorted(gstate["emails"]), len(guard.actions)
+
+        self.assertEqual(send(stop=True), (["Stopped"], [], ["stop", "lease", "token", "stop"], [], 1))
+        self.assertEqual(send(lose_lease=True),
+                         (["LeaseLost"], [], ["stop", "lease", "token", "stop", "lease"], [], 1))
+        self.assertEqual(send(stop=True, bypass=True),
+                         ([True, True], ["one", "two"], ["lease", "token", "lease", "lease"], ["one", "two"], 2))
+        self.assertEqual(send(), ([True, True], ["one", "two"], ["stop", "lease", "token", "stop", "lease", "lease"],
+                                  ["one", "two"], 2))
 
     def test_the_engine_waits_longer_for_the_logic_app_than_it_takes_to_answer(self):
         """An email the workflow is still sending when the engine stops waiting isn't marked as sent, so a later tick
@@ -749,6 +798,45 @@ class GitHubClientTests(unittest.TestCase):
             gh.update_issue(7, bypass=True, title="y")
         self.assertEqual(calls, ["POST", "PATCH", "POST"], "nothing is written after the mismatch")
         self.assertIsNotNone(client(None).comment(7, "a run without an actor checks nothing"))
+
+
+class AdoClientTests(unittest.TestCase):
+    def test_a_write_gets_its_token_before_the_guards_checks(self):
+        """Getting a token can outlast the guard's stop-check interval, so a queue or a cancel gets its token first and
+        the guard checks the stop state and the lease after it: a stop or a lost lease while the token was on its way
+        sends nothing."""
+
+        def write(call, lose=None):
+            clock, lost, sent = FakeClock(), [], []
+
+            def token():
+                clock.t += 25.0  # a slow token
+                if lose:
+                    lost.append(lose)
+                return "ado-token"
+
+            def lease_check():
+                if "lease" in lost:
+                    raise LeaseLost("another run holds the lease")
+
+            guard = Guard(False, lambda _m: None, stop_check=lambda: "stopped by @bob" if "stop" in lost else None,
+                          clock=clock, lease_check=lease_check)
+            ado = Ado(load_cfg(), token, guard, lambda _m: None,
+                      request=lambda method, _url, headers, _body=None: sent.append((method, headers)) or {"id": 1})
+            try:
+                if call == "queue":
+                    ado.queue(978, "queue Release (978)", pin_run=135000)
+                else:
+                    ado.cancel(135001, "cancel run 135001")
+            except Stopped as exc:
+                return type(exc).__name__, sent, guard.actions
+            return None, sent, guard.actions
+
+        for call, method, desc in (("queue", "POST", "queue Release (978)"), ("cancel", "PATCH", "cancel run 135001")):
+            with self.subTest(call=call):
+                self.assertEqual(write(call, "stop"), ("Stopped", [], []))
+                self.assertEqual(write(call, "lease"), ("LeaseLost", [], []))
+                self.assertEqual(write(call), (None, [(method, {"Authorization": "Bearer ado-token"})], [desc]))
 
 
 class ConfigTests(unittest.TestCase):

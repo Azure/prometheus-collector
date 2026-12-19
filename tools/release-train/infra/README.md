@@ -115,7 +115,8 @@ The engine builds the request as follows:
   equal to `requiredSubjectPrefix`.
 - It accepts any 2xx and waits up to 130 seconds for the answer, longer than the workflow's synchronous limit, so a
   slow send ends with the workflow's own 202, 502 or 504. It sends a request again only once after a 401, with a
-  new token. After a 429 or any other failure the email isn't marked as sent, so a later tick sends it again.
+  new token. Whenever it has just fetched a token, it checks the stop state and the lease again before sending.
+  After a 429 or any other failure the email isn't marked as sent, so a later tick sends it again.
 
 ### 2.4 Parameters and outputs
 

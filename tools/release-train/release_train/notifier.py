@@ -95,7 +95,7 @@ class Notifier:
         self.post = post or self._post
         self.token_fn = token_fn  # an Entra token the Logic App's OAuth policy accepts (the agent's managed identity)
         self._token: str | None = None
-        self._repermit = None  # while send() posts: asks the guard again, as send() did, before _post() resends
+        self._sending = None  # (what, bypass) while send() posts, for the guard's checks in _post()
         self.sent: list = []
 
     def _headers(self, fresh: bool = False) -> dict:
@@ -106,21 +106,28 @@ class Notifier:
         return {"Authorization": f"Bearer {self._token}"}
 
     def _post(self, payload: dict):
-        """POST the email to the Logic App with a bearer token, fetched on the first send and reused. A 401 fetches a
-        new token and sends once more, after the guard permits the send again (the stop state and the lease, with the
-        same bypass as send()): the refused request and the new token can take longer than the guard's stop-check
-        interval. Nothing else is retried: the email then isn't marked as sent, so a later tick sends it again."""
+        """POST the email to the Logic App with a bearer token, fetched on the first send and reused. Getting a token
+        can take longer than the guard's stop-check interval, so once a new one is here the guard checks again, as
+        send() did (the stop state and the lease, with the same bypass), before anything is sent. A 401 fetches a new
+        token and sends once more, if the guard permits that resend. Nothing else is retried: the email then isn't
+        marked as sent, so a later tick sends it again."""
         if not self.url:
             raise RuntimeError("email.logicAppUrl isn't set")
+        fetching = self.token_fn is not None and self._token is None
+        headers = self._headers()
+        if fetching and self._sending is not None:
+            self.guard.confirm(bypass=self._sending[1])
         try:
-            net.request("POST", self.url, self._headers(), body=payload, timeout=RELAY_TIMEOUT)
+            net.request("POST", self.url, headers, body=payload, timeout=RELAY_TIMEOUT)
         except net.HttpError as exc:
             if exc.status != 401 or self.token_fn is None:
                 raise
             self.log("email: the Logic App refused the token (HTTP 401); retrying once with a new token")
             headers = self._headers(fresh=True)
-            if self._repermit is not None and not self._repermit():
-                raise
+            if self._sending is not None:
+                what, bypass = self._sending
+                if not self.guard.permit(f"resend {what} with a new token", bypass=bypass):
+                    raise
             net.request("POST", self.url, headers, body=payload, timeout=RELAY_TIMEOUT)
 
     def due(self, key: str | None, repeat: timedelta | None) -> bool:
@@ -144,11 +151,11 @@ class Notifier:
             "htmlBody": email.html(self.footer_links),
             "importance": email.importance,
         }
-        self._repermit = lambda: self.guard.permit(f"resend {what} with a new token", bypass=bypass)
+        self._sending = (what, bypass)
         try:
             self.post(payload)
         finally:
-            self._repermit = None
+            self._sending = None
         self.sent.append(email)
         if key:
             entry = self.state.setdefault(key, {"count": 0})
