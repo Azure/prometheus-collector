@@ -221,7 +221,7 @@ chk inputs "$st" "${BAD:+${BAD# } }$(msgs "$WORK/inputs.txt")" "https://github.c
 echo "inputs: $st $BAD"; cat "$WORK/inputs.txt"
 ```
 
-**3. Linux packages and shared libraries (Phase 5).** For each Linux target and architecture, this downloads the old and new RPMs from PMC, checks their SHA-256 against the repository metadata, and extracts them. `mm dt` compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images, and adds a missing library's builder path to the component's `COPY --from=builder` line in both Dockerfiles. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries it needs are checked and added the same way. Phase 5 explains each `dt.txt` result.
+**3. Linux packages and shared libraries (Phase 5).** For each Linux target and architecture, this downloads the old and new RPMs from PMC, checks their SHA-256 against the repository metadata, and extracts them. `mm dt` compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images, and adds a missing library's builder path to the component's `COPY --from=builder` line in both Dockerfiles. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries it needs are checked and added the same way. Phase 5 explains each `dt.txt` result.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && cd "$WT"
@@ -625,7 +625,7 @@ git diff --stat
 
 ## Phase 5: Check New Shared Libraries (DT_NEEDED)
 
-For each Linux target and architecture, download the old and new RPMs from PMC, check their SHA-256 against the repository metadata, and extract them. `mm dt` then compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries and symbol versions it needs are checked and added the same way, until nothing new is needed:
+For each Linux target and architecture, download the old and new RPMs from PMC, check their SHA-256 against the repository metadata, and extract them. `mm dt` then compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries and symbol versions it needs are checked and added the same way, until nothing new is needed:
 
 ```bash
 . "$(git rev-parse --path-format=absolute --git-common-dir)/.rt-memdsd.sh" && cd "$WT"
@@ -652,7 +652,7 @@ How to read `dt.txt`:
 
 - `pass`: no new external library or symbol version, or each new one is already copied or comes from the distroless base. The base provides the dynamic loader, `libssl.so.3` and `libcrypto.so.3`; never copy those (copying OpenSSL would bypass the base image's FIPS setup).
 - The line of each new library the images get ends with what that library needs: `it needs no other library`, `the N libraries it needs are available` (from the base, the package or a `COPY` line), or `it also needs X, Y`. Each library in that last list then gets its own line, `(needed by <library>)`, and is added and checked the same way.
-- `warn` "added COPY": `mm dt` inserted the library's builder path into the final-stage `COPY --from=builder` line for that component in both Dockerfiles: the line with `libcpprest` for ME, and the line with `/usr/sbin/../lib/` for mdsd. `tdnf` installs the RPM's dependencies in the builder stage, so the file exists there. Review the `git diff`, and keep the change.
+- `warn` "added COPY": `mm dt` inserted the library's builder path into the final-stage `COPY --from=builder` line for that component in both Dockerfiles: the line with `libcpprest` for ME, and the line with `/usr/sbin/../lib/` for mdsd. `tdnf` installs the RPM's dependencies in the builder stage, so the file exists there. If the provider is `the package itself`, the added path is where the package ships that library; `COPY` follows a symlink it names, so the images get the file the link points to. Review the `git diff`, and keep the change.
 - `fail`: nothing in the Azure Linux 3.0 base repository provides the library or symbol version, or the marker line is missing. Don't upgrade that component (see Failure Handling).
 - `skipped` "could not parse": `mm dt` couldn't read that ELF file, so its libraries and symbol versions weren't checked and `dt-needed` is `skipped`. Check the file with `readelf -d`, then run this phase again.
 - `skipped` "couldn't inspect": `mm dt` couldn't find, download, extract or parse a new library the images get, or no Azure Linux 3.0 base package provides it, so the libraries it needs weren't checked and `dt-needed` is `skipped`. The reason is in parentheses. Provider RPMs and their extracted files are in `$WORK/deps`; check the library there with `readelf -d`, then run this phase again.
@@ -1224,19 +1224,47 @@ def copy_sources(dockerfiles):
 
 def ext_needs(root, srcs):
     """DT_NEEDED / versioned-symbol needs of the package's ELF files that reach the final image, which no other
-    shipped file of the package satisfies. Also returns where the package itself has each file name, and the names
-    of the files it ships."""
+    shipped file of the package satisfies. A shipped symlink counts only if the image gets what it points to: COPY
+    follows a link it names (so that file is parsed too, under the link's name), and keeps a link inside a copied
+    directory as a link, which works only if every link on the way is inside a copied directory and the file it ends
+    at is shipped. Also returns where the package itself has each file name, and the names of the files it ships."""
     files, libs, vers, errors = {}, {}, {}, []
+
+    def rel_of(path):
+        return "/" + os.path.relpath(path, root).replace(os.sep, "/")
+
+    def top(rel):  # a COPY source names it
+        return any(fnmatch.fnmatchcase(rel, s) for s in srcs)
+
+    def inside(rel):  # inside a copied directory
+        return any(rel.startswith(s.rstrip("/") + "/") for s in srcs)
+
+    def reaches(rel):  # the image gets a file under this name
+        if not os.path.islink(files[rel]):
+            return True
+        hops = []
+        real = in_root(root, rel, links=hops)
+        if real is None:
+            return False
+        real = rel_of(real)
+        return top(rel) or (all(inside(h) for h in hops) and (top(real) or inside(real)))
+
     for r, _, fs in os.walk(root):
         for f in fs:
-            files["/" + os.path.relpath(os.path.join(r, f), root).replace(os.sep, "/")] = os.path.join(r, f)
-    shipped = [rel for rel in files if any(fnmatch.fnmatchcase(rel, s) or rel.startswith(s.rstrip("/") + "/") for s in srcs)]
-    names, where = {os.path.basename(rel) for rel in shipped}, {}
+            files[rel_of(os.path.join(r, f))] = os.path.join(r, f)
+    shipped = [rel for rel in files if top(rel) or inside(rel)]
+    names, where = {os.path.basename(rel) for rel in shipped if reaches(rel)}, {}
     for rel in sorted(files):
         where.setdefault(os.path.basename(rel), rel)
-    for rel in sorted(shipped):
-        p = files[rel]
-        if os.path.islink(p) or not os.path.isfile(p):
+    todo = [(rel, files[rel]) for rel in sorted(shipped) if not os.path.islink(files[rel])]
+    parsed = {rel for rel, _ in todo}
+    for rel in sorted(shipped):  # what COPY copies for a link it names, unless that file is parsed already
+        real = in_root(root, rel) if os.path.islink(files[rel]) and top(rel) else None
+        if real and rel_of(real) not in parsed:
+            parsed.add(rel_of(real))
+            todo.append((rel, real))
+    for rel, p in todo:
+        if not os.path.isfile(p):
             continue
         with open(p, "rb") as fh:
             if fh.read(4) != b"\x7fELF":
@@ -1273,9 +1301,10 @@ def add_copy(path, marker, src):
     return False
 
 
-def in_root(root, rel, hops=40):
+def in_root(root, rel, hops=40, links=None):
     """Host path of REL in an extracted package, following symlinks as if ROOT were `/` (rpmx keeps link targets as
-    they are, so they can be absolute); None if REL isn't a regular file there, or its links loop."""
+    they are, so they can be absolute); None if REL isn't a regular file there, or its links loop. LINKS, if given,
+    gets the path of each link followed, directory links included."""
     parts, done = [p for p in rel.split("/") if p not in ("", ".")], []
     while parts:
         part = parts.pop(0)
@@ -1286,6 +1315,8 @@ def in_root(root, rel, hops=40):
             target = os.readlink(os.path.join(root, *done, part))
             if hops < 0:
                 return None
+            if links is not None:
+                links.append("/" + "/".join(done + [part]))
             parts = [p for p in target.split("/") if p not in ("", ".")] + parts
             done = [] if target.startswith("/") else done
         else:

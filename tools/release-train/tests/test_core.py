@@ -14,7 +14,7 @@ from release_train import github as github_mod
 from release_train.ado import Ado
 from release_train.cycle import fill_template
 from release_train.github import ActorMismatch, GitHub, IncompleteListing, StaleBase
-from release_train.guard import DryRunStop, Guard, Stopped
+from release_train.guard import CONFIRM_ROUNDS, DryRunStop, Guard, Stopped, StopUnknown
 from release_train.lease import LeaseLost
 from release_train.notifier import ApprovalTracker, Email, Link, Notifier, Table, approval_email
 from release_train.schedule import Calendar
@@ -103,6 +103,62 @@ class GuardTests(unittest.TestCase):
         self.assertEqual((live.actions, len(calls)), (["a", "state write"], 3))
         dry = Guard(dry_run=True, log=lambda _m: None, lease_check=lambda: self.fail("a dry run holds no lease"))
         self.assertFalse(dry.permit("c"))
+
+    def test_the_stop_state_is_read_again_when_the_lease_check_outlasts_the_recheck_interval(self):
+        """A lease check can be slow (a re-read of the lease refs or a renewal). When it takes the last stop read past
+        the interval, the stop state is read again, unless bypassed, and the lease is still checked last: a stop that
+        arrived meanwhile blocks the write. A fast lease check reads nothing more, and a lost lease raises at once."""
+
+        def permit(lease_seconds, stop_at=None, bypass=False):
+            clock, calls, steps = FakeClock(), [], list(lease_seconds)
+
+            def stop_check():
+                calls.append("stop")
+                return "@bob stopped the train" if stop_at is not None and clock.t >= stop_at else None
+
+            def lease_check():
+                calls.append("lease")
+                step = steps.pop(0)
+                clock.t += 25.0 if step == "lost" else step
+                if step == "lost":
+                    raise LeaseLost("another run holds the lease")
+
+            guard = Guard(False, lambda _m: None, stop_check=stop_check, clock=clock, lease_check=lease_check)
+            try:
+                outcome = guard.permit("write", bypass=bypass)
+            except Stopped as exc:
+                outcome = type(exc).__name__
+            return outcome, calls, guard.actions
+
+        self.assertEqual(permit([25.0], stop_at=25), ("Stopped", ["stop", "lease", "stop"], []))
+        self.assertEqual(permit([25.0, 0.0]), (True, ["stop", "lease", "stop", "lease"], ["write"]))
+        self.assertEqual(permit([25.0, "lost"]), ("LeaseLost", ["stop", "lease", "stop", "lease"], []))
+        self.assertEqual(permit([25.0], stop_at=25, bypass=True), (True, ["lease"], ["write"]))
+        self.assertEqual(permit([5.0]), (True, ["stop", "lease"], ["write"]))
+        self.assertEqual(permit(["lost"], stop_at=25), ("LeaseLost", ["stop", "lease"], []))
+
+    def test_a_write_is_refused_while_every_lease_check_outlasts_the_recheck_interval(self):
+        """Fail closed: when each lease check leaves the last stop read stale, the write is refused after
+        CONFIRM_ROUNDS rounds, and so are later ones, without reading anything, until the stop state is evaluated
+        again. A bypassed write still needs only its lease check."""
+        clock, calls, slow = FakeClock(), [], [25.0]
+
+        def lease_check():
+            calls.append("lease")
+            clock.t += slow[0]
+
+        guard = Guard(False, lambda _m: None, stop_check=lambda: calls.append("stop"), clock=clock,
+                      lease_check=lease_check)
+        for desc in ("a", "b"):
+            with self.subTest(desc=desc), self.assertRaises(StopUnknown):
+                guard.permit(desc)
+        self.assertEqual(calls, ["stop", "lease"] * CONFIRM_ROUNDS)
+        self.assertTrue(guard.permit("c", bypass=True))
+        self.assertEqual((calls[2 * CONFIRM_ROUNDS:], guard.actions), (["lease"], ["c"]))
+        guard.clear_stopped()
+        slow[0] = 0.0
+        self.assertTrue(guard.permit("d"))
+        self.assertEqual((calls[2 * CONFIRM_ROUNDS + 1:], guard.actions), (["stop", "lease"], ["c", "d"]))
 
 
 class NotifierTests(unittest.TestCase):

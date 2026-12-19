@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import time
 
+CONFIRM_ROUNDS = 3  # rounds of stop and lease checks before a write whose stop read keeps going stale is refused
+
 
 class Stopped(Exception):
     """The train was stopped; no further automated mutations this tick."""
@@ -49,7 +51,7 @@ class Guard:
         if self.stop_check is None:
             return
         now = self.clock()
-        if self._last_check is not None and now - self._last_check < self.recheck_seconds:
+        if not self._stale(now):
             return
         self._last_check = now
         try:
@@ -62,13 +64,30 @@ class Guard:
             self._stopped_reason = reason
             raise Stopped(reason)
 
+    def _stale(self, now: float) -> bool:
+        """True when the stop state must be read again: it never was, or recheck_seconds have passed since."""
+        return self._last_check is None or now - self._last_check >= self.recheck_seconds
+
     def confirm(self, bypass: bool = False):
         """permit()'s checks again, for a write it allowed, when something slow such as getting a token came in
-        between: raises as permit() does, and logs and records nothing, since it's the same write."""
-        if not bypass:
-            self._check_stop()
-        if not self.dry_run and self.lease_check is not None:
+        between: raises as permit() does, and logs and records nothing, since it's the same write.
+
+        The lease check can be slow too (a re-read of the lease refs or a renewal). When it takes the last stop read
+        past recheck_seconds, the stop state is read again (unless bypass), then the lease is checked again, so a
+        stop that arrived meanwhile blocks the write and the lease is still checked last. After CONFIRM_ROUNDS such
+        rounds the write is refused with StopUnknown, which stays until the stop state is evaluated again."""
+        for _ in range(CONFIRM_ROUNDS):
+            if not bypass:
+                self._check_stop()
+            if self.dry_run or self.lease_check is None:
+                return
             self.lease_check()
+            if bypass or self.stop_check is None or not self._stale(self.clock()):
+                return
+        self._stopped_reason, self._stop_unknown = (
+            f"after each of {CONFIRM_ROUNDS} lease checks in a row, the last stop read was {self.recheck_seconds:g} s "
+            "or more old (slow GitHub reads); no automated change is made until both can be confirmed"), True
+        raise StopUnknown(self._stopped_reason)
 
     def permit(self, desc: str, needs_result: bool = False, bypass: bool = False) -> bool:
         """True when the caller may perform the mutation now.
