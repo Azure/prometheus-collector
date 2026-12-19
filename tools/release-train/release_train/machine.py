@@ -6,8 +6,9 @@ One `Train.tick()` per conductor `tick` (the agent's scheduled task, every 30 mi
   expire skill requests no step waits for -> checkpoint every cycle -> save the control state.
 
 The control issue ("Release train control", label release-train) holds the train-wide state: the stop record,
-email dedup, approval waits, processed comments, runs queued outside the train and recurring errors. Each cycle's
-tracking issue holds that cycle's state (cycle.py). Both are public: no raw errors, secrets or ADO identities.
+email dedup, approval waits, processed comments, commands waiting to be retried, runs queued outside the train and
+recurring errors. Each cycle's tracking issue holds that cycle's state (cycle.py). Both are public: no raw errors,
+secrets or ADO identities.
 """
 from __future__ import annotations
 
@@ -58,6 +59,7 @@ FOREIGN_TEXT = {
     "held": "queued for a cycle's release candidate before the cycle's checks passed; the cycle follows it once they "
             "pass",
 }
+RERUN_NOTE = " It had been cancelled or had failed, and the train had only noted it; a stage of it was rerun since."
 TRAIN_BY = "the release train"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
@@ -176,6 +178,7 @@ class Train:
         self._requesters: dict = {}
         self._error_keys: set = set()
         self._cache: dict = {}
+        self._pending_read: dict = {}  # {comment id: comment, or None once deleted}: pending commands read this tick
 
     # --- services the cycles use --------------------------------------------------------
     def log(self, msg: str):
@@ -224,8 +227,9 @@ class Train:
     def held_runs(self, runner: CycleRunner, pipeline: str) -> list:
         """[(key, record)] of the runs of `pipeline` that scan_foreign held: queued outside the train for `runner`'s
         release candidate before the cycle got to the step that would queue them. Oldest first. A run the cycle
-        tracks by now is marked "adopted", and one that was cancelled or failed since is marked "noted"; neither is
-        returned. Reading a run's status can raise HttpError."""
+        tracks by now is marked "adopted", and one that was cancelled or failed since is marked "noted" (scan_foreign
+        classifies it again if a stage of it is rerun); neither is returned. Reading a run's status can raise
+        HttpError."""
         build_id = _int((runner.st.get("candidate") or {}).get("buildId"))
         if not build_id:
             return []
@@ -239,7 +243,7 @@ class Train:
             if key in tracked:
                 rec["action"] = "adopted"
             elif _ended_badly(runner.build(rec["runId"])):
-                rec["action"] = "noted"
+                rec.update(action="noted", endedBadly=True, at=iso(self.now))
             else:
                 out.append((key, rec))
         return out
@@ -822,6 +826,30 @@ class Train:
     def _processed(self) -> set:
         return {int(c) for c in self.gstate.get("processedComments") or [] if str(c).isdigit()}
 
+    def _pending_ids(self) -> list:
+        """The comment IDs of the commands waiting to be retried (process_commands keeps them)."""
+        out = []
+        for c in self.gstate.get("pendingCommands") or []:
+            cid = int(c) if str(c).isdigit() else 0
+            if cid and cid not in out:
+                out.append(cid)
+        return out
+
+    def _pending_comment(self, comment_id: int) -> dict | None:
+        """A pending command's comment, read by ID at most once per tick; None once it was deleted. Raises HttpError
+        or ValueError when it can't be read."""
+        if comment_id not in self._pending_read:
+            try:
+                comment = self.gh.get_comment(comment_id)
+            except HttpError as exc:
+                if exc.status not in (404, 410):
+                    raise
+                comment = None
+            if comment is not None and not isinstance(comment, dict):
+                raise ValueError(f"comment {comment_id} isn't an object")
+            self._pending_read[comment_id] = comment
+        return self._pending_read[comment_id]
+
     def _command_from(self, comment: dict, processed: set):
         """The `/release` command in a comment on a loaded issue that still needs handling, or None."""
         if commands_mod.issue_number(comment) not in self.issues or int(comment.get("id") or 0) in processed:
@@ -833,7 +861,7 @@ class Train:
     def _stop_check(self) -> str | None:
         """Guard hook run before mutations (throttled): the reason the train must stop right now, else None.
         Raises StopUnknown when the stop label or commands can't be read, or only in part (a comment listing that
-        didn't end): an unreadable stop never permits a write."""
+        didn't end, or a pending command whose comment can't be read): an unreadable stop never permits a write."""
         try:
             stop_label = self.labels["stopped"]
             hits = self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1)
@@ -843,8 +871,13 @@ class Train:
             if hits:
                 return f"the `{stop_label}` label is on #{hits[0]['number']}"
             processed, latest = self._processed(), None
-            for comment in self.gh.comments_since(self._comment_cursor or self._cursor_base()):
-                cmd = self._command_from(comment, processed)
+            comments = list(self.gh.comments_since(self._comment_cursor or self._cursor_base()))
+            listed = {_int(c.get("id")) for c in comments}
+            # The cursor moves on past the commands waiting to be retried: read those by ID.
+            comments += [self._pending_comment(cid) for cid in self._pending_ids()
+                         if cid not in processed and cid not in listed]
+            for comment in comments:
+                cmd = self._command_from(comment, processed) if comment is not None else None
                 if cmd is None or cmd.name not in commands_mod.CONTROL_COMMANDS:
                     continue
                 if not commands_mod.authorized(self.gh.permission(cmd.author)):
@@ -919,10 +952,14 @@ class Train:
         """Handle new `/release` comments on the train's issues, oldest first. Every command gets a reply.
 
         A command that can't be handled yet (its author's permission or the stop state can't be read, or an API call
-        fails) stays unprocessed, and the comment cursor stays behind it, so later ticks retry it. Meanwhile the
-        guard's stop check still reads it: a pending `/release stop` that can't be authorized blocks every write. A
-        stop is retried until it's handled; any other command is dropped with a reply once it's a day old. A stop or
-        resume waits for an earlier pending one, so they apply in order.
+        fails) stays unprocessed: its comment ID is kept in `pendingCommands`, and later ticks read the comment again by
+        ID and retry it, while the comment cursor moves on past it. The guard's stop check reads the pending commands by
+        ID too: a pending `/release stop` that can't be authorized, or a pending comment that can't be read, blocks
+        every write. A stop is retried until it's handled; any other command is dropped with a reply once it's a day
+        old, and one whose comment was deleted, or edited so it no longer holds a command, is dropped quietly. A stop
+        or resume waits for an earlier pending one, or for a pending comment that can't be read, so they apply in
+        order. Beyond `limits.maxPendingCommands`, the newest commands that can't be handled aren't kept by ID: the
+        cursor stays behind them instead.
 
         When the comment listing doesn't end (more comments than one listing reads), the commands among the comments
         read are handled now and the cursor stops one second before the last of them, so later ticks read the rest.
@@ -944,25 +981,42 @@ class Train:
         # An edit bumps updated_at: an old command comment edited later is not a new command.
         oldest = (_ts(base) or self.now) - timedelta(days=7)
         processed, found = self._processed(), {}
+        pending = [cid for cid in self._pending_ids() if cid not in processed]
         for comment in comments:
+            if _int(comment.get("id")) in pending:
+                self._pending_read[_int(comment.get("id"))] = comment  # retried below, in this latest version
+                continue
             created = _ts(comment.get("created_at"))
             if created is None or created < oldest:
                 continue
             cmd = self._command_from(comment, processed)
             if cmd is not None:
                 # `since` keeps a comment updated at that very second; one second earlier is safe either way.
-                found[cmd.comment_id] = (cmd, (_ts(comment.get("updated_at")) or created) - timedelta(seconds=1))
-        # The guard's stop check reads comments from the cursor: until handled, every command stays in its view.
-        self._comment_cursor = iso(min([top] + [at for _, at in found.values()]))
-        if found:
+                at = (_ts(comment.get("updated_at")) or created) - timedelta(seconds=1)
+                found[_int(cmd.comment_id)] = (cmd, at, False)
+        unread = []
+        for cid in pending:
+            try:
+                comment = self._pending_comment(cid)
+            except (HttpError, ValueError) as exc:
+                self._error("pending command read", exc)
+                unread.append(cid)
+                continue
+            cmd = self._command_from(comment, processed) if comment is not None else None
+            if cmd is None:
+                self.log(f"comment {cid} no longer holds a pending `/release` command: dropped")
+                continue
+            found[cid] = (cmd, None, True)
+        # The guard's stop check reads comments from the cursor and the pending commands by ID: until handled, every
+        # command stays in its view.
+        self._comment_cursor = iso(min([top] + [at for _, at, carried in found.values() if not carried]))
+        if found or unread:
             self.guard.recheck()
-        held, waiting = [], False
-        for cmd, at in sorted(found.values(), key=lambda f: (f[0].created_at, f[0].comment_id)):
+        held = []
+        waiting = "it waits for a command from an earlier tick that couldn't be read yet" if unread else None
+        for cmd, at, carried in sorted(found.values(), key=lambda f: (f[0].created_at, f[0].comment_id)):
             control = cmd.name in commands_mod.CONTROL_COMMANDS
-            if control and waiting:
-                why = "it waits for an earlier `/release stop` or `/release resume` that couldn't be handled yet"
-            else:
-                why = self._handle(cmd, processed)
+            why = waiting if control and waiting else self._handle(cmd, processed)
             if why is None:
                 continue
             if cmd.name != "stop" and self.now - (_ts(cmd.created_at) or self.now) >= COMMAND_RETRY:
@@ -971,9 +1025,29 @@ class Train:
                 self._mark_processed(cmd.comment_id, processed)
                 continue
             self.log(f"`/release {cmd.name}` (comment {cmd.comment_id}) is retried on the next tick: {why}")
-            held.append(at)
-            waiting = waiting or control
-        self._comment_cursor = iso(min([top] + held))
+            held.append((cmd, at, carried))
+            if control and not waiting:
+                waiting = "it waits for an earlier `/release stop` or `/release resume` that couldn't be handled yet"
+        self._settle(unread, held, top)
+
+    def _settle(self, unread: list, held: list, top: datetime):
+        """Keep the commands that can't be handled yet in `pendingCommands` and move the comment cursor past them.
+        The ones kept already always stay; beyond the cap, the newest ones keep the cursor behind them instead."""
+        cap = int(self.limits.get("maxPendingCommands", 50))
+        ids = list(unread) + [_int(cmd.comment_id) for cmd, _, carried in held if carried]
+        behind = []
+        for cmd, at, carried in held:
+            if carried:
+                continue
+            if len(ids) < cap:
+                ids.append(_int(cmd.comment_id))
+            else:
+                behind.append(at)
+        if ids:
+            self.gstate["pendingCommands"] = ids
+        else:
+            self.gstate.pop("pendingCommands", None)
+        self._comment_cursor = iso(min([top] + behind))
 
     def _handle(self, cmd, processed: set) -> str | None:
         """Handle a command and mark it processed: None. Otherwise it stays unprocessed, and this says why."""
@@ -1148,7 +1222,10 @@ class Train:
         (CycleRunner.follow_held). Any other release run pauses the train (unless it failed or the train is already
         stopped); other rollout runs are only noted. Each pipeline's runs since the scan window opened are read a page
         at a time, and so is every run still in progress, whenever it was queued: one queued before the train went
-        live, or before the window, counts too. `activeRuns` keeps each known run known while it's in progress and for
+        live, or before the window, counts too. A run the train only noted because it had been cancelled or had failed
+        ("endedBadly", including a held run that was cancelled) is classified again once a stage of it is rerun (it's
+        in progress, or it succeeded since), so a rerun release can't race the cycles unnoticed; such a run queued
+        before the window is read on its own. `activeRuns` keeps each known run known while it's in progress and for
         about FOREIGN_RETENTION after it was last seen in progress, even once its record is pruned or its cycle's issue
         is no longer loaded. `foreign_gaps` lists what couldn't be checked, including a list that didn't reach the
         start of the window: the cycles queue no release or rollout run on a tick whose scan has gaps or didn't
@@ -1159,9 +1236,10 @@ class Train:
         pipelines = self.cfg["ado"]["pipelines"]
         foreign = self.gstate.setdefault("foreign", {})
         active = self.gstate.setdefault("activeRuns", {})
-        known = set(self.extra_runs) | set(foreign) | set(active)
+        tracked = set(self.extra_runs)
         for st in self.cycle_states.values():
-            known |= state_runs(st, pipelines)
+            tracked |= state_runs(st, pipelines)
+        known = tracked | set(foreign) | set(active)
         saved = frozenset(known)  # runs adopted on this tick join activeRuns once their cycle state is saved
         by_candidate = {}
         for runner in self.runners.values():
@@ -1198,14 +1276,33 @@ class Train:
             listed = {_int(b.get("id")): b for b in runs}
             for b in live:
                 listed.setdefault(_int(b.get("id")), b)
+            for key, rec in list(foreign.items()):
+                # A noted run queued before the window is in neither list once a rerun of it has finished.
+                rid = _int(rec.get("runId"))
+                if (not rec.get("endedBadly") or _int(rec.get("pipelineId")) != pid or not rid or rid in listed
+                        or key in tracked or (_ts(rec.get("queuedAt")) or _EPOCH) >= start):
+                    continue
+                try:
+                    listed[rid] = self.cached(f"build:{rid}", lambda rid=rid: self.ado.build(rid))
+                except HttpError as exc:
+                    if exc.status == 404:  # deleted: it can't be rerun
+                        rec.pop("endedBadly", None)
+                        continue
+                    self._error(f"read {label} run {rid}", exc)
+                    gaps.append(f"couldn't read {label} run {rid}")
             for b in sorted(listed.values(), key=lambda x: x.get("queueTime") or ""):
                 rid = _int(b.get("id"))
                 key = f"{pid}:{rid}"
                 requester = (b.get("requestedFor") or {}).get("displayName")
                 if requester:
                     self._requesters[key] = requester
-                if not rid or key in known:
+                old = foreign.get(key) or {}
+                rerun = bool(old.get("endedBadly")) and key not in tracked and not _ended_badly(b)
+                if not rid or (key in known and not rerun):
                     continue
+                if rerun:
+                    self.log(f"{label} run {rid} had been cancelled or had failed, and a stage of it was rerun since: "
+                             "classifying it again")
                 try:
                     pinned, tag = self.ado.pinned(pid, rid)
                 except HttpError as exc:
@@ -1222,17 +1319,21 @@ class Train:
                         self._error(f"adopt {label} run {rid}", exc)
                         gaps.append(f"couldn't adopt {label} run {rid}")
                         continue
+                    if rerun:  # as follow_held leaves a held run: adopted again if the cycle's state loses it
+                        old.update(action="adopted", at=iso(self.now))
+                        old.pop("endedBadly", None)
                     try:
                         self.checkpoint(runner)
                     except HttpError as exc:
                         self.log(f"WARN: [{runner.cyc.id}] can't save the adopted run yet: {exc}")
                     continue
+                ended_badly = False
                 if open_cycle and not _ended_badly(b):
                     action = "held"
-                    self._hold(runner, label, pid, rid, tag, b, key)
+                    self._hold(runner, label, pid, rid, tag, b, key, rerun)
                 elif runner is not None or (pid == release_pid and b.get("status") == "completed"
                                             and b.get("result") not in _OK):
-                    action = "noted"
+                    action, ended_badly = "noted", _ended_badly(b)  # classified again if a stage of it is rerun
                 elif pid != release_pid:
                     action = "noted"
                     newest = self.open_runners()[-1:]
@@ -1243,7 +1344,7 @@ class Train:
                     action = "seen-while-stopped"
                 else:
                     action = "paused"
-                    self._pause_release(label, rid, tag, b, key)
+                    self._pause_release(label, rid, tag, b, key, rerun)
                 version = None
                 if tag:
                     try:
@@ -1252,6 +1353,8 @@ class Train:
                         version = None
                 foreign[key] = {"action": action, "version": version, "tag": tag, "at": iso(self.now),
                                 "queuedAt": b.get("queueTime"), "pipelineId": pid, "runId": rid, "pinned": pinned}
+                if ended_badly:
+                    foreign[key]["endedBadly"] = True
                 self.log(f"{label} run {rid} ({tag}) queued outside the train: {action}")
             for b in live:
                 rid = _int(b.get("id"))
@@ -1268,23 +1371,24 @@ class Train:
         return (f"{label} run {rid} was queued" + (f" by {who}" if who else "")
                 + f" at {fmt_pt(_ts(b.get('queueTime')))}")
 
-    def _pause_release(self, label: str, rid: int, tag, b: dict, key: str):
+    def _pause_release(self, label: str, rid: int, tag, b: dict, key: str, rerun: bool = False):
         """A release run the train didn't queue: stop the train so it can't race a release made by hand."""
         self._auto_pause(rid, f"{label} run {rid} ({tag or 'unknown build'}) was queued outside the train",
                          f"{self._queued_by(label, rid, b, key)}, pinned to "
                          f"{tag or 'a build the train could not read'}, which isn't the release candidate of an open "
-                         "cycle. The train paused itself so it doesn't race a release made by hand, such as an "
-                         "emergency release. If this run is that release, let it finish: when the train resumes, the "
-                         "cycles it supersedes are closed. If it was queued by mistake, cancel it. Then resume the "
-                         "train.")
+                         "cycle." + (RERUN_NOTE if rerun else "") + " The train paused itself so it doesn't race a "
+                         "release made by hand, such as an emergency release. If this run is that release, let it "
+                         "finish: when the train resumes, the cycles it supersedes are closed. If it was queued by "
+                         "mistake, cancel it. Then resume the train.")
 
-    def _hold(self, runner: CycleRunner, label: str, pid: int, rid: int, tag, b: dict, key: str):
+    def _hold(self, runner: CycleRunner, label: str, pid: int, rid: int, tag, b: dict, key: str, rerun: bool = False):
         """A run queued for an open cycle's candidate before the cycle got to the step that would queue it: the cycle
         follows it from that step (CycleRunner.follow_held), and until then the train pauses, so the run doesn't go
         ahead of the cycle's checks unnoticed."""
         gate = runner.adopt_gate(pid)
         runner.event(f"held {label} run {rid} ({tag or 'unknown build'}), queued outside the train for the release "
-                     f"candidate before {gate} passed")
+                     f"candidate before {gate} passed" + (", rerun after it had been cancelled or had failed"
+                                                          if rerun else ""))
         try:
             self.checkpoint(runner)
         except HttpError as exc:
@@ -1297,11 +1401,11 @@ class Train:
             rid, f"{label} run {rid} ({tag or 'unknown build'}) was queued outside the train before cycle "
                  f"{runner.cyc.id}'s {gate} passed",
             f"{self._queued_by(label, rid, b, key)}, pinned to {tag or cand.get('tag') or 'the release candidate'}, "
-            f"the release candidate of cycle {runner.cyc.id}{version}, before the cycle's {gate} passed. The train "
-            "paused itself; it doesn't follow this run or email its approvals yet. To have the train check the "
-            "candidate first, cancel the run in ADO, then resume the train: the cycle queues its own run when it gets "
-            f"to that step. To keep the run, resume the train without cancelling it: once {gate} has passed, the "
-            "cycle follows this run instead of queueing another.")
+            f"the release candidate of cycle {runner.cyc.id}{version}, before the cycle's {gate} passed."
+            + (RERUN_NOTE if rerun else "") + " The train paused itself; it doesn't follow this run or email its "
+            "approvals yet. To have the train check the candidate first, cancel the run in ADO, then resume the train: "
+            "the cycle queues its own run when it gets to that step. To keep the run, resume the train without "
+            f"cancelling it: once {gate} has passed, the cycle follows this run instead of queueing another.")
 
     def _auto_pause(self, rid: int, reason: str, note: str):
         """Stop the train because of a run queued outside it; several on one tick share one stop."""
@@ -1575,6 +1679,9 @@ class Train:
                       if (_ts((rec or {}).get(attr)) or _EPOCH) < self.now - retention
                       and not (key == "foreign" and (rec or {}).get("action") == "held"
                                and _int((rec or {}).get("pinned")) in candidates)]:
+                if key == "foreign" and (records[k] or {}).get("endedBadly"):
+                    # Unknown again: if a stage of it is rerun after all, the scan classifies it as a new run.
+                    (self.gstate.get("activeRuns") or {}).pop(k, None)
                 del records[k]
 
     def save(self):

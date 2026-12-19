@@ -233,6 +233,9 @@ class GitHub:
             return _stamp(comment.get("updated_at")) or _EPOCH, number
         return sorted(comments, key=key)
 
+    def get_comment(self, comment_id: int) -> dict:
+        return self.get(self.rp(f"/issues/comments/{int(comment_id)}"))
+
     def react(self, comment_id: int, content: str, bypass: bool = False):
         return self.mutate("POST", self.rp(f"/issues/comments/{comment_id}/reactions"), {"content": content},
                            f"react {content} on comment {comment_id}", bypass=bypass)

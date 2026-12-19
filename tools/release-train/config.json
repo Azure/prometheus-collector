@@ -168,6 +168,7 @@
   },
   "limits": {
     "maxProcessedComments": 500,
+    "maxPendingCommands": 50,
     "maxHistory": 60,
     "issueBodyMaxChars": 65000,
     "stopRecheckSeconds": 20

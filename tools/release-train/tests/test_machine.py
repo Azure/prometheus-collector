@@ -670,6 +670,89 @@ class StopResumeTest(unittest.TestCase):
         self.assertEqual(w.gh.called("PUT", rf"/pulls/{pr}/merge$"), [])
         self.assertEqual((w.gh.items[pr]["state"], w.gh.pulls[pr]["merged"]), ("open", False))
 
+    def test_a_skip_that_waits_for_the_stop_state_doesnt_hold_the_comment_cursor_back(self):
+        """Closing the bump PR waits until the stop state can be read, which takes several ticks of reading the
+        comments: the skip is kept by ID while the cursor moves on, so alice's later stop is found."""
+        d = Drive(self).go_live().prep().cutoff().bump()
+        w, pr = d.w, d.bump_pr
+        n = int(w.cycle_issue(CY)["number"])
+        w.gh.approve(pr)  # approved and green: the train would merge it on any tick whose writes went ahead
+        skip = d.comment("/release skip", n=n)
+        other = w.gh.add_issue("Unrelated discussion", user="carol")
+        for i in range(1000):
+            d.later(seconds=10)
+            w.gh.add_comment(other, f"note {i}", login="carol")
+        d.later(seconds=10)
+        d.comment("/release stop hold the release")
+        d.new_subjects()
+        cursors = []
+        with mock.patch.object(github_mod, "MAX_COMMENT_REQUESTS", 2):
+            for _ in range(12):
+                w.tick()
+                self.assertEqual(w.gh.called("PUT", rf"/pulls/{pr}/merge$"), [])
+                if w.control_state().get("stopped"):
+                    break
+                cursors.append(w.control_state()["lastCommentAt"])
+                d.later(minutes=15)
+        self.assertEqual(w.control_state()["stopped"]["by"], "@alice")
+        self.assertGreater(len(cursors), 1)
+        self.assertEqual(cursors, sorted(set(cursors)), "each tick moves the comment cursor on")
+        self.assertNotIn("pendingCommands", w.control_state())
+        self.assertEqual(d.phase(), "SKIPPED")
+        self.assertEqual([c for c in w.bot_comments(n) if c.startswith("> /release skip")], [
+            "> /release skip\n\n@alice: Skipped. The train stops working on this cycle and stops the approval "
+            f"reminders for its runs; the next cycle starts on schedule. PR #{pr} stays open because the train is "
+            "stopped; close it by hand."])
+        self.assertIn((skip["id"], "+1"), w.gh.reactions)
+        self.assertEqual((w.gh.items[pr]["state"], w.gh.pulls[pr]["merged"]), ("open", False))
+
+    def test_a_pending_command_whose_comment_was_deleted_or_edited_is_dropped_quietly(self):
+        d = Drive(self).go_live().prep()
+        w = d.w
+        n = int(w.cycle_issue(CY)["number"])
+        before = len(w.bot_comments(n))
+        retry = d.comment("/release retry", n=n, login="bob")
+        restart = d.comment("/release restart", n=n, login="bob")
+        w.gh.fail("GET", r"/collaborators/bob/permission$", 502, times=1000)
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertEqual(w.control_state()["pendingCommands"], [retry["id"], restart["id"]])
+        del w.gh.comments[retry["id"]]
+        w.gh.comments[restart["id"]].update(body="Never mind, the restart isn't needed.", updated_at=w.gh.now())
+        w.gh._faults.clear()
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(len(w.bot_comments(n)), before)
+        self.assertEqual([r for r in w.gh.reactions if r[0] in (retry["id"], restart["id"])], [])
+        self.assertNotIn("pendingCommands", w.control_state())
+        for cid in (retry["id"], restart["id"]):
+            self.assertIn(f"comment {cid} no longer holds a pending `/release` command: dropped", w.logs)
+
+    def test_a_pending_stop_whose_comment_cant_be_read_blocks_every_change_until_it_can(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        stop = d.comment("/release stop hold the release")
+        w.gh.fail("GET", r"/collaborators/alice/permission$", 502, times=1000)
+        d.later(minutes=20)
+        d.comment("Unrelated: the dashboards look fine.", login="carol")  # the cursor moves past the stop
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertEqual(w.control_state()["pendingCommands"], [stop["id"]])
+        w.gh._faults.clear()
+        w.gh.fail("GET", rf"/issues/comments/{stop['id']}$", 500, times=1000)
+        mark = len(w.logs)
+        d.at(2027, 1, 11, 6, 0)  # the 978 slot
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertIsNone(w.ado.last(978), "978 was queued while a pending command couldn't be read")
+        self.assertNotIn("stopped", w.control_state())
+        self.assertEqual(sorted({line.split(":")[0] for line in w.logs[mark:] if line.startswith("ERROR in ")}),
+                         ["ERROR in pending command read", "ERROR in stop check"])
+        w.gh._faults.clear()
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.control_state()["stopped"]["by"], "@alice")
+        self.assertIsNone(w.ado.last(978))
+
     def test_commands_need_write_access_and_bot_comments_are_ignored(self):
         d = Drive(self).go_live()
         w = d.w
@@ -774,6 +857,66 @@ class ForeignRunTest(unittest.TestCase):
         self.assertNotIn("stopped", w.control_state())
         self.assertEqual(w.subjects("SUPERSEDED"), [])
         self.assertEqual(d.phase(), "PREGATE")
+
+    def test_a_failed_release_run_queued_outside_the_train_pauses_it_once_a_stage_of_it_is_rerun(self):
+        d = Drive(self).go_live().prep()
+        w = d.w
+        tag = "7.6.1-main-01-05-2027-0badc0de"
+        hotfix = w.ado.add_build(440, number=tag, status="completed")
+        rid = w.ado.add_build(978, pin=hotfix["id"], requested_for="Pat Doe")["id"]
+        key = f"978:{rid}"
+        w.ado.complete(rid, result="failed")
+        d.later(minutes=15)
+        d.tick()
+        rec = w.control_state()["foreign"][key]
+        self.assertEqual((rec["action"], rec.get("endedBadly")), ("noted", True))
+        self.assertNotIn("stopped", w.control_state())
+        d.new_subjects()
+
+        def rerun():  # a maintainer reruns a stage that failed: the run is in progress again
+            w.ado.start(rid)
+            w.ado.builds[rid].update(result=None, finishTime=None)
+            d.later(minutes=15)
+            d.tick()
+
+        rerun()
+        st = w.control_state()
+        self.assertEqual(st["stopped"]["reason"], f"Release (978) run {rid} ({tag}) was queued outside the train")
+        self.assertEqual(st["foreign"][key]["action"], "paused")
+        self.assertNotIn("endedBadly", st["foreign"][key])
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] STOPPED: release train stopped by auto-pause"])
+        self.assertIn("It had been cancelled or had failed, and the train had only noted it; a stage of it was rerun "
+                      "since.", html.unescape(w.emails[-1]["htmlBody"]))
+
+        d.comment("/release resume")  # the pause was acknowledged: later reruns of the run don't pause the train
+        d.later(minutes=15)
+        d.tick()
+        w.ado.complete(rid, result="failed")
+        d.later(minutes=15)
+        d.tick()
+        rerun()
+        self.assertNotIn("stopped", w.control_state())
+        self.assertEqual(w.control_state()["foreign"][key]["action"], "paused")
+        self.assertEqual(len(w.subjects("STOPPED")), 1)
+
+    def test_a_failed_release_run_queued_before_the_scan_window_is_read_again_in_case_it_was_rerun(self):
+        d = Drive(self).go_live().prep()
+        w = d.w
+        tag = "7.6.1-main-01-05-2027-0badc0de"
+        hotfix = w.ado.add_build(440, number=tag, status="completed")
+        rid = w.ado.add_build(978, pin=hotfix["id"], status="completed", result="failed")["id"]
+        with mock.patch.object(machine, "FOREIGN_WINDOW", timedelta(hours=1)):
+            d.later(minutes=15)
+            d.tick()
+            self.assertTrue(w.control_state()["foreign"][f"978:{rid}"].get("endedBadly"))
+            d.later(hours=2)  # the run was queued before the scan window now
+            d.tick()
+            w.ado.complete(rid, result="succeeded")  # a stage of it is rerun and succeeds between two ticks
+            d.later(minutes=15)
+            d.tick()
+        st = w.control_state()
+        self.assertEqual(st["stopped"]["reason"], f"Release (978) run {rid} ({tag}) was queued outside the train")
+        self.assertEqual(st["foreign"][f"978:{rid}"]["action"], "paused")
 
     def test_rollout_run_for_an_older_release_is_only_noted(self):
         d = Drive(self).go_live().prep()
@@ -1057,6 +1200,30 @@ class ForeignRunTest(unittest.TestCase):
         own = w.ado.last(978)["id"]
         self.assertEqual([b["id"] for b in w.ado.runs(978)], [rid, own])
         self.assertEqual((d.st()["release"]["runId"], pinned_to(w, own)), (own, d.cand["id"]))
+
+    def test_a_held_release_run_cancelled_and_then_rerun_is_followed_by_its_cycle(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate(phase=None)
+        w = d.w
+        rid = w.ado.add_build(978, pin=d.cand["id"])["id"]
+        key = f"978:{rid}"
+        d.tick()
+        w.ado.complete(rid, result="canceled")
+        d.comment("/release resume")
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "RELEASE_HOLD")
+        self.assertTrue(w.control_state()["foreign"][key].get("endedBadly"))
+        w.ado.start(rid)  # a maintainer reruns its stages before the cycle queues its own release run
+        w.ado.builds[rid].update(result=None, finishTime=None)
+        d.approval_timeline(rid)
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual((st["phase"], st["release"]["runId"]), ("RELEASE", rid))
+        self.assertNotIn("stopped", w.control_state())
+        rec = w.control_state()["foreign"][key]
+        self.assertEqual((rec["action"], "endedBadly" in rec), ("adopted", False))
+        d.at(2027, 1, 11, 6, 0)
+        d.tick()
+        self.assertEqual([b["id"] for b in w.ado.runs(978)], [rid])
 
     def test_a_rollout_run_queued_for_the_candidate_before_prod_validation_passed_is_held(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
