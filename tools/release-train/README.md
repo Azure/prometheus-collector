@@ -306,7 +306,7 @@ Hard stop: comment `/release stop <reason>`, then pause both tasks in the agent 
 
 | Key | Meaning |
 |---|---|
-| `calendar.anchorTarget`, `cadenceDays` | The grid of target canary Tuesdays. Changing the anchor leaves open cycles off the new grid |
+| `calendar.anchorTarget`, `cadenceDays` | The grid of target canaries: `anchorTarget` (a Tuesday), then every `cadenceDays` days (a positive whole number; 14 keeps every target on a Tuesday). Changing the anchor leaves open cycles off the new grid |
 | `calendar.prep`, `finalReminder`, `cutoff` | Days before T, and a PT time of day |
 | `calendar.releaseOffsetDays`, `queueSlotUTC` | When 978 is queued (T-1), and the business-day slot after a weekend or holiday |
 | `calendar.canary.timePT` | The earliest PT time 1196 is queued on the cycle's canary day: the first business day on or after T and after 978's day (so Wednesday when a Monday holiday moves 978 to Tuesday) |

@@ -723,6 +723,16 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(len(errors), 1, errors)
                 self.assertTrue(errors[0].startswith("calendar: "), errors)
 
+    def test_a_cadence_that_isnt_a_positive_whole_number_of_days_is_a_calendar_error(self):
+        from release_train import config
+
+        for value in (0, -14, 14.5, "14", True, None):
+            with self.subTest(cadenceDays=value):
+                cfg = load_cfg()
+                cfg["calendar"]["cadenceDays"] = value
+                self.assertEqual(config.validate(cfg),
+                                 [f"calendar: cadenceDays must be a positive whole number of days, not {value!r}"])
+
 
 def comment(body, login="alice", issue=42, cid=1, user_type="User"):
     return {"id": cid, "body": body, "user": {"login": login, "type": user_type},

@@ -32,7 +32,10 @@ class Cycle:
 class Calendar:
     def __init__(self, cfg: dict):
         self.anchor = date.fromisoformat(cfg["anchorTarget"])
-        self.cadence = int(cfg.get("cadenceDays", 14))
+        cadence = cfg.get("cadenceDays", 14)
+        if isinstance(cadence, bool) or not isinstance(cadence, int) or cadence < 1:
+            raise ValueError(f"cadenceDays must be a positive whole number of days, not {cadence!r}")
+        self.cadence = cadence
         self.prep_offset = int(cfg["prep"]["offsetDays"])
         self.prep_time = _hhmm(cfg["prep"]["timePT"])
         self.final_offset = int(cfg["finalReminder"]["offsetDays"])

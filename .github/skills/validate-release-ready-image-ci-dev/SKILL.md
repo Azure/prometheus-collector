@@ -47,7 +47,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 - **C (candidate):** from the first AMW sample of a candidate image (`TAG`, `TAG-win`, `TAG-targetallocator`, `TAG-cfg`) to the earliest of a replacement (another tag appears, an old tag reappears after the 15-minute rollout grace, or no candidate image is running, even if it comes back later), a non-null ADO `to`, and now. Checks are evaluated at `evalAt`: the end of C, moved to just before the avoid window when it falls inside it.
 - **B (baseline):** the same length as C, at most 24 hours, ending where C starts. Its commit is the trailing sha8 of the previous image tag.
 - Logs, restarts and probe events use at most the last 48 hours of C.
-- **Avoid window:** restarts, `Unhealthy` events, log lines and data gaps inside `avoidWindowUtc` (UTC, any day) are expected and never cause `warn` or `fail`.
+- **Avoid window:** restarts, `Unhealthy` and `BackOff` events, log lines and data gaps inside `avoidWindowUtc` (UTC, any day) are expected and never cause `warn` or `fail`.
 - **Replacement:** if the candidate was replaced or rolled back, or is replaced or rolled back during the run (the last block checks again), the live checks that didn't fail and `deploy-window` become `skipped`, so the verdict is at best UNVERIFIED.
 - **Gaps:** the image query returns a sample every 5 minutes. If C or the final re-check has no image sample for more than 15 minutes outside the avoid window, a replacement in that stretch could be missed, so `deploy-window` becomes `skipped`. Minutes inside the avoid window don't count.
 
@@ -772,7 +772,8 @@ def a_restarts():
             why_ |= {x.get('Reason') for x in ev or [] if x.get('Name') == pod and x.get('Reason') in ('BackOff', 'OOMKilling', 'Killing', 'Failed')
                      and ts(x.get('LastSeen')) and abs((ts(x.get('LastSeen')) - t).total_seconds()) <= 900}
         why_.discard(None)
-        backoff = any(x.get('Name') == pod and x.get('Reason') == 'BackOff' and ts(x.get('LastSeen')) and ts(x.get('LastSeen')) >= EVAL - 60 * MIN for x in ev or [])
+        backoff = any(x.get('Name') == pod and x.get('Reason') == 'BackOff' and ts(x.get('LastSeen')) and ts(x.get('LastSeen')) >= EVAL - 60 * MIN
+                      and not in_avoid(ts(x.get('LastSeen'))) for x in ev or [])
         s = f"{pod}/{c} x{len(tl)} last {hm(last)} ({', '.join(sorted(why_)) or 'cause unknown'})"
         out.append(s)
         if why_ & {'OOMKilled', 'OOMKilling'} or last >= EVAL - 60 * MIN or backoff: bad.append(s)
