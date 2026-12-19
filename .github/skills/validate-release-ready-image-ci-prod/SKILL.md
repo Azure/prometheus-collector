@@ -46,6 +46,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 - Logs, restarts and probe events use at most the last 48 hours of C.
 - **Platform metrics:** baseline `[deployedAt − 2h, deployedAt)` and evaluation from `deployedAt + 10m` (`start + 10m` if C restarted) to `evalAt` or the soak end, whichever is earlier, in 5-minute points, so the rollout dip doesn't count.
 - **Replacement:** if the candidate was replaced or rolled back without a redeploy that restarts C (see C), or is replaced or rolled back during the run (the last block checks again), `deploy-window`, `soak-window` and the live checks that didn't fail become `skipped`, so the verdict is at best UNVERIFIED.
+- **Gaps:** the image query returns a sample every 5 minutes. If C or the final re-check has no image sample for more than 15 minutes, a replacement in that stretch could be missed, so `deploy-window` and `soak-window` become `skipped`.
 
 **Checks**
 
@@ -54,15 +55,15 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `inputs` | 2 | Every input key is present and well formed: `deployedAt` parses and isn't in the future, `soakHours` is a positive whole number, `configTestsRunId` is a run id or `null`, and `configTestsOverride` is `null` or a waiver naming who gave it, never set together with `configTestsRunId`. |
 | `release-run-978` | 2 | Run `releaseRunId` completed and succeeded, and its `_Azureprometheus-collector` pipeline resource version is `candidateTag`. `failed` or `canceled` fail, naming the failed tasks; `partiallySucceeded` fails when `Check images and ARC chart are pushed to MCR` or `Deploy to ci-prod-aks-mac-weu` failed, and warns otherwise; still running is skipped. |
 | `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the earliest later start of that job by another `main` 440 run, whatever its queue time (runs take the `Deploy` stage lock in no fixed order). Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, a task log that can't be downloaded, or a period whose start can't be established or whose end isn't confirmed (an unreadable 440 run, run list or timeline, a run list at its 100-run limit, or more than 10 other `main` 440 runs to check) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
-| `deploy-window` | 5, 14 | Window C was found. Warn if C restarted after a replacement (see C), if the first candidate sample is more than 30 minutes from `deployedAt` (when C didn't restart), or if the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen, or it was replaced or rolled back without a redeploy that restarts C (including an old image coming back or no candidate image running), or the final re-check returns no image samples or none from the last 15 minutes. |
-| `soak-window` | 5, 14 | Pass when the soak has ended and the final re-check shows the candidate still current, with an image sample from the last 15 minutes; otherwise skipped. |
+| `deploy-window` | 5, 14 | Window C was found. Warn if C restarted after a replacement (see C), if the first candidate sample is more than 30 minutes from `deployedAt` (when C didn't restart), or if the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen, or it was replaced or rolled back without a redeploy that restarts C (including an old image coming back or no candidate image running), if C or the final re-check has a gap (see Gaps), or if the final re-check returns no image samples or none from the last 15 minutes. |
+| `soak-window` | 5, 14 | Pass when the soak has ended, C and the final re-check have no gap (see Gaps), and the final re-check shows the candidate still current, with an image sample from the last 15 minutes; otherwise skipped. |
 | `pod-status` | 7 | Step 1 at `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 7 | Step 2: AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
 | `container-logs` | 8 | Step 3: ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. The signature query keeps at most 3,000 rows: fatal first, then B, then C newest first. If it hits that limit, a fatal or new-in-the-last-hour signature still fails, and otherwise the check is skipped. |
 | `probes` | 8 | Step 4: liveness and readiness probe counts in the chart templates at the candidate's commit (the tag's trailing sha8) are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` probe failures in C and B come from KubeEvents `Count` increases: each update of an event (a new `LastSeen`) adds its increase over the event's previous update, looked up over 28 days; an update with no earlier one adds its full `Count` if the event started in the last 27 days, otherwise 1. None in C pass; all within 10 minutes after a container start, or an hourly rate no higher than B's, warn; otherwise fail. The check is skipped if the event query hits its 50,000-row limit. |
 | `config-sources` | 9 | Step 5a: every scrape job at `tB` (5 minutes before the first candidate sample) still exists at `tC = evalAt − 5m`; no `up` series has an unresolved `$`, `NODE_NAME` or `NODE_IP` in `instance`. |
 | `replicaset-config` | 9 | Step 5b: every non-node job at `tC`, including jobs new since `tB`: no target newly down (every `up` sample 0 for 30 minutes), compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB` (any down target in a new job), fails; the same targets still down warn, such as the reference-app jobs that are down on ci-prod. Jobs present at both times: no unexplained scrape interval change; target count changes are noted. |
-| `daemonset-config` | 9 | Step 5c: node jobs (every instance is a node name or IP, including `custom-kubelet-win` and `custom-cadvisor`): the down rule for every node job at `tC`; the interval rule and node coverage kept for jobs present at both times. Env substitution is checked on `node-configmap`/`windows-node-configmap` targets when they exist; ci-prod has none, so the details say there is no evidence for it. |
+| `daemonset-config` | 9 | Step 5c: node jobs (every instance is a node name or IP, including `custom-kubelet-win` and `custom-cadvisor`): the down rule for every node job at `tC`; for jobs present at both times, the interval rule and node coverage, compared within each node class (Linux, Windows) the job's targets were on at `tB`: a job with one target on every node of a class must still have one on every node of that class, and otherwise its target count on that class must not change. Env substitution is checked on `node-configmap`/`windows-node-configmap` targets when they exist; ci-prod has none, so the details say there is no evidence for it. |
 | `metrics-ingestion` | 10 | Step 6: `count(up)`, `count(kube_pod_info)` and `count(scrape_samples_scraped)` are above 0 at `evalAt`. |
 | `amw-platform-metrics` | 11 | Step 6b, ARM metrics API (Maximum): fail when `EventsPerMinuteIngested` or `ActiveTimeSeries` averages −15% or worse after the deployment, or `EventsDropped` or `TimeSeriesSamplesDropped` stays above its baseline maximum for 3 or more consecutive points; warn when a volume metric rises more than 15% or a dropped metric exceeds its baseline maximum for 1–2 points; skipped when a volume metric has no points in either range. A dropped metric without points counts as 0. |
 | `grafana-data` | 10 | Step 7a: each key dashboard metric has series at `evalAt`, and `count(up)` has no gap over 10 minutes in C. |
@@ -269,10 +270,21 @@ SOAK_H = int(SH) if isinstance(SH, (int, float)) and not isinstance(SH, bool) an
 WV = I.get('configTestsOverride') if isinstance(I.get('configTestsOverride'), dict) and str(I['configTestsOverride'].get('by') or '').strip() else None
 RFIX = (f'{TAG} was replaced or rolled back on {CLUSTER}: find out why and redeploy it by re-running the Deploy_to_Prod_Clusters '
         f'stage of 978 run {RID} (the soak restarts there), then comment /release retry, or /release override-validation with the reason')
+GFIX = (f'Find out why {CLUSTER} sent no image samples in the gap; if the candidate stayed deployed, comment /release override-validation '
+        f'with the reason, else re-run the Deploy_to_Prod_Clusters stage of 978 run {RID} (the soak restarts there) and comment /release retry')
 
 
 def tagof(image): return str(image or '').rsplit(':', 1)[-1]
 def base(tag): return re.sub(r'-(win|targetallocator|cfg)$', '', tag)
+
+
+def holes(T, a, b):
+    # stretches of [a, b] with no image sample for more than 15 minutes; the image query returns one every 5 minutes
+    e = [a] + sorted(t for t in T if a < t < b) + [b]
+    return [(x, y) for x, y in zip(e, e[1:]) if y - x > 15 * MIN]
+
+
+def spans(h): return ', '.join(f'{hm(x)}..{hm(y)}' for x, y in h[:3]) + (f' and {len(h) - 3} more' if len(h) > 3 else '')
 
 
 WIN = load('win.json') or {}
@@ -672,6 +684,7 @@ def a_window():
     span = [t for t in T if pre and g0 and pre[-1] <= t <= g0]
     stale = sorted(x for x in old if span and all(x in pts[t] for t in span))
     end = rep or qe or nw
+    gaps = holes(T, start, end)
     last = max(t for t in T if t <= end)
     stale_now = [x for x in stale if x in pts[last]]
     ev, d0 = end, D if D and D <= nw else start
@@ -688,7 +701,8 @@ def a_window():
                       'pmEval': iso(pe0 + 10 * MIN), 'pmTo': iso(min(ev, soak_end or pe0 + dt.timedelta(hours=24))),
                       'soakEnd': iso(soak_end), 'first': iso(first), 'firstSeen': iso(first0), 'deployTask': iso(F), 'bTag': btag, 'bSha': bsha,
                       'replaced': bool(rep), 'replacedAt': iso(rep) if rep else '', 'replacedBy': by, 'stale': stale,
-                      'staleNow': stale_now, 'interruptedAt': iso(prior[0]) if prior else '', 'lastSample': iso(T[-1])})
+                      'staleNow': stale_now, 'interruptedAt': iso(prior[0]) if prior else '', 'gaps': [[iso(x), iso(y)] for x, y in gaps],
+                      'lastSample': iso(T[-1])})
     d = (f"C {iso(start)}..{iso(end) if rep else 'now'} (evalAt {iso(ev)}); first candidate sample {iso(first0)}, deployedAt {iso(D) or 'invalid'}, "
          f"{DT} finished {iso(F) or 'unknown'}; soak ends {iso(soak_end) or 'unknown'}; B from {iso(bs)} on {btag or 'no previous tag'}")
     if rep:
@@ -700,6 +714,10 @@ def a_window():
     slow = [x for x in stale if x not in stale_now]
     if slow: warn.append(f"slow rollout: {', '.join(slow)[:80]} still running 15 minutes after {'the candidate was current again' if prior else 'the first candidate sample'}")
     if stale_now: warn.append(f"pods not updated: {', '.join(stale_now)[:80]} still running")
+    if gaps:
+        g = f'no image sample for more than 15 minutes at {spans(gaps)}, so a replacement could be missed'
+        rec(N, 'skipped', '; '.join([g] + warn + [d]), [ADO_UI + RID], fix=GFIX)
+        return rec('soak-window', 'skipped', 'the soak is not verified: ' + g, fix=GFIX)
     rec(N, 'warn' if warn else 'pass', '; '.join(warn + [d]), [ADO_UI + RID])
     soak(start, soak_end)
 
@@ -1014,7 +1032,10 @@ def a_config():
     names = {w: {m.get('node') for m, v in q['nd-' + w]} for w in 'bc'}
     ips = {w: {m.get('internal_ip') for m, v in q['nd-' + w]} for w in 'bc'}
     win = {w: {m.get('node') for m, v in q['nd-' + w] if 'windows' in str(m.get('os_image')).lower()} for w in 'bc'}
-    cls = {w: {'linux': len(names[w] - win[w]), 'windows': len(win[w]), 'total': len(names[w])} for w in 'bc'}
+    cls = {w: {'linux': len(names[w] - win[w]), 'windows': len(win[w])} for w in 'bc'}
+    kind = {w: {} for w in 'bc'}
+    for w in 'bc':
+        for m, v in q['nd-' + w]: kind[w][m.get('node')] = kind[w][m.get('internal_ip')] = (m.get('node'), 'windows' if m.get('node') in win[w] else 'linux')
     jobs = {w: {} for w in 'bc'}
     for w in 'bc':
         for m, v in q['up-' + w]: jobs[w].setdefault(m.get('job'), []).append(m)
@@ -1046,11 +1067,21 @@ def a_config():
         if both: warns.append(f"same targets still down: {', '.join(both)[:150]}")
         ch = [f"{j} {iv['b'][j]:g}->{iv['c'][j]:g}" for j in js if iv['b'].get(j) and iv['c'].get(j) and not 0.75 <= iv['c'][j] / iv['b'][j] <= 1.34]
         if ch: (warns if expl else fails).append(f"samples per 5m changed: {', '.join(ch)[:150]}" + (' (the config diff changes an interval)' if expl else ''))
-        tc = {j: (len(jobs['b'][j]), len(jobs['c'][j])) for j in js}
         if n == NS[1]:
+            tc = {j: (len(jobs['b'][j]), len(jobs['c'][j])) for j in js}
             notes += [f"target counts changed: {', '.join(f'{j} {a}->{b}' for j, (a, b) in tc.items() if a != b)[:150]}"] if any(a != b for a, b in tc.values()) else []
         else:
-            cov = [f'{j} {a}->{b}' for j, (a, b) in tc.items() if b not in ({cls['c'][k] for k in cls['c'] if cls['b'][k] == a} or {a})]
+            cov = []
+            for j in js:
+                # Compared within each node class the job's targets were on at tB, so another class's node count can't stand in.
+                on = {w: [kind[w].get(host(m.get('instance'))) for m in jobs[w][j]] for w in 'bc'}
+                ks = sorted({x[1] for x in on['b'] if x})
+                if not ks and len(on['b']) != len(on['c']): cov.append(f"{j} {len(on['b'])}->{len(on['c'])}")
+                for k in ks:
+                    a, b = ([x[0] for x in on[w] if x and x[1] == k] for w in 'bc')
+                    if len(a) == len(set(a)) == cls['b'][k]:
+                        if not len(b) == len(set(b)) == cls['c'][k]: cov.append(f"{j} {k} {len(a)}->{len(b)} ({len(set(b))} of {cls['c'][k]} nodes)")
+                    elif len(b) != len(a): cov.append(f'{j} {k} {len(a)}->{len(b)}')
             if cov: fails.append(f"node coverage changed: {', '.join(cov)[:150]}")
             if not jobs['c'].get('node-configmap') and not jobs['c'].get('windows-node-configmap'):
                 notes.append(f'env substitution has no evidence on {CLUSTER} (no node-configmap or windows-node-configmap job)')
@@ -1296,7 +1327,7 @@ source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && chk '<check-name>'
 
 ### 14. Final re-check and verdict
 
-Always run it last, even after failures. It repeats the image query from the end of window C to now: if another image replaced the candidate on ci-prod-aks-mac-weu, an old image came back, or no candidate image is running, `deploy-window`, `soak-window` and every live check that didn't fail become `skipped` (old pods still running at the end of window C, which already fail `pod-status`, are allowed only while they keep running); if the query fails, returns no samples, or its newest sample is more than 15 minutes old, `deploy-window` and a passing `soak-window` become `skipped`; otherwise it evaluates `soak-window` again. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
+Always run it last, even after failures. It repeats the image query from the end of window C to now: if another image replaced the candidate on ci-prod-aks-mac-weu, an old image came back, or no candidate image is running, `deploy-window`, `soak-window` and every live check that didn't fail become `skipped` (old pods still running at the end of window C, which already fail `pod-status`, are allowed only while they keep running); if the query fails, returns no samples, its newest sample is more than 15 minutes old, or it has a gap that block 5 didn't already report (no image sample for more than 15 minutes since the last sample of window C), `deploy-window` and a passing `soak-window` become `skipped`; otherwise it evaluates `soak-window` again, unless block 5 found a gap in C. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
@@ -1332,8 +1363,11 @@ def recheck():
             REP = iso(t - 5 * MIN)
             return rec('deploy-window', 'skipped', pre('deploy-window', f"candidate replaced at {REP} by {', '.join(sorted({base(x) for x in new}))[:80] or 'no candidate image'}"), fix=RFIX)
     if max(pts) < now() - 15 * MIN: return nodata(f'final re-check: the newest image sample, at {iso(max(pts))}, is more than 15 minutes old', SFIX)
+    # a gap from the last sample of C to the end of C is already in block 5's result
+    h = [x for x in holes(sorted(pts), ts(WIN.get('lastSample')) or END, now()) if [iso(x[0]), iso(x[1])] not in (WIN.get('gaps') or [])]
+    if h: return nodata(f'final re-check: no image sample for more than 15 minutes at {spans(h)}, so a replacement could be missed', GFIX)
     print(f'final re-check: {TAG} is still current on {CLUSTER}')
-    soak(START, ts(WIN.get('soakEnd')))
+    if not WIN.get('gaps'): soak(START, ts(WIN.get('soakEnd')))
 
 
 def mark():

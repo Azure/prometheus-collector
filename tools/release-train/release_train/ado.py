@@ -9,6 +9,7 @@ from .timeline import Timeline
 from .tz import iso, parse_iso
 
 API = "7.1"
+ACTIVE = "inProgress,notStarted,cancelling,postponed"  # every BuildStatus but completed; statusFilter ORs a list
 
 
 class Ado:
@@ -86,6 +87,12 @@ class Ado:
                 return runs, False
             max_time = iso(min(times).replace(microsecond=0) + timedelta(seconds=1))
         return runs, False
+
+    def active_builds(self, definition: int, page: int = 100) -> tuple:
+        """(runs, complete): the runs of `definition` that haven't completed, whenever they were queued, newest first.
+        `complete` is False when a full page came back, so some may be missing."""
+        rows = self.builds(definition, top=page, status=ACTIVE)
+        return rows, len(rows) < page
 
     def builds_for_commit(self, definition: int, sha: str, branch: str = "refs/heads/main", top: int = 50) -> list:
         return [b for b in self.builds(definition, branch=branch, top=top) if b.get("sourceVersion") == sha]

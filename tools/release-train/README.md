@@ -21,7 +21,7 @@ The Azure SRE Agent `ci-prom-release-train` runs two scheduled tasks as its cust
 
 All state lives in GitHub:
 - Issues the train opened (as `agent.githubActor`) and labelled `release-train` hold it as hidden JSON in the issue body. The train ignores state in any other issue, so the label alone, which triage access can add, never gives control of the train:
-  - The **Release train control** issue holds the train-wide state: the stop record, email dedup, approval waits, processed comments, and runs queued outside the train.
+  - The **Release train control** issue holds the train-wide state: the stop record, email dedup, approval waits, processed comments, runs queued outside the train, and the known runs still in progress.
   - Each cycle has a tracking issue holding that cycle's state, including its skill requests.
 - Two refs outside `refs/heads`:
   - `refs/release-train/lease/<epoch>`: the lease, held by the one run that may write.
@@ -31,10 +31,10 @@ A tick:
 
 1. Runs the GitHub preflight, then takes the lease.
 2. Loads the control and tracking issues.
-3. Looks for release-pipeline runs queued outside the train:
-   - A 978 run the train didn't queue pauses the train.
+3. Looks for release-pipeline runs queued outside the train. It reads each pipeline's runs queued since the train went live (at most the last 21 days), and every run still in progress, whenever it was queued:
+   - A 978 run the train didn't queue pauses the train. That includes a run queued before the train went live, if it's still in progress.
    - A 1196 or 1205 run pinned to a cycle's candidate is adopted.
-   - If the scan doesn't finish (a run list or a run's pinned build can't be read, or an adoption fails), no 978, 1196 or 1205 run is queued on that tick.
+   - If the scan doesn't finish (a run list can't be read in full, a run's pinned build can't be read, or an adoption fails), no 978, 1196 or 1205 run is queued on that tick.
 4. Applies `/release` comment commands.
 5. Evaluates the stop state.
 6. If the train is running, it:
@@ -450,3 +450,4 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, mer
 - A cycle that starts right after a release can be `SKIPPED` as a no-op.
 - Issue events are read up to 10 pages per issue.
 - A pause record for a run queued outside the train is pruned after 30 days. After that, it no longer supersedes cycles.
+- The train forgets a run 30 days after it last saw the run in progress, or after the run's cycle closed if that's later. A stage rerun of a forgotten 978 run counts as a run queued outside the train, so it pauses the train.

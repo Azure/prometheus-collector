@@ -49,6 +49,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 - Logs, restarts and probe events use at most the last 48 hours of C.
 - **Avoid window:** restarts, `Unhealthy` events, log lines and data gaps inside `avoidWindowUtc` (UTC, any day) are expected and never cause `warn` or `fail`.
 - **Replacement:** if the candidate was replaced or rolled back, or is replaced or rolled back during the run (the last block checks again), the live checks that didn't fail and `deploy-window` become `skipped`, so the verdict is at best UNVERIFIED.
+- **Gaps:** the image query returns a sample every 5 minutes. If C or the final re-check has no image sample for more than 15 minutes outside the avoid window, a replacement in that stretch could be missed, so `deploy-window` becomes `skipped`. Minutes inside the avoid window don't count.
 
 **Checks**
 
@@ -60,14 +61,14 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `testkube-aks`, `testkube-otel`, `testkube-arc` | 2 | Jobs `Testkube`, `Testkube_OTel`, `Testkube_ARC`, with the `Failed workflows:` and `Successful workflows:` lists of their "Run TestKube workflow" log. `succeededWithIssues` passes only with `All workflows completed successfully.`, and is skipped when that log can't be downloaded. A failure is never downgraded as flaky. |
 | `testkube-summary` | 2 | Job `TestKube_Summary`, matched by YAML name. Optional: anything but `succeeded` is `warn`. |
 | `config-processing-979` | 3 | Run `configTestsRunId` completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, no `metadata.resourceVersion` apply error, and it ran inside the `ci-dev-aks-tests` window. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, outside the window, a task log that can't be downloaded, or a window whose end isn't known (`complete: false`) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
-| `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced or rolled back (including an old image coming back or no candidate image running), or the final re-check returns no image samples or none from the last 15 minutes. |
+| `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced or rolled back (including an old image coming back or no candidate image running), if C or the final re-check has a gap (see Gaps), or if the final re-check returns no image samples or none from the last 15 minutes. |
 | `pod-status` | 6 | At `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 6 | AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
 | `container-logs` | 7 | ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. The signature query keeps at most 3,000 rows: fatal first, then B, then C newest first. If it hits that limit, a fatal or new-in-the-last-hour signature still fails, and otherwise the check is skipped. |
 | `probes` | 7 | Liveness and readiness probe counts in the chart templates are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` probe failures in C and B come from KubeEvents `Count` increases: each update of an event (a new `LastSeen`) adds its increase over the event's previous update, looked up over 28 days; an update with no earlier one adds its full `Count` if the event started in the last 27 days, otherwise 1. Updates and minutes inside the avoid window count toward neither the failures nor the hourly rates. None in C pass; all within 10 minutes after a container start, or an hourly rate no higher than B's, warn; otherwise fail. The check is skipped if the event query hits its 50,000-row limit. |
 | `config-sources` | 8 | Every scrape job at `start − 5m` still exists at `evalAt − 5m`; no `up` series has an unresolved `$`, `NODE_NAME` or `NODE_IP` in `instance`. |
 | `replicaset-config` | 8 | Every non-node job at `tC`, including jobs new since `tB`: no target newly down (every `up` sample 0 for 30 minutes), compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB` (any down target in a new job), fails; the same targets still down warn. Jobs present at both times: no unexplained scrape interval change; target count changes are noted. |
-| `daemonset-config` | 8 | Node jobs (every instance is a node name or IP): the down rule for every node job at `tC`; the interval rule and node coverage kept for jobs present at both times; and `node-configmap`/`windows-node-configmap` labels resolved to real node names and IPs. |
+| `daemonset-config` | 8 | Node jobs (every instance is a node name or IP): the down rule for every node job at `tC`; for jobs present at both times, the interval rule and node coverage, compared within each node class (Linux, Windows) the job's targets were on at `tB`: a job with one target on every node of a class must still have one on every node of that class, and otherwise its target count on that class must not change; and `node-configmap`/`windows-node-configmap` labels resolved to real node names and IPs. |
 | `metrics-ingestion` | 9 | `count(up)`, `count(kube_pod_info)` and `count(scrape_samples_scraped)` are above 0 at `evalAt`. |
 | `grafana-data` | 9 | Each key dashboard metric has series at `evalAt`, and `count(up)` has no gap over 10 minutes outside the avoid window. |
 | `grafana-dashboards` | 10 | Grafana API: the data source points at this AMW, and the panels of the `azure-managed-prometheus` dashboards return data: at least one number, where zero counts and null, NaN and Inf don't (error, throttling and swap panels may be empty). Optional. |
@@ -236,6 +237,8 @@ AV = I.get('avoidWindowUtc') if isinstance(I.get('avoidWindowUtc'), dict) else {
 WV = I.get('configTestsOverride') if isinstance(I.get('configTestsOverride'), dict) and str(I['configTestsOverride'].get('by') or '').strip() else None
 RFIX = (f'The candidate was replaced or rolled back on {CLUSTER}: if it was rolled back, find out why; then comment '
         f'/release retarget with the run id of a later main 440 build, or /release override-validation with the reason')
+GFIX = (f'Find out why {CLUSTER} sent no image samples in the gap; if the candidate stayed deployed, comment /release override-validation '
+        f'with the reason, otherwise /release retarget with the run id of a later main 440 build')
 
 
 def dwin(c): return DW.get(c) if isinstance(DW.get(c), dict) else {}
@@ -258,6 +261,17 @@ def in_avoid(t):
 
 
 def avoid_sample(t): return in_avoid(t) or in_avoid(t - 5 * MIN)
+
+
+def holes(T, a, b):
+    # stretches of [a, b] with no image sample for more than 15 minutes outside the avoid window (a part minute counts as a
+    # whole one); the image query returns one every 5 minutes
+    e = [a] + sorted(t for t in T if a < t < b) + [b]
+    return [(x, y) for x, y in zip(e, e[1:])
+            if y - x > 15 * MIN and sum(1 for k in range(int((y - x).total_seconds() + 59) // 60) if not in_avoid(x + k * MIN)) > 15]
+
+
+def spans(h): return ', '.join(f'{hm(x)}..{hm(y)}' for x, y in h[:3]) + (f' and {len(h) - 3} more' if len(h) > 3 else '')
 
 
 WIN = load('win.json') or {}
@@ -568,6 +582,7 @@ def a_window():
     stale = sorted(x for x in old if span and all(x in pts[t] for t in span))
     ends = [t for t in (rep, at) if t]
     end = max(min(ends), first) if ends else (qe or now())
+    gaps = holes(T, first, end)
     if at and (not rep or at < rep): by = [str((w.get('replacedBy') or {}).get('tag') or 'a later 440 run')]
     last = max(t for t in T if t <= end)
     stale_now = [x for x in stale if x in pts[last]]
@@ -584,7 +599,8 @@ def a_window():
                       'bStart': iso(bs), 'tB': iso(first - 5 * MIN), 'tC': iso(ev - 5 * MIN), 'pFrom': iso(ev - 30 * MIN),
                       'gStart': iso(max(first, ev - dt.timedelta(days=14))), 'bTag': btag, 'bSha': bsha,
                       'replaced': bool(ends), 'replacedAt': iso(end) if ends else '', 'replacedBy': by,
-                      'stale': stale, 'staleNow': stale_now, 'adoFrom': iso(af), 'adoTo': iso(at), 'lastSample': iso(T[-1])})
+                      'stale': stale, 'staleNow': stale_now, 'adoFrom': iso(af), 'adoTo': iso(at), 'gaps': [[iso(x), iso(y)] for x, y in gaps],
+                      'lastSample': iso(T[-1])})
     others = '; '.join(f"{c} {hm(ts(dwin(c).get('from')))}..{hm(ts(dwin(c).get('to'))) if dwin(c).get('to') else 'now'}"
                        + ('' if dwin(c).get('complete', True) else ' (end not confirmed)') for c in DEV[1:])
     d = (f"C {iso(first)}..{iso(end) if ends else 'now'} (evalAt {iso(ev)}); B from {iso(bs)} on {btag or 'no previous tag'}; "
@@ -597,6 +613,9 @@ def a_window():
     if slow: warn.append(f"slow rollout: {', '.join(slow)[:80]} still running 15 minutes after the first candidate sample")
     if stale_now: warn.append(f"pods not updated: {', '.join(stale_now)[:80]} still running")
     if not w.get('complete', True): warn.append('ADO window end not confirmed: not every other 440 run was checked')
+    if gaps:
+        g = f'no image sample for more than 15 minutes outside the avoid window at {spans(gaps)}, so a replacement could be missed'
+        return rec(N, 'skipped', '; '.join([g] + warn + [d]), [ADO_UI + BID], fix=GFIX)
     rec(N, 'warn' if warn else 'pass', '; '.join(warn + [d]), [ADO_UI + BID])
 
 
@@ -923,7 +942,10 @@ def a_config():
     names = {w: {m.get('node') for m, v in q['nd-' + w]} for w in 'bc'}
     ips = {w: {m.get('internal_ip') for m, v in q['nd-' + w]} for w in 'bc'}
     win = {w: {m.get('node') for m, v in q['nd-' + w] if 'windows' in str(m.get('os_image')).lower()} for w in 'bc'}
-    cls = {w: {'linux': len(names[w] - win[w]), 'windows': len(win[w]), 'total': len(names[w])} for w in 'bc'}
+    cls = {w: {'linux': len(names[w] - win[w]), 'windows': len(win[w])} for w in 'bc'}
+    kind = {w: {} for w in 'bc'}
+    for w in 'bc':
+        for m, v in q['nd-' + w]: kind[w][m.get('node')] = kind[w][m.get('internal_ip')] = (m.get('node'), 'windows' if m.get('node') in win[w] else 'linux')
     jobs = {w: {} for w in 'bc'}
     for w in 'bc':
         for m, v in q['up-' + w]: jobs[w].setdefault(m.get('job'), []).append(m)
@@ -955,11 +977,21 @@ def a_config():
         if both: warns.append(f"same targets still down: {', '.join(both)[:150]}")
         ch = [f"{j} {iv['b'][j]:g}->{iv['c'][j]:g}" for j in js if iv['b'].get(j) and iv['c'].get(j) and not 0.75 <= iv['c'][j] / iv['b'][j] <= 1.34]
         if ch: (warns if expl else fails).append(f"samples per 5m changed: {', '.join(ch)[:150]}" + (' (the config diff changes an interval)' if expl else ''))
-        tc = {j: (len(jobs['b'][j]), len(jobs['c'][j])) for j in js}
         if n == NS[1]:
+            tc = {j: (len(jobs['b'][j]), len(jobs['c'][j])) for j in js}
             notes += [f"target counts changed: {', '.join(f'{j} {a}->{b}' for j, (a, b) in tc.items() if a != b)[:150]}"] if any(a != b for a, b in tc.values()) else []
         else:
-            cov = [f'{j} {a}->{b}' for j, (a, b) in tc.items() if b not in ({cls['c'][k] for k in cls['c'] if cls['b'][k] == a} or {a})]
+            cov = []
+            for j in js:
+                # Compared within each node class the job's targets were on at tB, so another class's node count can't stand in.
+                on = {w: [kind[w].get(host(m.get('instance'))) for m in jobs[w][j]] for w in 'bc'}
+                ks = sorted({x[1] for x in on['b'] if x})
+                if not ks and len(on['b']) != len(on['c']): cov.append(f"{j} {len(on['b'])}->{len(on['c'])}")
+                for k in ks:
+                    a, b = ([x[0] for x in on[w] if x and x[1] == k] for w in 'bc')
+                    if len(a) == len(set(a)) == cls['b'][k]:
+                        if not len(b) == len(set(b)) == cls['c'][k]: cov.append(f"{j} {k} {len(a)}->{len(b)} ({len(set(b))} of {cls['c'][k]} nodes)")
+                    elif len(b) != len(a): cov.append(f'{j} {k} {len(a)}->{len(b)}')
             if cov: fails.append(f"node coverage changed: {', '.join(cov)[:150]}")
             for job, keys in (('node-configmap', ('node_name_single_dollar_sign', 'node_name_double_dollar_sign', 'node_ip_single_dollar_sign', 'node_ip_double_dollar_sign', 'instance')), ('windows-node-configmap', ('instance',))):
                 ms = jobs['c'].get(job, [])
@@ -1149,7 +1181,7 @@ source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && chk '<check-name>'
 
 ### 12. Final re-check and verdict
 
-Always run it last, even after failures. It repeats the image query from the end of window C to now: if another build replaced the candidate on ci-dev-aks-mac-eus, an old image came back, or no candidate image is running, `deploy-window` and every live check that didn't fail become `skipped` (old pods still running at the end of window C, which already fail `pod-status`, are allowed only while they keep running); if the query fails, returns no samples, or its newest sample is more than 15 minutes old, `deploy-window` becomes `skipped`. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
+Always run it last, even after failures. It repeats the image query from the end of window C to now: if another build replaced the candidate on ci-dev-aks-mac-eus, an old image came back, or no candidate image is running, `deploy-window` and every live check that didn't fail become `skipped` (old pods still running at the end of window C, which already fail `pod-status`, are allowed only while they keep running); if the query fails, returns no samples, its newest sample is more than 15 minutes old, or it has a gap that block 4 didn't already report (no image sample for more than 15 minutes outside the avoid window since the last sample of window C), `deploy-window` becomes `skipped`. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
@@ -1184,6 +1216,11 @@ def recheck():
             return rec('deploy-window', 'skipped', pre('deploy-window', f"candidate replaced at {REP} by {', '.join(sorted({base(x) for x in new}))[:80] or 'no candidate image'}"), fix=RFIX)
     if max(pts) < now() - 15 * MIN:
         return rec('deploy-window', 'skipped', pre('deploy-window', f'final re-check: the newest image sample, at {iso(max(pts))}, is more than 15 minutes old'), fix=SFIX)
+    # a gap from the last sample of C to the end of C is already in block 4's result
+    h = [x for x in holes(sorted(pts), ts(WIN.get('lastSample')) or END, now()) if [iso(x[0]), iso(x[1])] not in (WIN.get('gaps') or [])]
+    if h:
+        return rec('deploy-window', 'skipped', pre('deploy-window', 'final re-check: no image sample for more than 15 minutes outside the avoid window '
+                                                                    f'at {spans(h)}, so a replacement could be missed'), fix=GFIX)
     print(f'final re-check: {TAG} is still current on {CLUSTER}')
 
 

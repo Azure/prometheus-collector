@@ -35,6 +35,7 @@ FOREIGN_WINDOW = timedelta(days=21)
 FOREIGN_PAGE, FOREIGN_PAGES = 100, 5  # runs per page and pages per pipeline when listing runs queued outside the train
 FOREIGN_RETENTION = timedelta(days=30)
 FOREIGN_NOTE_DAYS = timedelta(days=14)
+ACTIVE_REFRESH = timedelta(days=1)  # how often a known run still in progress has its activeRuns record renewed
 CLOSED_WINDOW = timedelta(days=30)
 COMMENT_OVERLAP = timedelta(minutes=10)
 COMMAND_RETRY = timedelta(days=1)
@@ -1095,17 +1096,22 @@ class Train:
     def scan_foreign(self):
         """Classify release and rollout runs the train doesn't know yet. Runs pinned to an open cycle's candidate are
         adopted; any other release run pauses the train (unless it failed or the train is already stopped); other
-        rollout runs are only noted. Each pipeline's runs since the scan window opened are read a page at a time.
-        `foreign_gaps` lists what couldn't be checked, including a list that didn't reach the start of the window:
-        the cycles queue no release or rollout run on a tick whose scan has gaps or didn't finish."""
+        rollout runs are only noted. Each pipeline's runs since the scan window opened are read a page at a time, and
+        so is every run still in progress, whenever it was queued: one queued before the train went live, or before
+        the window, counts too. `activeRuns` keeps each known run known while it's in progress and for about
+        FOREIGN_RETENTION after it was last seen in progress, even once its record is pruned or its cycle's issue is
+        no longer loaded. `foreign_gaps` lists what couldn't be checked, including a list that didn't reach the start of
+        the window: the cycles queue no release or rollout run on a tick whose scan has gaps or didn't finish."""
         since = _ts(self.gstate.get("since")) or self.now
         start = max(since, self.now - FOREIGN_WINDOW)
         min_time = iso(start)
         pipelines = self.cfg["ado"]["pipelines"]
         foreign = self.gstate.setdefault("foreign", {})
-        known = set(self.extra_runs) | set(foreign)
+        active = self.gstate.setdefault("activeRuns", {})
+        known = set(self.extra_runs) | set(foreign) | set(active)
         for st in self.cycle_states.values():
             known |= state_runs(st, pipelines)
+        saved = frozenset(known)  # runs adopted on this tick join activeRuns once their cycle state is saved
         by_candidate = {}
         for runner in self.runners.values():
             build_id = _int((runner.st.get("candidate") or {}).get("buildId"))
@@ -1121,14 +1127,27 @@ class Train:
             except HttpError as exc:
                 self._error(f"list {label} runs", exc)
                 gaps.append(f"couldn't list the {label} runs")
-                continue
+                runs, complete = [], True
             if not complete:
                 # The runs not read could include a release made by hand: hold queueing, and email if it lasts.
                 gaps.append(f"couldn't list every {label} run queued since {fmt_pt(start)}, "
                             f"only the newest {len(runs)}")
                 self._error(f"list {label} runs", RuntimeError(
                     f"couldn't list every {label} run queued since {min_time}, only the newest {len(runs)}"))
-            for b in sorted(runs, key=lambda x: x.get("queueTime") or ""):
+            try:
+                live, live_complete = self.ado.active_builds(pid, FOREIGN_PAGE)
+            except HttpError as exc:
+                self._error(f"list {label} runs in progress", exc)
+                gaps.append(f"couldn't list the {label} runs in progress")
+                live, live_complete = [], True
+            if not live_complete:
+                gaps.append(f"couldn't list every {label} run in progress, only {len(live)}")
+                self._error(f"list {label} runs in progress", RuntimeError(
+                    f"couldn't list every {label} run in progress, only {len(live)}"))
+            listed = {_int(b.get("id")): b for b in runs}
+            for b in live:
+                listed.setdefault(_int(b.get("id")), b)
+            for b in sorted(listed.values(), key=lambda x: x.get("queueTime") or ""):
                 rid = _int(b.get("id"))
                 key = f"{pid}:{rid}"
                 requester = (b.get("requestedFor") or {}).get("displayName")
@@ -1179,6 +1198,14 @@ class Train:
                 foreign[key] = {"action": action, "version": version, "tag": tag, "at": iso(self.now),
                                 "queuedAt": b.get("queueTime"), "pipelineId": pid, "runId": rid}
                 self.log(f"{label} run {rid} ({tag}) queued outside the train: {action}")
+            for b in live:
+                rid = _int(b.get("id"))
+                key = f"{pid}:{rid}"
+                if not rid or (key not in saved and key not in foreign):
+                    continue
+                seen = _ts((active.get(key) or {}).get("at"))
+                if seen is None or self.now - seen >= ACTIVE_REFRESH:
+                    active[key] = {"at": iso(self.now)}
         self.foreign_gaps = gaps
 
     def _auto_pause(self, label: str, rid: int, tag, b: dict, key: str):
@@ -1452,7 +1479,8 @@ class Train:
     def prune(self):
         if self.notifier is not None:
             self.notifier.prune()
-        for key, retention, attr in (("foreign", FOREIGN_RETENTION, "at"), ("errors", ERROR_RETENTION, "last")):
+        for key, retention, attr in (("foreign", FOREIGN_RETENTION, "at"), ("activeRuns", FOREIGN_RETENTION, "at"),
+                                     ("errors", ERROR_RETENTION, "last")):
             records = self.gstate.get(key) or {}
             for k in [k for k, rec in records.items()
                       if (_ts((rec or {}).get(attr)) or _EPOCH) < self.now - retention]:

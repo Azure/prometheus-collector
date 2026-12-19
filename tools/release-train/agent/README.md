@@ -635,7 +635,9 @@ the control issue, the labels, the lease and the heartbeat.
   permission. If ADO refuses it, the engine emails the prefilled parameters and adopts the run that a person queues.
 - [ ] **6. Phase 2 and the shadow run.** Phase 2 (section 8), then apply with
   `{"taskStatus":"Active","trainMode":"shadow"}` for at least two days.
-  - Each driver thread shows a `tick --dry-run` result, and each worker thread `status: none`.
+  - Each driver thread shows a `tick --dry-run` result, and each worker thread `status: none`. A dry tick with
+    `stopped: true` names, in its log, a 978 run queued outside the train that the first live tick would pause the
+    train for (step 7).
   - Simulate cycle 1 in a portal chat with the runbook's **Dry-run tick at a simulated time**
     ([Manual commands](../../../.github/skills/release-train/SKILL.md#manual-commands)), `--email-to '<test-address>'`,
     at the prep (`2027-01-05T14:05:00+00:00`), the final reminder (`2027-01-07T21:05:00+00:00`), the cutoff
@@ -646,6 +648,9 @@ the control issue, the labels, the lease and the heartbeat.
   - Check the verdicts, the threads, the hook coverage (section 7), and the AAU used per driver, worker and skill run
     (section 2). Set the monthly AAU limit from that.
 - [ ] **7. Live checks**, each with the release owner's OK, in a portal chat with `--email-to '<test-address>'`:
+  - before the first live tick, look for 978 runs in progress that the train didn't queue: that tick pauses the train
+    for each one, whenever it was queued. Cancel the stale ones in ADO. Once the tick has paused the train for the
+    rest, review them and comment `/release resume`: the train doesn't pause again for a run it has already seen;
   - one live tick (the runbook's **Live tick with all email sent only to `<address>`**): the control issue appears
     (pin it), the runbook's **Lease and heartbeat** shows the heartbeat, and the watchdog's `heartbeatUrl` returns it;
   - `/release stop test` on the control issue, a live tick, `/release resume`, a live tick.
@@ -653,6 +658,8 @@ the control issue, the labels, the lease and the heartbeat.
   Merges happen only inside a cycle, so the first real one is in cycle 1: watch it on the tracking issue. The cutoff
   simulation in step 6 lists the merges the engine would make.
 - [ ] **8. Go-live**, before Tue Jan 5, 2027 06:00 PT:
+  - a 978 run queued by hand since the live checks pauses the train on the first tick: review it, then comment
+    `/release resume`;
   - redeploy the Logic Apps without `<test-address>`;
   - apply with `{"taskStatus":"Active","trainMode":"live"}`;
   - after the first live tick, redeploy the Logic Apps with `watchdogState=Enabled`;

@@ -166,7 +166,7 @@ A stop doesn't cancel runs, unless you add `--cancel-pending`. Then the train's 
 
 For a hard stop, where nothing runs at all, comment `/release stop <reason>` first, then pause both scheduled tasks, `release-train-driver` and `release-train-worker`, in the agent portal. Stopping first makes the watchdog email once a day instead of every 6 hours.
 
-A 978 run that the train didn't queue, such as a hotfix, stops the train by itself. 1196 and 1205 runs pinned to the cycle's candidate are followed like the train's own.
+A 978 run that the train didn't queue, such as a hotfix, stops the train by itself, even one queued before the train went live if it's still in progress. 1196 and 1205 runs pinned to the cycle's candidate are followed like the train's own.
 
 Resume with `/release resume`, or by removing the label. After a hard stop, resume both scheduled tasks, then comment `/release resume`.
 

@@ -15,6 +15,7 @@ from release_train import machine, memdsd, releasenotes
 from release_train import state as state_mod
 from release_train.ado import Ado
 from release_train.guard import Guard
+from release_train.net import HttpError
 from release_train.safefly import SafeFly
 from release_train.tz import fmt_pt, iso, parse_iso
 from tests.fakes import NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World
@@ -809,6 +810,122 @@ class ForeignRunTest(unittest.TestCase):
         self.assertEqual(d.tick()["phase"], "ROLLOUT_AKS")
         self.assertEqual(w.control_state()["foreign"][f"1196:{run['id']}"]["action"], "noted")
         self.assertEqual(len(w.ado.runs(1196)), 2)
+
+    def test_a_release_run_queued_before_go_live_and_still_in_progress_pauses_the_train(self):
+        d = Drive(self)
+        w = d.w
+        old = w.ado.add_build(440, number=OLD_TAG, status="completed", queued=utc(2026, 12, 10, 18))
+        done = w.ado.add_build(978, pin=old["id"], status="completed", queued=utc(2026, 12, 11, 17))
+        run = w.ado.add_build(978, pin=old["id"], queued=utc(2026, 12, 14, 1, 8), requested_for="Pat Doe")
+        rid = run["id"]
+        d.go_live()
+        st = w.control_state()
+        self.assertEqual({k: st["stopped"][k] for k in ("source", "by", "reason")},
+                         {"source": "auto", "by": "auto-pause",
+                          "reason": f"Release (978) run {rid} ({OLD_TAG}) was queued outside the train"})
+        self.assertEqual(st["foreign"][f"978:{rid}"]["action"], "paused")
+        self.assertNotIn(f"978:{done['id']}", st["foreign"])
+        self.assertIn(f"978:{rid}", st["activeRuns"])
+        self.assertEqual(w.subjects("STOPPED"), [f"{PREFIX}] STOPPED: release train stopped by auto-pause"])
+
+        d.later(minutes=5)
+        d.comment("/release resume")
+        d.prep()
+        self.assertNotIn("stopped", w.control_state())
+        self.assertEqual(len(w.subjects("STOPPED")), 1)
+
+    def test_a_release_run_queued_before_the_scan_window_and_still_in_progress_pauses_the_train(self):
+        d = Drive(self).go_live()
+        w = d.w
+        d.at(2027, 1, 7, 18, 0)
+        hotfix = w.ado.add_build(440, number="7.6.1-main-01-07-2027-0badc0de", status="completed")
+        run = w.ado.add_build(978, pin=hotfix["id"])
+        d.at(2027, 2, 1, 14, 0)  # no tick for 25 days (say, the agent reached its monthly AAU limit)
+        d.tick()
+        st = w.control_state()
+        self.assertEqual(st["stopped"]["reason"],
+                         f"Release (978) run {run['id']} (7.6.1-main-01-07-2027-0badc0de) was queued outside the train")
+        self.assertEqual(st["foreign"][f"978:{run['id']}"]["action"], "paused")
+
+    def test_no_release_is_queued_while_the_scan_cant_list_every_run_in_progress(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        old = w.ado.add_build(440, number=OLD_TAG, status="completed", queued=utc(2026, 12, 10, 18))
+        for hours in (2, 1):
+            w.ado.add_build(1196, pin=old["id"], queued=w.now - timedelta(hours=hours))
+        d.at(2027, 1, 11, 6, 0)
+        d.new_subjects()
+        with mock.patch.object(machine, "FOREIGN_PAGE", 2):  # a full page of runs in progress may not be all of them
+            self.assertGreaterEqual(w.tick(), 1)
+            d.later(minutes=15)
+            self.assertGreaterEqual(w.tick(), 1)
+        st = d.st()
+        self.assertEqual((st["phase"], w.ado.runs(978)), ("RELEASE_HOLD", []))
+        self.assertIn("queued outside it (couldn't list every AKS extension rollout (1196) run in progress, only 2); "
+                      "it checks again", st["phaseNote"])
+        self.assertEqual(d.new_subjects(),
+                         [f"{PREFIX}] ERROR: conductor error in list AKS extension rollout (1196) runs in progress"])
+
+        real = Ado.active_builds
+
+        def failing(ado, definition, page=100):
+            if int(definition) == 978:
+                raise HttpError(500, "GET", "https://dev.azure.com/github-private/azure/_apis/build/builds", "down")
+            return real(ado, definition, page)
+
+        d.later(minutes=15)
+        with mock.patch.object(Ado, "active_builds", failing):
+            self.assertGreaterEqual(w.tick(), 1)
+        st = d.st()
+        self.assertEqual((st["phase"], w.ado.runs(978)), ("RELEASE_HOLD", []))
+        self.assertIn("queued outside it (couldn't list the Release (978) runs in progress); it checks again",
+                      st["phaseNote"])
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "RELEASE")
+        self.assertEqual(len(w.ado.runs(978)), 1)
+
+    def test_a_run_still_in_progress_doesnt_pause_the_train_again_once_its_record_is_pruned(self):
+        d = Drive(self).go_live().prep()
+        w = d.w
+        d.at(2027, 1, 6, 15, 0)
+        hotfix = w.ado.add_build(440, number="7.6.1-main-01-05-2027-0badc0de", status="completed")
+        key = f"978:{w.ado.add_build(978, pin=hotfix['id'])['id']}"
+        # Records are pruned after 2 hours instead of 30 days; the scan window stays shorter than that.
+        with mock.patch.multiple(machine, FOREIGN_WINDOW=timedelta(hours=1), FOREIGN_RETENTION=timedelta(hours=2),
+                                 ACTIVE_REFRESH=timedelta(minutes=30)):
+            d.later(minutes=15)
+            d.tick()
+            self.assertEqual(w.control_state()["stopped"]["source"], "auto")
+            d.comment("/release resume")
+            for _ in range(7):
+                d.later(minutes=30)
+                d.tick()
+        st = w.control_state()
+        self.assertNotIn("stopped", st)
+        self.assertNotIn(key, st["foreign"])
+        self.assertIn(key, st["activeRuns"])
+        self.assertEqual(len(w.subjects("STOPPED")), 1)
+        self.assertEqual(d.phase(), "PREGATE")
+
+    def test_a_skipped_cycles_run_still_in_progress_stays_known_once_its_issue_is_no_longer_read(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release()
+        w = d.w
+        key = f"978:{d.rel['id']}"
+        d.comment("/release skip", n=w.cycle_issue(CY)["number"])
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "SKIPPED")
+        self.assertEqual(w.cycle_issue(CY)["state"], "closed")
+        # The next cycle's prep, with closed issues read for 2 hours instead of 30 days (the scan window stays
+        # shorter than that): the skipped cycle's issue isn't read, and its 978 run is still waiting for approval.
+        d.at(2027, 1, 19, 14, 0)
+        with mock.patch.multiple(machine, CLOSED_WINDOW=timedelta(hours=2), FOREIGN_WINDOW=timedelta(hours=1)):
+            d.tick()
+        self.assertNotIn(CY, w.last_train.cycle_states)
+        st = w.control_state()
+        self.assertNotIn("stopped", st)
+        self.assertNotIn(key, st["foreign"])
+        self.assertIn(key, st["activeRuns"])
+        self.assertEqual(d.phase(NEXT_CY), "PREGATE")
 
 
 class CycleTest(unittest.TestCase):
