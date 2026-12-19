@@ -44,11 +44,11 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 
 **Time ranges.** Live checks run on `ci-dev-aks-mac-eus` only; the other three clusters are judged by their ADO jobs and windows.
 
-- **C (candidate):** from the first AMW sample of a candidate image (`TAG`, `TAG-win`, `TAG-targetallocator`, `TAG-cfg`) to the earliest of a replacement (another tag appears, or an old tag reappears after the 15-minute rollout grace), a non-null ADO `to`, and now. Checks are evaluated at `evalAt`: the end of C, moved to just before the avoid window when it falls inside it.
+- **C (candidate):** from the first AMW sample of a candidate image (`TAG`, `TAG-win`, `TAG-targetallocator`, `TAG-cfg`) to the earliest of a replacement (another tag appears, an old tag reappears after the 15-minute rollout grace, or no candidate image is running, even if it comes back later), a non-null ADO `to`, and now. Checks are evaluated at `evalAt`: the end of C, moved to just before the avoid window when it falls inside it.
 - **B (baseline):** the same length as C, at most 24 hours, ending where C starts. Its commit is the trailing sha8 of the previous image tag.
 - Logs, restarts and probe events use at most the last 48 hours of C.
 - **Avoid window:** restarts, `Unhealthy` events, log lines and data gaps inside `avoidWindowUtc` (UTC, any day) are expected and never cause `warn` or `fail`.
-- **Replacement:** if the candidate was replaced, or is replaced during the run (the last block checks again), the live checks that didn't fail and `deploy-window` become `skipped`, so the verdict is at best UNVERIFIED.
+- **Replacement:** if the candidate was replaced or rolled back, or is replaced or rolled back during the run (the last block checks again), the live checks that didn't fail and `deploy-window` become `skipped`, so the verdict is at best UNVERIFIED.
 
 **Checks**
 
@@ -60,7 +60,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `testkube-aks`, `testkube-otel`, `testkube-arc` | 2 | Jobs `Testkube`, `Testkube_OTel`, `Testkube_ARC`, with the `Failed workflows:` and `Successful workflows:` lists of their "Run TestKube workflow" log. `succeededWithIssues` passes only with `All workflows completed successfully.`, and is skipped when that log can't be downloaded. A failure is never downgraded as flaky. |
 | `testkube-summary` | 2 | Job `TestKube_Summary`, matched by YAML name. Optional: anything but `succeeded` is `warn`. |
 | `config-processing-979` | 3 | Run `configTestsRunId` completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, no `metadata.resourceVersion` apply error, and it ran inside the `ci-dev-aks-tests` window. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, outside the window, a task log that can't be downloaded, or a window whose end isn't known (`complete: false`) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
-| `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced (including by an old image coming back), or the final re-check returns no image samples or none from the last 15 minutes. |
+| `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced or rolled back (including an old image coming back or no candidate image running), or the final re-check returns no image samples or none from the last 15 minutes. |
 | `pod-status` | 6 | At `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 6 | AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
 | `container-logs` | 7 | ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. |
@@ -215,6 +215,8 @@ CAND = {TAG, TAG + '-win', TAG + '-targetallocator', TAG + '-cfg'} if TAG else s
 DW = I.get('deployWindows') if isinstance(I.get('deployWindows'), dict) else {}
 AV = I.get('avoidWindowUtc') if isinstance(I.get('avoidWindowUtc'), dict) else {}
 WV = I.get('configTestsOverride') if isinstance(I.get('configTestsOverride'), dict) and str(I['configTestsOverride'].get('by') or '').strip() else None
+RFIX = (f'The candidate was replaced or rolled back on {CLUSTER}: if it was rolled back, find out why; then comment '
+        f'/release retarget with the run id of a later main 440 build, or /release override-validation with the reason')
 
 
 def dwin(c): return DW.get(c) if isinstance(DW.get(c), dict) else {}
@@ -539,8 +541,8 @@ def a_window():
         prev = pts[post[i - 1]] if i else pts[first]
         new = sorted(x for x in pts[t] - CAND if x not in old)
         back = sorted(x for x in pts[t] - CAND if x in old and x not in prev and t > grace)
-        if new or back or not any(pts[u] & CAND for u in post[i:]):
-            rep, by = t - 5 * MIN, sorted({base(x) for x in new + back}) or ['no candidate image left']
+        if new or back or not pts[t] & CAND:
+            rep, by = t - 5 * MIN, sorted({base(x) for x in new + back}) or [f"no candidate image ({', '.join(sorted({base(x) for x in pts[t]}))} running)"]
             break
     g0 = next((t for t in T if t >= grace), None)
     span = [t for t in T if pre and g0 and pre[-1] <= t <= g0]
@@ -569,8 +571,7 @@ def a_window():
     d = (f"C {iso(first)}..{iso(end) if ends else 'now'} (evalAt {iso(ev)}); B from {iso(bs)} on {btag or 'no previous tag'}; "
          f"ADO from {iso(af) or 'null'}; other clusters: {others}")
     if ends:
-        return rec(N, 'skipped', f"candidate replaced on {CLUSTER} at {iso(end)} by {', '.join(by)[:80]}; " + d,
-                   fix=f'A newer build replaced the candidate on {CLUSTER}: comment /release retarget with a later main 440 run id, or /release retry')
+        return rec(N, 'skipped', f"candidate replaced on {CLUSTER} at {iso(end)} by {', '.join(by)[:80]}; " + d, fix=RFIX)
     warn = [] if af else ['ADO from is null']
     if af and abs((first - af).total_seconds()) > 900: warn.append(f'first candidate sample {hm(first)} is over 15 minutes from ADO from {hm(af)}')
     slow = [x for x in stale if x not in stale_now]
@@ -1114,14 +1115,13 @@ source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && chk '<check-name>'
 
 ### 12. Final re-check and verdict
 
-Always run it last, even after failures. It repeats the image query from the end of window C to now: if another build replaced the candidate on ci-dev-aks-mac-eus or an old image came back, `deploy-window` and every live check that didn't fail become `skipped` (old pods still running at the end of window C, which already fail `pod-status`, are allowed only while they keep running); if the query fails, returns no samples, or its newest sample is more than 15 minutes old, `deploy-window` becomes `skipped`. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
+Always run it last, even after failures. It repeats the image query from the end of window C to now: if another build replaced the candidate on ci-dev-aks-mac-eus, an old image came back, or no candidate image is running, `deploy-window` and every live check that didn't fail become `skipped` (old pods still running at the end of window C, which already fail `pod-status`, are allowed only while they keep running); if the query fails, returns no samples, or its newest sample is more than 15 minutes old, `deploy-window` becomes `skipped`. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
 test -n "$END" && amw query_range --data-urlencode 'query=max by (image) (kube_pod_container_info{cluster="ci-dev-aks-mac-eus",namespace="kube-system",pod=~"ama-metrics.*",image=~".*/prometheus-collector/images:.*"})' --data-urlencode "start=$END" --data-urlencode "end=$(date -u +%FT%TZ)" --data-urlencode step=300 > c2.json 2> c2.err
 python3 - <<'PY'
 from rt import *
-RFIX = f'A newer build replaced the candidate on {CLUSTER}: comment /release retarget with a later main 440 run id, or /release retry'
 SFIX = f'Check that {CLUSTER} still sends ama-metrics data to the AMW, then comment /release retry'
 REP = WIN.get('replacedAt') if WIN.get('replaced') else ''
 

@@ -40,12 +40,12 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 
 **Time ranges.** Live checks run on `ci-prod-aks-mac-weu`. There is no avoid window: the nightly liveness test doesn't run on ci-prod, so every restart, event, log line and data gap counts.
 
-- **C (candidate):** from `start`, the latest of `deployedAt`, the finish of the 978 task `Deploy to ci-prod-aks-mac-weu` and the first AMW sample of a candidate image (`TAG`, `TAG-win`, `TAG-targetallocator`, `TAG-cfg`), to a replacement (another tag appears, or an old tag reappears after the 15-minute rollout grace) or now. Checks are evaluated at `evalAt`, the end of C.
+- **C (candidate):** from `start`, the latest of `deployedAt`, the finish of the 978 task `Deploy to ci-prod-aks-mac-weu` and the first AMW sample of a candidate image (`TAG`, `TAG-win`, `TAG-targetallocator`, `TAG-cfg`), to a replacement or now. A replacement is a sample where another tag appears, an old tag reappears after the 15-minute rollout grace, or no candidate image is running (rolled back or removed), even if the candidate comes back later. If the candidate was replaced before the later of `deployedAt` and that task's finish (for example, before a re-run of the stage redeployed it) and is running within 15 minutes after that time, C starts at the first candidate sample at or after that time instead, and the replacement check starts again there, so C and the soak restart at the redeploy. Checks are evaluated at `evalAt`, the end of C.
 - **Soak:** ends `soakHours` after `start`. The checks also run before then, but `soak-window` is `skipped` until it ends.
-- **B (baseline):** the same length as C, at most 24 hours, ending at the first candidate sample and starting no earlier than 2026-12-18T20:30Z, when ci-prod began sending ama-metrics logs and Normal events to Log Analytics. Its commit is the trailing sha8 of the previous image tag.
+- **B (baseline):** the same length as C, at most 24 hours, ending at the first candidate sample (the first ever seen, even if C restarted) and starting no earlier than 2026-12-18T20:30Z, when ci-prod began sending ama-metrics logs and Normal events to Log Analytics. Its commit is the trailing sha8 of the previous image tag.
 - Logs, restarts and probe events use at most the last 48 hours of C.
-- **Platform metrics:** baseline `[deployedAt − 2h, deployedAt)` and evaluation from `deployedAt + 10m` to `evalAt` or the soak end, whichever is earlier, in 5-minute points, so the rollout dip doesn't count.
-- **Replacement:** if the candidate was replaced, or is replaced during the run (the last block checks again), `deploy-window`, `soak-window` and the live checks that didn't fail become `skipped`, so the verdict is at best UNVERIFIED.
+- **Platform metrics:** baseline `[deployedAt − 2h, deployedAt)` and evaluation from `deployedAt + 10m` (`start + 10m` if C restarted) to `evalAt` or the soak end, whichever is earlier, in 5-minute points, so the rollout dip doesn't count.
+- **Replacement:** if the candidate was replaced or rolled back without a redeploy that restarts C (see C), or is replaced or rolled back during the run (the last block checks again), `deploy-window`, `soak-window` and the live checks that didn't fail become `skipped`, so the verdict is at best UNVERIFIED.
 
 **Checks**
 
@@ -54,7 +54,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `inputs` | 2 | Every input key is present and well formed: `deployedAt` parses and isn't in the future, `soakHours` is a positive whole number, `configTestsRunId` is a run id or `null`, and `configTestsOverride` is `null` or a waiver naming who gave it, never set together with `configTestsRunId`. |
 | `release-run-978` | 2 | Run `releaseRunId` completed and succeeded, and its `_Azureprometheus-collector` pipeline resource version is `candidateTag`. `failed` or `canceled` fail, naming the failed tasks; `partiallySucceeded` fails when `Check images and ARC chart are pushed to MCR` or `Deploy to ci-prod-aks-mac-weu` failed, and warns otherwise; still running is skipped. |
 | `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the start of that job in the next `main` 440 run. Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, a task log that can't be downloaded, or a period whose start can't be established or whose end isn't confirmed (an unreadable 440 run or run list, or none of the first 10 later `main` 440 runs started that job) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
-| `deploy-window` | 5, 14 | Window C was found. Warn if the first candidate sample is more than 30 minutes from `deployedAt` or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced (including by an old image coming back), or the final re-check returns no image samples or none from the last 15 minutes. |
+| `deploy-window` | 5, 14 | Window C was found. Warn if C restarted after a replacement (see C), if the first candidate sample is more than 30 minutes from `deployedAt` (when C didn't restart), or if the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen, or it was replaced or rolled back without a redeploy that restarts C (including an old image coming back or no candidate image running), or the final re-check returns no image samples or none from the last 15 minutes. |
 | `soak-window` | 5, 14 | Pass when the soak has ended and the final re-check shows the candidate still current, with an image sample from the last 15 minutes; otherwise skipped. |
 | `pod-status` | 7 | Step 1 at `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 7 | Step 2: AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
@@ -236,8 +236,8 @@ D = ts(I.get('deployedAt'))
 SH = I.get('soakHours')
 SOAK_H = int(SH) if isinstance(SH, (int, float)) and not isinstance(SH, bool) and SH > 0 and float(SH).is_integer() else None
 WV = I.get('configTestsOverride') if isinstance(I.get('configTestsOverride'), dict) and str(I['configTestsOverride'].get('by') or '').strip() else None
-RFIX = (f'Another image replaced {TAG} on {CLUSTER}: find out why, redeploy it by re-running the Deploy_to_Prod_Clusters '
-        f'stage of 978 run {RID}, then comment /release retry, or comment /release override-validation with the reason')
+RFIX = (f'{TAG} was replaced or rolled back on {CLUSTER}: find out why and redeploy it by re-running the Deploy_to_Prod_Clusters '
+        f'stage of 978 run {RID} (the soak restarts there), then comment /release retry, or /release override-validation with the reason')
 
 
 def tagof(image): return str(image or '').rsplit(':', 1)[-1]
@@ -590,30 +590,43 @@ def a_window():
     for m, vs in s:
         for t, v in vs: pts.setdefault(t, set()).add(tagof(m.get('image')))
     T = sorted(pts)
-    first = next((t for t in T if pts[t] & CAND), None)
-    if first is None:
+    first0 = next((t for t in T if pts[t] & CAND), None)
+    if first0 is None:
         e, fx = f'candidate {TAG} never observed on {CLUSTER}', f'Check that 978 run {RID} deployed {TAG} to {CLUSTER} (task {DT}), then comment /release retry'
         save('win.json', {'error': e})
         rec(N, 'skipped', f"{e} in AMW ({len(T)} samples since {hm(T[0]) if T else '-'})", fix=fx)
         return rec('soak-window', 'skipped', 'not evaluated: ' + e, fix=fx)
     F = max((ts(x.get('finishTime')) for x in records('t978') or [] if x.get('state') == 'completed' and ts(x.get('finishTime'))
              and str(x.get('type')).lower() in ('task', 'job') and str(x.get('name') or '').startswith(DT)), default=None)
+    A = max((t for t in (D if D and D <= nw else None, F) if t), default=None)
+
+    def scan(s0):
+        # the first sample after s0 where another tag appears, an old tag comes back after the grace, or no candidate image runs
+        old, prev = set().union(*(pts[t] for t in T if t < s0)) - CAND, pts[s0]
+        for t in [u for u in T if u > s0]:
+            new = sorted(x for x in pts[t] - CAND if x not in old)
+            back = sorted(x for x in pts[t] - CAND if x in old and x not in prev and t > s0 + 15 * MIN)
+            if new or back or not pts[t] & CAND:
+                return t - 5 * MIN, sorted({base(x) for x in new + back}) or [f"no candidate image ({', '.join(sorted({base(x) for x in pts[t]}))} running)"]
+            prev = pts[t]
+        return None, []
+
+    first, prior = first0, None
+    rep, by = scan(first0)
+    if rep and A and A > rep:
+        # replaced before the deploy finished, for example before a re-run of the stage redeployed it: C restarts there
+        s0 = next((t for t in T if t >= A and pts[t] & CAND), None)
+        if s0 and s0 <= A + 15 * MIN:
+            prior, first = (rep, by), s0
+            rep, by = scan(s0)
     start = max(t for t in (D if D and D <= nw else None, F, first) if t)
-    pre, post = [t for t in T if t < first], [t for t in T if t > first]
-    old = set().union(*(pts[t] for t in pre)) - CAND
-    grace, rep, by = first + 15 * MIN, None, []
-    for i, t in enumerate(post):
-        prev = pts[post[i - 1]] if i else pts[first]
-        new = sorted(x for x in pts[t] - CAND if x not in old)
-        back = sorted(x for x in pts[t] - CAND if x in old and x not in prev and t > grace)
-        if new or back or not any(pts[u] & CAND for u in post[i:]):
-            rep, by = t - 5 * MIN, sorted({base(x) for x in new + back}) or ['no candidate image left']
-            break
     if rep and rep <= start:
         e = f"candidate replaced on {CLUSTER} at {iso(rep)} by {', '.join(by)[:80]}, before window C would start at {iso(start)}"
         save('win.json', {'error': e, 'replaced': True, 'replacedAt': iso(rep), 'replacedBy': by})
         rec(N, 'skipped', e, fix=RFIX)
         return rec('soak-window', 'skipped', 'not evaluated: ' + e, fix=RFIX)
+    pre, pre0 = [t for t in T if t < first], [t for t in T if t < first0]
+    old, grace = set().union(*(pts[t] for t in pre)) - CAND, first + 15 * MIN
     g0 = next((t for t in T if t >= grace), None)
     span = [t for t in T if pre and g0 and pre[-1] <= t <= g0]
     stale = sorted(x for x in old if span and all(x in pts[t] for t in span))
@@ -621,27 +634,30 @@ def a_window():
     last = max(t for t in T if t <= end)
     stale_now = [x for x in stale if x in pts[last]]
     ev, d0 = end, D if D and D <= nw else start
-    bs = min(max(first - min(max(end - start, 5 * MIN), 24 * 60 * MIN), LOGS_SINCE), first)
-    bases = Counter(base(x) for x in sorted(pts[pre[-1]] - CAND)) if pre else Counter()
+    pe0 = start if prior else d0
+    # B stays before the first candidate sample, even when C restarted
+    bs = min(max(first0 - min(max(end - start, 5 * MIN), 24 * 60 * MIN), LOGS_SINCE), first0)
+    bases = Counter(base(x) for x in sorted(pts[pre0[-1]] - CAND)) if pre0 else Counter()
     btag = bases.most_common(1)[0][0] if bases else ''
     bsha = (re.search(r'-([0-9a-f]{8})$', btag) or [None, ''])[1]
     soak_end = start + dt.timedelta(hours=SOAK_H) if SOAK_H else None
     save('win.json', {'start': iso(start), 'end': iso(end), 'evalAt': iso(ev), 'cpStart': iso(max(start, end - 48 * 60 * MIN)),
-                      'bStart': iso(bs), 'bEnd': iso(first), 'tB': iso(first - 5 * MIN), 'tC': iso(ev - 5 * MIN), 'pFrom': iso(ev - 30 * MIN),
+                      'bStart': iso(bs), 'bEnd': iso(first0), 'tB': iso(first0 - 5 * MIN), 'tC': iso(ev - 5 * MIN), 'pFrom': iso(ev - 30 * MIN),
                       'gStart': iso(max(start, ev - dt.timedelta(days=14))), 'pmFrom': iso(d0 - 120 * MIN), 'pmBase': iso(d0),
-                      'pmEval': iso(d0 + 10 * MIN), 'pmTo': iso(min(ev, soak_end or d0 + dt.timedelta(hours=24))),
-                      'soakEnd': iso(soak_end), 'first': iso(first), 'deployTask': iso(F), 'bTag': btag, 'bSha': bsha,
+                      'pmEval': iso(pe0 + 10 * MIN), 'pmTo': iso(min(ev, soak_end or pe0 + dt.timedelta(hours=24))),
+                      'soakEnd': iso(soak_end), 'first': iso(first), 'firstSeen': iso(first0), 'deployTask': iso(F), 'bTag': btag, 'bSha': bsha,
                       'replaced': bool(rep), 'replacedAt': iso(rep) if rep else '', 'replacedBy': by, 'stale': stale,
-                      'staleNow': stale_now, 'lastSample': iso(T[-1])})
-    d = (f"C {iso(start)}..{iso(end) if rep else 'now'} (evalAt {iso(ev)}); first candidate sample {iso(first)}, deployedAt {iso(D) or 'invalid'}, "
+                      'staleNow': stale_now, 'interruptedAt': iso(prior[0]) if prior else '', 'lastSample': iso(T[-1])})
+    d = (f"C {iso(start)}..{iso(end) if rep else 'now'} (evalAt {iso(ev)}); first candidate sample {iso(first0)}, deployedAt {iso(D) or 'invalid'}, "
          f"{DT} finished {iso(F) or 'unknown'}; soak ends {iso(soak_end) or 'unknown'}; B from {iso(bs)} on {btag or 'no previous tag'}")
     if rep:
         rec(N, 'skipped', f"candidate replaced on {CLUSTER} at {iso(rep)} by {', '.join(by)[:80]}; " + d, fix=RFIX)
         return rec('soak-window', 'skipped', f'candidate replaced at {iso(rep)}, so it did not soak', fix=RFIX)
     warn = []
-    if D and abs((first - D).total_seconds()) > 1800: warn.append(f'first candidate sample {hm(first)} is over 30 minutes from deployedAt {hm(D)}')
+    if prior: warn.append(f"candidate replaced at {hm(prior[0])} by {', '.join(prior[1])[:60]}, current again after the deploy at {hm(A)}: C and the soak restart at {hm(start)}")
+    elif D and abs((first0 - D).total_seconds()) > 1800: warn.append(f'first candidate sample {hm(first0)} is over 30 minutes from deployedAt {hm(D)}')
     slow = [x for x in stale if x not in stale_now]
-    if slow: warn.append(f"slow rollout: {', '.join(slow)[:80]} still running 15 minutes after the first candidate sample")
+    if slow: warn.append(f"slow rollout: {', '.join(slow)[:80]} still running 15 minutes after {'the candidate was current again' if prior else 'the first candidate sample'}")
     if stale_now: warn.append(f"pods not updated: {', '.join(stale_now)[:80]} still running")
     rec(N, 'warn' if warn else 'pass', '; '.join(warn + [d]), [ADO_UI + RID])
     soak(start, soak_end)
@@ -1224,7 +1240,7 @@ source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && chk '<check-name>'
 
 ### 14. Final re-check and verdict
 
-Always run it last, even after failures. It repeats the image query from the end of window C to now: if another image replaced the candidate on ci-prod-aks-mac-weu or an old image came back, `deploy-window`, `soak-window` and every live check that didn't fail become `skipped` (old pods still running at the end of window C, which already fail `pod-status`, are allowed only while they keep running); if the query fails, returns no samples, or its newest sample is more than 15 minutes old, `deploy-window` and a passing `soak-window` become `skipped`; otherwise it evaluates `soak-window` again. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
+Always run it last, even after failures. It repeats the image query from the end of window C to now: if another image replaced the candidate on ci-prod-aks-mac-weu, an old image came back, or no candidate image is running, `deploy-window`, `soak-window` and every live check that didn't fail become `skipped` (old pods still running at the end of window C, which already fail `pod-status`, are allowed only while they keep running); if the query fails, returns no samples, or its newest sample is more than 15 minutes old, `deploy-window` and a passing `soak-window` become `skipped`; otherwise it evaluates `soak-window` again. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1

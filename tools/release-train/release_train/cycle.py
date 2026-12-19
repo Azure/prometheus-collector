@@ -1215,8 +1215,8 @@ class CycleRunner:
     DEV_OPTIONS = [
         "Fix the cause (for example, rerun a failed TestKube job or wait for the cluster to recover), then comment "
         "`/release retry` to validate again.",
-        "If a newer build replaced the candidate on the dev clusters (UNVERIFIED), comment `/release retarget "
-        "<440 runId>` with a later main build, or `/release retry`.",
+        "If the candidate was replaced or rolled back on the dev clusters (UNVERIFIED), comment "
+        "`/release retarget <440 runId>` with a later main build.",
         "To release anyway, comment `/release override-validation <reason>`.",
     ]
     PROD_OPTIONS = [
