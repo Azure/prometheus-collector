@@ -120,7 +120,7 @@ These PRs must be merged, closed or waived before the bump PR opens:
 
 Draft PRs never gate. To waive a PR, remove its `release-gating` label; the train doesn't add it back. While a gating PR is open after the cutoff, the train emails daily.
 
-The train merges its own PRs and the gating PRs that bots opened (Dependabot, and the azure-monitor-assistant app behind the otelcollector upgrade workflow and the SRE Agent's PRs), once a person has approved them and every check is green. Authors merge their own PRs.
+The train merges its own PRs and the gating PRs that bots opened (Dependabot, and the azure-monitor-assistant app behind the otelcollector upgrade workflow and the SRE Agent's PRs), once a person with write access or above has approved them, none has requested changes, and every check is green. Reviews from people without write access don't count. Authors merge their own PRs.
 
 Each PR's author and assignees get one comment per cycle with the cutoff time, on open non-draft PRs to `main`. Gating PRs get a final reminder on Thursday instead. Dependabot PRs have no human owner, so they're only listed in the emails.
 

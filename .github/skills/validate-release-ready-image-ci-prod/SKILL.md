@@ -53,7 +53,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 |---|---|---|
 | `inputs` | 2 | Every input key is present and well formed: `deployedAt` parses and isn't in the future, `soakHours` is a positive whole number, `configTestsRunId` is a run id or `null`, and `configTestsOverride` is `null` or a waiver naming who gave it, never set together with `configTestsRunId`. |
 | `release-run-978` | 2 | Run `releaseRunId` completed and succeeded, and its `_Azureprometheus-collector` pipeline resource version is `candidateTag`. `failed` or `canceled` fail, naming the failed tasks; `partiallySucceeded` fails when `Check images and ARC chart are pushed to MCR` or `Deploy to ci-prod-aks-mac-weu` failed, and warns otherwise; still running is skipped. |
-| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the start of that job in the next `main` 440 run. Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, or a period whose start can't be established or whose end isn't confirmed (an unreadable 440 run or run list, or none of the first 10 later `main` 440 runs started that job) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
+| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the start of that job in the next `main` 440 run. Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, a task log that can't be downloaded, or a period whose start can't be established or whose end isn't confirmed (an unreadable 440 run or run list, or none of the first 10 later `main` 440 runs started that job) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
 | `deploy-window` | 5, 14 | Window C was found. Warn if the first candidate sample is more than 30 minutes from `deployedAt` or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced (including by an old image coming back), or the final re-check returns no image samples or none from the last 15 minutes. |
 | `soak-window` | 5, 14 | Pass when the soak has ended and the final re-check shows the candidate still current, with an image sample from the last 15 minutes; otherwise skipped. |
 | `pod-status` | 7 | Step 1 at `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
@@ -483,7 +483,7 @@ with open(p('id979.txt'), 'w') as o: o.write(pick + '\n' if pick else '')
 PY
 read -r CID < id979.txt && ado "build/builds/$CID?api-version=7.1" > b979.json 2> b979.err
 read -r CID < id979.txt && ado "build/builds/$CID/timeline?api-version=7.1" > t979.json 2> t979.err
-for l in $(jq -r '[.records[] | select(.type == "Task" and ((.name // "") | test("^(Run tests for |Test ConfigTests workflow setup|Test HPA compatibility)")))] | group_by(.name) | map(max_by(.attempt)) | .[].log.id // empty' t979.json 2>/dev/null); do ado "build/builds/$(cat id979.txt)/logs/$l?api-version=7.1" > "log979-$l.txt" 2>/dev/null; done
+for l in $(jq -r '[.records[] | select(.type == "Task" and ((.name // "") | test("^(Run tests for |Test ConfigTests workflow setup|Test HPA compatibility)")))] | group_by(.name) | map(max_by(.attempt)) | .[].log.id // empty' t979.json 2>/dev/null); do ado "build/builds/$(cat id979.txt)/logs/$l?api-version=7.1" > "log979-$l.txt" 2> "log979-$l.err" || { cat "log979-$l.txt" >> "log979-$l.err"; rm -f "log979-$l.txt"; }; done
 python3 - <<'PY'
 from rt import *
 
@@ -523,7 +523,8 @@ def a_979():
     def short(x): return x.replace('Run tests for ', '')[:40]
     failed = sorted(short(k) for k, r in tk.items() if r.get('result') in ('failed', 'succeededWithIssues', 'canceled'))
     other = sorted(short(k) for k, r in tk.items() if r.get('result') not in ('succeeded', 'failed', 'succeededWithIssues', 'canceled'))
-    logs = {k: text(f"log979-{(r.get('log') or {}).get('id')}.txt") for k, r in tk.items()}
+    lid = {k: (r.get('log') or {}).get('id') for k, r in tk.items()}
+    logs = {k: text(f'log979-{i}.txt') for k, i in lid.items()}
     apply = sorted(short(k) for k, s in logs.items()
                    if any('metadata.resourceVersion' in x and re.search(r'(?i)invalid|error', x) for x in s.splitlines()))
     res = b.get('result')
@@ -539,10 +540,11 @@ def a_979():
                    ev, unknown)
     if not s0 or s0 < w0 or (w1 and (not s1 or s1 > w1)):
         return rec(n, 'skipped', f'979 run {rid} ran {hm(s0)}..{hm(s1)}, outside the {period}', ev, late)
-    unread = [short(k) for k, s in logs.items() if not s.strip()]
+    unread = [k for k, s in logs.items() if not s.strip()]
     if unread:
-        return rec(n, 'skipped', f"979 run {rid}: {len(unread)} of {len(tk)} task logs unreadable ({', '.join(unread)[:150]})", ev,
-                   nofix('ado', why('t979')))
+        w = why(f'log979-{lid[unread[0]]}')
+        return rec(n, 'skipped', f"979 run {rid}: {len(unread)} of {len(tk)} task logs unreadable ({', '.join(map(short, unread))[:150]}): {w}", ev,
+                   nofix('ado', w))
     if not c.get('complete', True):
         g = c.get('gap') or 'not every later main 440 run was checked'
         return rec(n, 'skipped', f"979 run {rid} {res} and ran {hm(s0)}..{hm(s1)}, but the end of the {period} isn't confirmed ({g}), "

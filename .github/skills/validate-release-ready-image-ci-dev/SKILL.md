@@ -57,9 +57,9 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `inputs` | 2 | Every input key is present and well formed. |
 | `candidate-build` | 2 | Run `buildRunId`: `buildNumber == candidateTag`, `sourceVersion == buildSha`, `sourceBranch == refs/heads/main`, and its `Build` stage succeeded. |
 | `deploy-ci-dev-aks-mac-eus`, `deploy-ci-dev-aks-tests`, `deploy-ciprom-dev-aks-otlp`, `deploy-ci-dev-arc-wcus` | 2 | Latest attempt of jobs `Deploy_AKS_Chart`, `Deploy_AKS_Chart_Test_Cluster`, `Deploy_AKS_Chart_OTel_Cluster` and `Deploy_Chart_ARC`: `succeeded` pass; `succeededWithIssues` warn, naming the task; `failed` or `canceled` fail; anything else skipped. |
-| `testkube-aks`, `testkube-otel`, `testkube-arc` | 2 | Jobs `Testkube`, `Testkube_OTel`, `Testkube_ARC`, with the `Failed workflows:` and `Successful workflows:` lists of their "Run TestKube workflow" log. `succeededWithIssues` passes only with `All workflows completed successfully.` A failure is never downgraded as flaky. |
+| `testkube-aks`, `testkube-otel`, `testkube-arc` | 2 | Jobs `Testkube`, `Testkube_OTel`, `Testkube_ARC`, with the `Failed workflows:` and `Successful workflows:` lists of their "Run TestKube workflow" log. `succeededWithIssues` passes only with `All workflows completed successfully.`, and is skipped when that log can't be downloaded. A failure is never downgraded as flaky. |
 | `testkube-summary` | 2 | Job `TestKube_Summary`, matched by YAML name. Optional: anything but `succeeded` is `warn`. |
-| `config-processing-979` | 3 | Run `configTestsRunId` completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, no `metadata.resourceVersion` apply error, and it ran inside the `ci-dev-aks-tests` window. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, outside the window, or a window whose end isn't known (`complete: false`) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
+| `config-processing-979` | 3 | Run `configTestsRunId` completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, no `metadata.resourceVersion` apply error, and it ran inside the `ci-dev-aks-tests` window. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, outside the window, a task log that can't be downloaded, or a window whose end isn't known (`complete: false`) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
 | `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced (including by an old image coming back), or the final re-check returns no image samples or none from the last 15 minutes. |
 | `pod-status` | 6 | At `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 6 | AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
@@ -303,9 +303,9 @@ test -s "$RELEASE_TRAIN_WORK_DIR/rt.py" && az login --identity --client-id "$REL
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
 ado "build/builds/$BUILD_ID?api-version=7.1" > b440.json 2> b440.err
 ado "build/builds/$BUILD_ID/timeline?api-version=7.1" > t440.json 2> t440.err
-tasklog "$BUILD_ID" Deploy.Testkube.Testkube 'Run TestKube workflow' t440.json > tk-aks.log 2> tk-aks.err
-tasklog "$BUILD_ID" Deploy.Testkube_OTel.Testkube_OTel 'Run TestKube workflow' t440.json > tk-otel.log 2> tk-otel.err
-tasklog "$BUILD_ID" Deploy.Testkube_ARC.Testkube_ARC 'Run TestKube workflow' t440.json > tk-arc.log 2> tk-arc.err
+tasklog "$BUILD_ID" Deploy.Testkube.Testkube 'Run TestKube workflow' t440.json > tk-aks.log 2> tk-aks.err || { cat tk-aks.log >> tk-aks.err; rm -f tk-aks.log; }
+tasklog "$BUILD_ID" Deploy.Testkube_OTel.Testkube_OTel 'Run TestKube workflow' t440.json > tk-otel.log 2> tk-otel.err || { cat tk-otel.log >> tk-otel.err; rm -f tk-otel.log; }
+tasklog "$BUILD_ID" Deploy.Testkube_ARC.Testkube_ARC 'Run TestKube workflow' t440.json > tk-arc.log 2> tk-arc.err || { cat tk-arc.log >> tk-arc.err; rm -f tk-arc.log; }
 python3 - <<'PY'
 from rt import *
 T = (load('t440.json') or {}).get('records')
@@ -435,7 +435,7 @@ PY
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
 test -n "$CFG_ID" && ado "build/builds/$CFG_ID?api-version=7.1" > b979.json 2> b979.err
 test -n "$CFG_ID" && ado "build/builds/$CFG_ID/timeline?api-version=7.1" > t979.json 2> t979.err
-for l in $(jq -r '[.records[] | select(.type == "Task" and ((.name // "") | test("^(Run tests for |Test ConfigTests workflow setup|Test HPA compatibility)")))] | group_by(.name) | map(max_by(.attempt)) | .[].log.id // empty' t979.json 2>/dev/null); do ado "build/builds/$CFG_ID/logs/$l?api-version=7.1" > "log979-$l.txt" 2>/dev/null; done
+for l in $(jq -r '[.records[] | select(.type == "Task" and ((.name // "") | test("^(Run tests for |Test ConfigTests workflow setup|Test HPA compatibility)")))] | group_by(.name) | map(max_by(.attempt)) | .[].log.id // empty' t979.json 2>/dev/null); do ado "build/builds/$CFG_ID/logs/$l?api-version=7.1" > "log979-$l.txt" 2> "log979-$l.err" || { cat "log979-$l.txt" >> "log979-$l.err"; rm -f "log979-$l.txt"; }; done
 python3 - <<'PY'
 from rt import *
 
@@ -465,7 +465,8 @@ def a_979():
     def short(x): return x.replace('Run tests for ', '')[:40]
     failed = sorted(short(k) for k, r in tk.items() if r.get('result') in ('failed', 'succeededWithIssues', 'canceled'))
     other = sorted(short(k) for k, r in tk.items() if r.get('result') not in ('succeeded', 'failed', 'succeededWithIssues', 'canceled'))
-    logs = {k: text(f"log979-{(r.get('log') or {}).get('id')}.txt") for k, r in tk.items()}
+    lid = {k: (r.get('log') or {}).get('id') for k, r in tk.items()}
+    logs = {k: text(f'log979-{i}.txt') for k, i in lid.items()}
     apply = sorted(short(k) for k, s in logs.items()
                    if any('metadata.resourceVersion' in x and re.search(r'(?i)invalid|error', x) for x in s.splitlines()))
     res = b.get('result')
@@ -484,10 +485,11 @@ def a_979():
         return rec(n, 'skipped', f"979 run {cid} ran {hm(s0)}..{hm(s1)}, but the end of the ci-dev-aks-tests window from {hm(f)} isn't known: "
                                  f"the engine checked only some of the later main 440 runs, so one may have replaced {TAG} before 979 ran", ev,
                    f'Check that no later main 440 run deployed to ci-dev-aks-tests before 979 run {cid} finished; if none did, comment /release override-validation with the reason')
-    unread = [short(k) for k, s in logs.items() if not s.strip()]
+    unread = [k for k, s in logs.items() if not s.strip()]
     if unread:
-        return rec(n, 'skipped', f"979 run {cid}: {len(unread)} of {len(tk)} task logs unreadable ({', '.join(unread)[:150]})", ev,
-                   nofix('ado', why('t979')))
+        w = why(f'log979-{lid[unread[0]]}')
+        return rec(n, 'skipped', f"979 run {cid}: {len(unread)} of {len(tk)} task logs unreadable ({', '.join(map(short, unread))[:150]}): {w}", ev,
+                   nofix('ado', w))
     rec(n, 'pass', f'979 run {cid} succeeded: {len(tk)} scenario and setup tasks passed, no apply errors, ran {hm(s0)}..{hm(s1)} inside the ci-dev-aks-tests window', ev)
 
 

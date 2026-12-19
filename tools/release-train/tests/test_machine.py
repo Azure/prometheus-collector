@@ -1112,6 +1112,25 @@ class MergeTest(unittest.TestCase):
         self.assertEqual((w.gh.pulls[n]["merged"], w.gh.pulls[d.feat]["merged"]), (False, False))
         self.assertEqual(w.gh.called("PUT", r"/merge$"), [])
 
+    def test_only_an_approval_from_someone_with_write_access_lets_the_train_merge(self):
+        d = Drive(self).go_live().prep().cutoff()
+        w = d.w
+        d.new_subjects()
+        w.gh.approve(d.dep, by="mallory")  # read access
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual({p["number"]: p["needs"] for p in st["gating"]["prs"]}, {d.dep: ["approval"]})
+        w.gh.approve(d.dep)  # bob: admin
+        w.gh.fail("GET", r"/collaborators/bob/permission$", 502, times=2)
+        for _ in range(2):
+            d.later(minutes=15)
+            self.assertGreaterEqual(w.tick(), 1)
+        self.assertEqual(w.gh.called("PUT", r"/merge$"), [], "merged although the approver's access couldn't be read")
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] ERROR: conductor error in cycle {CY} GATE"])
+        d.later(minutes=15)
+        d.tick()
+        self.assertTrue(w.gh.pulls[d.dep]["merged"])
+
     def test_a_merge_github_refuses_is_retried_on_the_next_tick(self):
         d = Drive(self).go_live().prep().cutoff().bump()
         w, n = d.w, d.bump_pr

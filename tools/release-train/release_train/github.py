@@ -5,7 +5,7 @@ import base64
 import json
 import urllib.parse
 
-from . import net
+from . import commands, net
 from .guard import Stopped
 
 MAX_PR_FILES = 3000  # GitHub lists at most this many files of a pull request
@@ -236,8 +236,10 @@ class GitHub:
         """What merging a PR depends on. `pull` is a `get_pull` response (the list endpoint has no mergeable fields);
         the review and checks are cached by (number, head sha) for the life of this client, i.e. one tick.
 
-        review: per non-bot reviewer the last APPROVED, CHANGES_REQUESTED or DISMISSED review counts; any
-        CHANGES_REQUESTED wins, else any APPROVED, else REVIEW_REQUIRED.
+        review: per non-bot reviewer the last APPROVED, CHANGES_REQUESTED or DISMISSED review counts, and only from
+        reviewers with write access or above (the rule for /release commands; GitHub counts only their reviews
+        toward required approvals); any CHANGES_REQUESTED wins, else any APPROVED, else REVIEW_REQUIRED. A reviewer
+        GitHub doesn't know (404) has no access; any other error reading a permission raises, so nothing merges.
         checks: FAILURE, PENDING, SUCCESS, or None when no check run or status exists yet.
         """
         pull = pull or self.get_pull(number)
@@ -265,10 +267,12 @@ class GitHub:
             user = review.get("user") or {}
             if not user.get("login") or user.get("type") == "Bot" or review.get("state") not in _DECIDING_REVIEWS:
                 continue
-            last[user["login"].lower()] = review["state"]
-        if "CHANGES_REQUESTED" in last.values():
+            last[user["login"].lower()] = (user["login"], review["state"])
+        states = {state for login, state in last.values()
+                  if state != "DISMISSED" and commands.authorized(self.permission(login))}
+        if "CHANGES_REQUESTED" in states:
             return "CHANGES_REQUESTED"
-        if "APPROVED" in last.values():
+        if "APPROVED" in states:
             return "APPROVED"
         return "REVIEW_REQUIRED"
 

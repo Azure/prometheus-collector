@@ -368,9 +368,10 @@ class FakeGitHub(_Recorder):
         pr = self.pulls[n]
         return pr["head_sha"] if pr["merged"] else self.refs.get(pr["head"], pr["head_sha"])
 
-    def approve(self, n: int, checks: str = "SUCCESS"):
-        """A maintainer approves the PR, and CI on its current head commit ends with `checks`."""
+    def approve(self, n: int, checks: str = "SUCCESS", by: str = "bob"):
+        """`by` (a maintainer unless set) approves the PR, and CI on its current head commit ends with `checks`."""
         self.pulls[n]["review"] = "APPROVED"
+        self.pulls[n]["reviewer"] = by
         self.checks[self.head_sha(n)] = checks
 
     def merge_pr(self, n: int, by: str = "bob") -> str:
@@ -503,8 +504,8 @@ class FakeGitHub(_Recorder):
         state = self.pulls[n]["review"]
         if state not in ("APPROVED", "CHANGES_REQUESTED"):
             return []
-        return [{"id": n * 100 + 1, "user": {"login": "bob", "type": "User"}, "state": state,
-                 "commit_id": self.head_sha(n), "submitted_at": self.items[n]["updated_at"]}]
+        return [{"id": n * 100 + 1, "user": {"login": self.pulls[n].get("reviewer", "bob"), "type": "User"},
+                 "state": state, "commit_id": self.head_sha(n), "submitted_at": self.items[n]["updated_at"]}]
 
     def _check_runs(self, sha: str) -> list:
         state = self.checks.get(sha)

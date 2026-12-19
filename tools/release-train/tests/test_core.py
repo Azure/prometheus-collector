@@ -397,20 +397,30 @@ class GitHubClientTests(unittest.TestCase):
     SHA = "b" * 40
 
     def client(self, routes=None) -> GitHub:
-        """A client whose replies come from `routes` (URL path -> reply)."""
+        """A client whose replies come from `routes` (URL path -> reply, or an exception to raise)."""
         def request(method, url, headers=None, body=None, **_kwargs):
-            return json.loads(json.dumps((routes or {})[urllib.parse.urlsplit(url).path]))
+            reply = (routes or {})[urllib.parse.urlsplit(url).path]
+            if isinstance(reply, Exception):
+                raise reply
+            return json.loads(json.dumps(reply))
 
         return GitHub(None, "Azure", "prometheus-collector", Guard(False, lambda _m: None), lambda _m: None,
                       request=request)
 
-    def status(self, reviews=(), runs=(), combined=None) -> dict:
-        gh = self.client({
+    def status(self, reviews=(), runs=(), combined=None, roles=None) -> dict:
+        """PR 7's status. `roles` maps a reviewer to its role, or to the HTTP status its permission read fails with;
+        everyone else has write access."""
+        routes = {
             f"{self.ROOT}/pulls/7/reviews": list(reviews),
             f"{self.ROOT}/commits/{self.SHA}/check-runs": {"total_count": len(runs), "check_runs": list(runs)},
             f"{self.ROOT}/commits/{self.SHA}/status": combined or {"state": "pending", "total_count": 0},
-        })
-        return gh.pr_status(7, {"state": "open", "head": {"sha": self.SHA}})
+        }
+        for login in {r["user"]["login"] for r in reviews}:
+            path, role = f"{self.ROOT}/collaborators/{login}/permission", (roles or {}).get(login, "write")
+            routes[path] = (net.HttpError(role, "GET", path, "{}") if isinstance(role, int) else
+                            {"permission": {"maintain": "write", "triage": "read"}.get(role, role), "role_name": role,
+                             "user": {"login": login}})
+        return self.client(routes).pr_status(7, {"state": "open", "head": {"sha": self.SHA}})
 
     def test_only_this_repository_is_reachable(self):
         gh = self.client()
@@ -446,6 +456,29 @@ class GitHubClientTests(unittest.TestCase):
                 ([review("alice", "APPROVED"), review("Copilot", "CHANGES_REQUESTED", "Bot")], "APPROVED")):
             with self.subTest(reviews=reviews):
                 self.assertEqual(self.status(reviews=reviews)["review"], want)
+
+    def test_only_reviewers_with_write_access_decide_the_review(self):
+        def review(login, state):
+            return {"user": {"login": login, "type": "User"}, "state": state}
+
+        approve, block = review("alice", "APPROVED"), review("bob", "CHANGES_REQUESTED")
+        for reviews, roles, want in (
+                ([approve], {"alice": "read"}, "REVIEW_REQUIRED"),
+                ([approve], {"alice": "triage"}, "REVIEW_REQUIRED"),
+                ([approve], {"alice": 404}, "REVIEW_REQUIRED"),
+                ([approve], {"alice": "maintain"}, "APPROVED"),
+                ([approve], {"alice": "admin"}, "APPROVED"),
+                ([approve, block], {"bob": "read"}, "APPROVED"),
+                ([approve, block], {"bob": 404}, "APPROVED"),
+                ([approve, block], {"alice": "read"}, "CHANGES_REQUESTED")):
+            with self.subTest(reviews=reviews, roles=roles):
+                self.assertEqual(self.status(reviews=reviews, roles=roles)["review"], want)
+        for roles in ({"alice": 502}, {"bob": 500}):
+            with self.subTest(roles=roles), self.assertRaises(net.HttpError):
+                self.status(reviews=[approve, block], roles=roles)
+        with self.subTest("a dismissed review needs no permission read"):
+            self.assertEqual(self.status(reviews=[review("alice", "DISMISSED")], roles={"alice": 502})["review"],
+                             "REVIEW_REQUIRED")
 
     def test_checks_combine_check_runs_and_commit_statuses(self):
         def run(status, conclusion=None):
