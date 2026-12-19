@@ -1004,6 +1004,9 @@ class FakeAdo(_Recorder):
         floor = parse_iso(params.get("minTime"))
         if floor:
             rows = [b for b in rows if b.get(field) and parse_iso(b[field]) >= floor]
+        ceiling = parse_iso(params.get("maxTime"))  # inclusive, as ADO's is
+        if ceiling:
+            rows = [b for b in rows if b.get(field) and parse_iso(b[field]) <= ceiling]
         rows.sort(key=lambda b: (parse_iso(b.get(field)) or _EPOCH, b["id"]), reverse=order.endswith("Descending"))
         return rows[: int(params.get("$top") or 1000)]
 

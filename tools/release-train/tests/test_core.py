@@ -1,7 +1,9 @@
+import io
 import json
 import os
 import re
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
@@ -390,6 +392,41 @@ class NetTests(unittest.TestCase):
                 moved = follow(target)
                 self.assertFalse(moved.has_header("Authorization"))
                 self.assertEqual(moved.get_header("Accept"), "x")
+
+    def throttled_once(self):
+        """An opener whose first answer is a 429 asking for 30 seconds; later answers are 200 'ok'."""
+        calls, test = [], self
+
+        class Reply(io.BytesIO):
+            status, headers = 200, {}
+
+        class Opener:
+            def open(self, req, timeout=None):
+                calls.append(req.get_method())
+                if len(calls) > 1:
+                    return Reply(b"ok")
+                err = urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {"Retry-After": "30"},
+                                             io.BytesIO(b"slow down"))
+                test.addCleanup(err.close)
+                raise err
+
+        return Opener(), calls
+
+    def test_writes_are_sent_once_even_after_a_429(self):
+        for method, kwargs in (("POST", {}), ("POST", {"retries": 2}), ("PATCH", {})):
+            with self.subTest(method=method, **kwargs):
+                opener, calls = self.throttled_once()
+                slept = []
+                with mock.patch.object(net, "_OPENER", opener), self.assertRaises(net.HttpError) as caught:
+                    net.request(method, "https://example.test/x", body={"a": 1}, sleep=slept.append, **kwargs)
+                self.assertEqual((caught.exception.status, calls, slept), (429, [method], []))
+
+    def test_reads_wait_out_a_429(self):
+        opener, calls = self.throttled_once()
+        slept = []
+        with mock.patch.object(net, "_OPENER", opener):
+            status, _, raw = net.request("GET", "https://example.test/x", sleep=slept.append)
+        self.assertEqual((status, raw, calls, slept), (200, b"ok", ["GET", "GET"], [30.0]))
 
 
 class GitHubClientTests(unittest.TestCase):

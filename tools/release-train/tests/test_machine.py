@@ -11,12 +11,14 @@ import unittest
 from datetime import timedelta
 from unittest import mock
 
-from release_train import memdsd, releasenotes
+from release_train import machine, memdsd, releasenotes
 from release_train import state as state_mod
+from release_train.ado import Ado
+from release_train.guard import Guard
 from release_train.safefly import SafeFly
 from release_train.tz import fmt_pt, iso, parse_iso
 from tests.fakes import NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World
-from tests.test_core import load_cfg, utc
+from tests.test_core import FakeClock, load_cfg, utc
 from tests.test_memdsd import CURRENT, pin_files
 
 CY, NEXT_CY = "2027-01-12", "2027-01-26"
@@ -738,6 +740,57 @@ class ForeignRunTest(unittest.TestCase):
         d.later(minutes=15)
         self.assertEqual(d.tick()["phase"], "RELEASE")
         self.assertEqual(len(w.ado.runs(978)), 1)
+
+    def test_a_release_run_queued_before_a_page_of_newer_runs_still_pauses_the_train(self):
+        d = Drive(self).go_live().prep()
+        w = d.w
+        d.at(2027, 1, 6, 15, 0)
+        hotfix = w.ado.add_build(440, number=HOTFIX_TAG, status="completed", queued=w.now - timedelta(hours=4))
+        run = w.ado.add_build(978, pin=hotfix["id"], queued=w.now - timedelta(hours=3))
+        for i in range(52):  # three pages of 20, and more runs than one 50-run listing reads
+            w.ado.add_build(978, status="completed", result="failed", queued=w.now - timedelta(minutes=120 - i))
+        d.later(minutes=15)
+        with mock.patch.object(machine, "FOREIGN_PAGE", 20):
+            d.tick()
+        st = w.control_state()
+        self.assertEqual(st["stopped"]["source"], "auto")
+        self.assertEqual(st["foreign"][f"978:{run['id']}"]["action"], "paused")
+        self.assertEqual(len([k for k in st["foreign"] if k.startswith("978:")]), 53)
+
+    def test_no_release_is_queued_while_the_scan_cant_list_every_release_run(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        for day in (6, 7, 8):
+            w.ado.add_build(978, status="completed", result="failed", queued=utc(2027, 1, day, 18))
+        d.at(2027, 1, 11, 6, 0)
+        d.new_subjects()
+        with mock.patch.multiple(machine, FOREIGN_PAGE=2, FOREIGN_PAGES=2):
+            self.assertGreaterEqual(w.tick(), 1)
+            d.later(minutes=15)
+            self.assertGreaterEqual(w.tick(), 1)
+        st = d.st()
+        self.assertEqual((st["phase"], len(w.ado.runs(978))), ("RELEASE_HOLD", 3))
+        self.assertIn("not queueing Release (978) yet: the train couldn't check every release and rollout run "
+                      f"queued outside it (couldn't list every Release (978) run queued since {fmt_pt(START)}, "
+                      "only the newest 3)", st["phaseNote"])
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] ERROR: conductor error in list Release (978) runs"])
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "RELEASE")
+        self.assertEqual(len(w.ado.runs(978)), 4)
+
+    def test_listing_runs_pages_back_by_queue_time(self):
+        w = World(START)
+        ado = Ado(w.cfg, "token", Guard(False, w.log, clock=FakeClock()), w.log, request=w.ado.request)
+        t = utc(2027, 1, 6, 18)
+        ids = [w.ado.add_build(978, queued=t + timedelta(seconds=s))["id"] for s in (0, 5, 5, 8, 10)]
+        newest_first = [ids[4], ids[3], ids[2], ids[1], ids[0]]
+        # The two runs at t+5s fall on both sides of the first page's end; the second page reads up to t+6s.
+        runs, complete = ado.builds_since(978, iso(t), page=3, pages=5)
+        self.assertEqual(([b["id"] for b in runs], complete), (newest_first, True))
+        runs, complete = ado.builds_since(978, iso(t), page=3, pages=2)
+        self.assertEqual(([b["id"] for b in runs], complete), (newest_first, False))
+        runs, complete = ado.builds_since(978, iso(t + timedelta(seconds=1)), page=5, pages=1)
+        self.assertEqual(([b["id"] for b in runs], complete), (newest_first[:4], True))
 
     def test_no_rollout_is_queued_while_a_rollout_run_queued_outside_the_train_cant_be_read(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()

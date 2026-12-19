@@ -32,6 +32,7 @@ from .tz import UTC, fmt_pt, iso, parse_iso
 ROLLOUT_SLOTS = ("release", "aksRollout", "arcRollout")
 FORCE_STEPS = ("PREP", "GATE", "RELEASE_HOLD", "SOAK", "CANARY_HOLD")
 FOREIGN_WINDOW = timedelta(days=21)
+FOREIGN_PAGE, FOREIGN_PAGES = 100, 5  # runs per page and pages per pipeline when listing runs queued outside the train
 FOREIGN_RETENTION = timedelta(days=30)
 FOREIGN_NOTE_DAYS = timedelta(days=14)
 CLOSED_WINDOW = timedelta(days=30)
@@ -1094,10 +1095,12 @@ class Train:
     def scan_foreign(self):
         """Classify release and rollout runs the train doesn't know yet. Runs pinned to an open cycle's candidate are
         adopted; any other release run pauses the train (unless it failed or the train is already stopped); other
-        rollout runs are only noted. `foreign_gaps` lists what couldn't be checked: the cycles queue no release or
-        rollout run on a tick whose scan has gaps or didn't finish."""
+        rollout runs are only noted. Each pipeline's runs since the scan window opened are read a page at a time.
+        `foreign_gaps` lists what couldn't be checked, including a list that didn't reach the start of the window:
+        the cycles queue no release or rollout run on a tick whose scan has gaps or didn't finish."""
         since = _ts(self.gstate.get("since")) or self.now
-        min_time = iso(max(since, self.now - FOREIGN_WINDOW))
+        start = max(since, self.now - FOREIGN_WINDOW)
+        min_time = iso(start)
         pipelines = self.cfg["ado"]["pipelines"]
         foreign = self.gstate.setdefault("foreign", {})
         known = set(self.extra_runs) | set(foreign)
@@ -1114,11 +1117,17 @@ class Train:
             pid = self.pid(name)
             label = self.ado.pipeline_name(pid)
             try:
-                runs = self.ado.builds(pid, top=50, min_time=min_time)
+                runs, complete = self.ado.builds_since(pid, min_time, FOREIGN_PAGE, FOREIGN_PAGES)
             except HttpError as exc:
                 self._error(f"list {label} runs", exc)
                 gaps.append(f"couldn't list the {label} runs")
                 continue
+            if not complete:
+                # The runs not read could include a release made by hand: hold queueing, and email if it lasts.
+                gaps.append(f"couldn't list every {label} run queued since {fmt_pt(start)}, "
+                            f"only the newest {len(runs)}")
+                self._error(f"list {label} runs", RuntimeError(
+                    f"couldn't list every {label} run queued since {min_time}, only the newest {len(runs)}"))
             for b in sorted(runs, key=lambda x: x.get("queueTime") or ""):
                 rid = _int(b.get("id"))
                 key = f"{pid}:{rid}"

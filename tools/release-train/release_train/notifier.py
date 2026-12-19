@@ -106,16 +106,17 @@ class Notifier:
 
     def _post(self, payload: dict):
         """POST the email to the Logic App with a bearer token, fetched on the first send and reused; a 401 fetches a
-        new token and retries once."""
+        new token and sends once more. Nothing else is retried: the email then isn't marked as sent, so a later
+        tick sends it again."""
         if not self.url:
             raise RuntimeError("email.logicAppUrl isn't set")
         try:
-            net.request("POST", self.url, self._headers(), body=payload, timeout=RELAY_TIMEOUT, retries=2)
+            net.request("POST", self.url, self._headers(), body=payload, timeout=RELAY_TIMEOUT)
         except net.HttpError as exc:
             if exc.status != 401 or self.token_fn is None:
                 raise
             self.log("email: the Logic App refused the token (HTTP 401); retrying once with a new token")
-            net.request("POST", self.url, self._headers(fresh=True), body=payload, timeout=RELAY_TIMEOUT, retries=2)
+            net.request("POST", self.url, self._headers(fresh=True), body=payload, timeout=RELAY_TIMEOUT)
 
     def due(self, key: str | None, repeat: timedelta | None) -> bool:
         if not key or key not in self.state:

@@ -139,7 +139,7 @@ A new wait is emailed at once. After that, one combined reminder goes out every 
 | `github.py` | GitHub REST only, every call under `/repos/Azure/prometheus-collector/`: Git Data API commits and merges; every mutation goes through the guard |
 | `ado.py` | ADO REST: runs, timelines, pinned queueing, cancel |
 | `azcli.py` | Managed identity login, and Entra tokens through `az account get-access-token` |
-| `net.py` | HTTP with retries |
+| `net.py` | HTTP, with retries for reads |
 | `tz.py` | Time zones: `zoneinfo`, or built-in US Pacific DST rules when tzdata is missing |
 | `config.py` | Loads and validates `config.json` |
 

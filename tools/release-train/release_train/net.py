@@ -1,4 +1,4 @@
-"""Small stdlib HTTP helper with retries."""
+"""Small stdlib HTTP helper; reads are retried."""
 from __future__ import annotations
 
 import json
@@ -46,7 +46,12 @@ class HttpError(Exception):
 
 def request(method: str, url: str, headers: dict | None = None, body=None, timeout: float = 60,
             retries: int | None = None, sleep=time.sleep):
-    """Returns (status, headers, bytes). Raises HttpError for non-2xx responses."""
+    """Returns (status, headers, bytes). Raises HttpError for non-2xx responses.
+
+    Only GET and HEAD are retried: `retries` times (default 3) after a 429, a 5xx or a connection error, waiting as
+    long as Retry-After asks, up to 30 seconds. Any other method is sent once, whatever `retries` says, so every
+    write passes its caller's guard check (stop state and lease) right before it is sent.
+    """
     hdrs = {"User-Agent": USER_AGENT}
     hdrs.update(headers or {})
     data = None
@@ -57,7 +62,7 @@ def request(method: str, url: str, headers: dict | None = None, body=None, timeo
             data = json.dumps(body).encode("utf-8")
             hdrs.setdefault("Content-Type", "application/json")
     idempotent = method.upper() in ("GET", "HEAD")
-    attempts = (3 if idempotent else 1) if retries is None else retries
+    attempts = (3 if retries is None else retries) if idempotent else 0
     delay = 2.0
     for attempt in range(attempts + 1):
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method.upper())
@@ -66,7 +71,7 @@ def request(method: str, url: str, headers: dict | None = None, body=None, timeo
                 return resp.status, dict(resp.headers), resp.read()
         except urllib.error.HTTPError as exc:
             payload = exc.read().decode("utf-8", "replace") if exc.fp else ""
-            retryable = exc.code == 429 or (idempotent and exc.code >= 500)
+            retryable = idempotent and (exc.code == 429 or exc.code >= 500)
             if retryable and attempt < attempts:
                 wait = delay
                 retry_after = exc.headers.get("Retry-After") if exc.headers else None

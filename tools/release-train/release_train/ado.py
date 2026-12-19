@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import urllib.parse
+from datetime import timedelta
 
 from . import net
 from .timeline import Timeline
+from .tz import iso, parse_iso
 
 API = "7.1"
 
@@ -61,10 +63,29 @@ class Ado:
         return self._timelines[key]
 
     def builds(self, definition: int, branch: str | None = None, top: int = 50, min_time: str | None = None,
-               status: str | None = None, order: str = "queueTimeDescending") -> list:
+               status: str | None = None, order: str = "queueTimeDescending", max_time: str | None = None) -> list:
         data = self.get("build/builds", definitions=int(definition), branchName=branch, **{"$top": top},
-                        minTime=min_time, statusFilter=status, queryOrder=order) or {}
+                        minTime=min_time, maxTime=max_time, statusFilter=status, queryOrder=order) or {}
         return data.get("value") or []
+
+    def builds_since(self, definition: int, min_time: str, page: int = 100, pages: int = 5) -> tuple:
+        """(runs, complete): the runs of `definition` queued at or after `min_time`, newest first, read `page` at a
+        time back through queue time. Each page ends at the end of the second of the previous page's oldest run, so
+        runs that share a second aren't missed. `complete` is False when `pages` pages weren't enough, or when a
+        page added no new run (`page` or more runs queued within one second)."""
+        runs, seen, max_time = [], set(), None
+        for _ in range(max(1, pages)):
+            rows = self.builds(definition, top=page, min_time=min_time, max_time=max_time)
+            new = [b for b in rows if b.get("id") not in seen]
+            seen.update(b.get("id") for b in new)
+            runs.extend(new)
+            if len(rows) < page:
+                return runs, True
+            times = [parse_iso(b.get("queueTime")) for b in rows]
+            if not new or None in times:
+                return runs, False
+            max_time = iso(min(times).replace(microsecond=0) + timedelta(seconds=1))
+        return runs, False
 
     def builds_for_commit(self, definition: int, sha: str, branch: str = "refs/heads/main", top: int = 50) -> list:
         return [b for b in self.builds(definition, branch=branch, top=top) if b.get("sourceVersion") == sha]
@@ -84,7 +105,7 @@ class Ado:
             return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), self._headers(), body)
         if not self.guard.permit(desc, needs_result=True, bypass=bypass):
             return None
-        return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), self._headers(), body, retries=0)
+        return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), self._headers(), body)
 
     def cancel(self, build_id: int, desc: str, bypass: bool = False):
         if not self.guard.permit(desc, bypass=bypass):
