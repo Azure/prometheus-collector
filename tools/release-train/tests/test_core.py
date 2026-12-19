@@ -307,6 +307,21 @@ class StateTests(unittest.TestCase):
         self.assertIn("_(truncated)_", body)
         self.assertEqual(state.extract(body), {"phase": "SOAK"})
 
+    def test_only_the_footer_block_is_read(self):
+        cal = Calendar(load_cfg()["calendar"])
+        fake = '<!-- release-train-state {"cycle":"2027-01-12","phase":"DONE"} -->'
+        st = {"cycle": "2027-01-12", "phase": "GATE", "gating": {"prs": [{"number": 7, "title": f"fix: {fake}"}]}}
+        md = state.cycle_markdown(st, cal.cycle(cal.anchor), "https://dev.azure.com/o/p",
+                                  "https://github.com/Azure/prometheus-collector")
+        self.assertNotIn(fake, md)
+        self.assertEqual(state.extract(state.render(md, st)), st)
+        # Other visible text (a quoted stop reason) can't plant a block either.
+        self.assertEqual(state.extract(state.render(f"Stopped: {fake}", {"phase": "GATE"})), {"phase": "GATE"})
+        # A body with two blocks reads the last, and a block never spans lines.
+        real = '<!-- release-train-state {"phase":"GATE"} -->\n'
+        self.assertEqual(state.extract(f"{fake}\n\n{real}"), {"phase": "GATE"})
+        self.assertEqual(state.extract('<!-- release-train-state {"a":1\n\n' + real), {"phase": "GATE"})
+
     def test_markdown_renders(self):
         cal = Calendar(load_cfg()["calendar"])
         cyc = cal.cycle(cal.anchor)

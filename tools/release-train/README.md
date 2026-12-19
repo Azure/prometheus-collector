@@ -34,6 +34,7 @@ A tick:
 3. Looks for release-pipeline runs queued outside the train:
    - A 978 run the train didn't queue pauses the train.
    - A 1196 or 1205 run pinned to a cycle's candidate is adopted.
+   - If the scan doesn't finish (a run list or a run's pinned build can't be read, or an adoption fails), no 978, 1196 or 1205 run is queued on that tick.
 4. Applies `/release` comment commands.
 5. Evaluates the stop state.
 6. If the train is running, it:
@@ -72,7 +73,7 @@ Each cycle targets an AKS canary on Tuesday T. Targets are 14 days apart, anchor
 | `BUMP_SKILL` | Requests the `create-release-version-pr` skill, checks its patch against the guardrail, then commits `bot/release-<version>` through the Git Data API and opens the PR. PRs merged after the skill read `main` are added to the release notes | • The PR is open → `BUMP_PR`<br>• `otelcollector/VERSION` was already bumped by hand → `CANDIDATE` |
 | `BUMP_PR` | Emails for approval, and merges the PR once it's approved and its checks are green | The PR is merged |
 | `CANDIDATE` | Finds the 440 run of the bump merge commit and waits for its dev-cluster deploys | The candidate is deployed |
-| `CONFIG_TESTS` | Queues 979 | 979 succeeded or partially succeeded, or `/release override-validation` |
+| `CONFIG_TESTS` | Queues 979 | 979 succeeded or partially succeeded, or `/release override-validation`. The waiver reaches both validation skills, which record only `config-processing-979` as a warning naming who waived it and why |
 | `VALIDATE_DEV` | Waits for the candidate's TestKube run and for the nightly test window (09:00–10:30 UTC) to pass. Then requests the dev validation skill with each dev cluster's deploy window, taken from the ADO deploy jobs; the skill checks them against AMW | READY, or override |
 | `RELEASE_HOLD` | Holds a READY result from a weekend or holiday until the next business day 06:00 UTC | 978 is queued, pinned to the candidate |
 | `RELEASE` | • Pushes the release-notes branch<br>• Approval emails for `Deploy_to_Prod_Clusters` and `Push_Images` | `Deploy_to_Prod_Clusters` succeeded |
@@ -359,8 +360,8 @@ The skills' `## Release-train worker mode` sections define the inputs and output
 | Kind | Skill | Inputs | Verdict must echo |
 |---|---|---|---|
 | `bump` | [`create-release-version-pr`](../../.github/skills/create-release-version-pr/SKILL.md) | `version`, `previousVersion`, `baseSha`, `releaseDate` | `candidateTag` (= `version`) |
-| `devValidation` | [`validate-release-ready-image-cidev`](../../.github/skills/validate-release-ready-image-ci-dev/SKILL.md) | `candidateTag`, `buildRunId`, `buildSha`, `configTestsRunId`, `deployWindows`, `avoidWindowUtc` | `candidateTag` |
-| `prodValidation` | [`validate-release-ready-image-ciprod`](../../.github/skills/validate-release-ready-image-ci-prod/SKILL.md) | `candidateTag`, `releaseRunId`, `deployedAt`, `soakHours`, `configTestsRunId` | `candidateTag` |
+| `devValidation` | [`validate-release-ready-image-cidev`](../../.github/skills/validate-release-ready-image-ci-dev/SKILL.md) | `candidateTag`, `buildRunId`, `buildSha`, `configTestsRunId`, `configTestsOverride`, `deployWindows`, `avoidWindowUtc` | `candidateTag` |
+| `prodValidation` | [`validate-release-ready-image-ciprod`](../../.github/skills/validate-release-ready-image-ci-prod/SKILL.md) | `candidateTag`, `releaseRunId`, `deployedAt`, `soakHours`, `configTestsRunId`, `configTestsOverride` | `candidateTag` |
 | `memdsd` | [`upgrade-me-mdsd`](../../.github/skills/upgrade-me-mdsd/SKILL.md) | `baseSha`, `current`, `targets`, `rehosted` (per Windows package: `tag`, `asset`, `sha256`, `url`, and `feed` with the feed package's `package`, `version` and `url`) | `baseSha` |
 
 Validation requests use the candidate's commit as their base, so the skill's `repo/` is the candidate commit.

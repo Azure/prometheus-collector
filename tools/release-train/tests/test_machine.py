@@ -146,9 +146,10 @@ class Drive:
         self.test.assertEqual(self.tick().get("phase"), "CANDIDATE")
         return self
 
-    def candidate(self, phase: str | None = "RELEASE_HOLD") -> "Drive":
+    def candidate(self, phase: str | None = "RELEASE_HOLD", config_result: str = "succeeded") -> "Drive":
         """The bump merge's 440 build deploys to the dev clusters; 979 and the dev validation pass (Fri night PT).
-        With phase=None it stops before the tick that reads the dev verdict."""
+        With phase=None it stops before the tick that reads the dev verdict; with config_result="failed" it stops
+        in CONFIG_TESTS once the failed 979 run was read."""
         w = self.w
         self.cand = w.ado.add_build(440, number=self.tag, sha=self.sha, reason="individualCI",
                                     queued=w.now - timedelta(minutes=10))
@@ -170,8 +171,11 @@ class Drive:
         self.later(hours=1)
         w.ado.complete(self.cand["id"])
         self.tick()
-        w.ado.complete(config["id"])
+        w.ado.complete(config["id"], result=config_result)
         self.later(minutes=15)
+        if config_result == "failed":
+            self.test.assertEqual(self.tick().get("phase"), "CONFIG_TESTS")
+            return self
         self.tick()
         self.later(minutes=15)
         self.tick()
@@ -439,6 +443,35 @@ class StopResumeTest(unittest.TestCase):
                 if earlier:
                     self.assertIs(moves[0][3]["force"], False, "the train never force-moves a branch")
 
+    def test_a_stop_label_added_after_a_resume_stops_the_train_in_the_same_tick(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        n = d.control_n()
+        d.comment("/release stop hold the release")
+        d.later(minutes=15)
+        d.tick()
+        d.at(2027, 1, 11, 6, 0)  # the 978 slot
+        d.comment("/release resume")
+        real = w.gh.request
+
+        def request(method, url, *args, **kwargs):
+            out = real(method, url, *args, **kwargs)
+            # bob stops the train again right after the conductor confirms the resume.
+            if method == "POST" and url.endswith(f"/issues/{n}/comments") and "Release train resumed" in str(args):
+                w.gh.human_label(n, STOP_LABEL, login="bob")
+            return out
+
+        w.gh.request = request
+        d.new_subjects()
+        try:
+            d.tick()
+        finally:
+            del w.gh.request
+        self.assertIsNone(w.ado.last(978), "978 was queued after the stop label was added")
+        self.assertEqual(w.control_state()["stopped"]["by"], "@bob")
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] RESUMED: release train resumed by @alice",
+                                            f"{PREFIX}] STOPPED: release train stopped by @bob"])
+
     def test_an_unreadable_stop_state_blocks_every_change_until_it_can_be_read(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
         w = d.w
@@ -598,6 +631,38 @@ class ForeignRunTest(unittest.TestCase):
         d.tick()
         self.assertEqual([b["id"] for b in w.ado.runs(978)], [run["id"]])
 
+    def test_no_release_is_queued_on_a_tick_whose_scan_could_not_list_the_release_runs(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        d.at(2027, 1, 11, 6, 0)
+        w.ado.fail("GET", r"/build/builds$")  # the tick's first build listing is the scan's 978 listing
+        self.assertGreaterEqual(w.tick(), 1)
+        st = d.st()
+        self.assertEqual((st["phase"], w.ado.runs(978)), ("RELEASE_HOLD", []))
+        self.assertIn("not queueing Release (978) yet: the train couldn't check every release and rollout run "
+                      "queued outside it (couldn't list the Release (978) runs)", st["phaseNote"])
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "RELEASE")
+        self.assertEqual(len(w.ado.runs(978)), 1)
+
+    def test_no_rollout_is_queued_while_a_rollout_run_queued_outside_the_train_cant_be_read(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
+        d.images_published().prod_validated()
+        w = d.w
+        old = w.ado.add_build(440, number=OLD_TAG, status="completed", queued=utc(2026, 12, 10, 18))
+        run = w.ado.add_build(1196, pin=old["id"])
+        w.ado.fail("GET", rf"/pipelines/1196/runs/{run['id']}$")
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)  # 17:00 UTC: the prod verdict is READY, but 1196 isn't queued
+        st = d.st()
+        self.assertEqual(st["phase"], "CANARY_HOLD")
+        self.assertIn(f"(couldn't read AKS extension rollout (1196) run {run['id']})", st["phaseNote"])
+        self.assertEqual([b["id"] for b in w.ado.runs(1196)], [run["id"]])
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "ROLLOUT_AKS")
+        self.assertEqual(w.control_state()["foreign"][f"1196:{run['id']}"]["action"], "noted")
+        self.assertEqual(len(w.ado.runs(1196)), 2)
+
 
 class CycleTest(unittest.TestCase):
     def test_full_cycle_from_prep_to_done(self):
@@ -648,6 +713,7 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(start["ci-dev-arc-wcus"] - start["ci-dev-aks-mac-eus"], timedelta(minutes=4))
         self.assertEqual(start["ciprom-dev-aks-otlp"], start["ci-dev-aks-mac-eus"])
         self.assertEqual(dev["avoidWindowUtc"], {"start": "09:00", "end": "10:30"})
+        self.assertEqual((dev["configTestsRunId"], dev["configTestsOverride"]), (w.ado.last(979)["id"], None))
 
         d.release()
         self.assertEqual(pinned_to(w, d.rel["id"]), d.cand["id"])
@@ -703,7 +769,9 @@ class CycleTest(unittest.TestCase):
 
         d.finish_release()
         # The prod skill computes the soak end with bash arithmetic, so soakHours must be a JSON integer.
-        self.assertEqual(json.dumps(dict(w.skills.handled)["prodValidation"]["soakHours"]), "24")
+        prod = dict(w.skills.handled)["prodValidation"]
+        self.assertEqual(json.dumps(prod["soakHours"]), "24")
+        self.assertEqual((prod["configTestsRunId"], prod["configTestsOverride"]), (w.ado.last(979)["id"], None))
         self.assertEqual({k: d.aks["templateParameters"].get(k) for k in ROLLOUT_PARAMS}, ROLLOUT_PARAMS)
         self.assertEqual(pinned_to(w, d.aks["id"]), d.cand["id"])
         d.aks_rollout()
@@ -837,6 +905,25 @@ class CycleTest(unittest.TestCase):
         d.at(2027, 1, 19, 6, 0)
         self.assertEqual(d.tick().get("phase"), "ROLLOUT_AKS")
         self.assertEqual(len(w.ado.runs(1196)), 2)
+
+    def test_a_config_test_waiver_reaches_both_validation_skills(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate(config_result="failed")
+        w = d.w
+        config = w.ado.last(979)
+        d.comment("/release override-validation 979 hit a known flaky scenario", n=w.cycle_issue(CY)["number"])
+        d.later(minutes=15)
+        d.tick()
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.skills.run_pending(), 1)
+        waiver = {"by": "alice", "reason": "979 hit a known flaky scenario", "runId": config["id"]}
+        dev = dict(w.skills.handled)["devValidation"]
+        self.assertEqual((dev["configTestsRunId"], dev["configTestsOverride"]), (None, waiver))
+        d.later(minutes=15)
+        self.assertEqual(d.tick().get("phase"), "RELEASE_HOLD")
+        d.release().prod_deployed().images_published().prod_validated()
+        prod = dict(w.skills.handled)["prodValidation"]
+        self.assertEqual((prod["configTestsRunId"], prod["configTestsOverride"]), (None, waiver))
 
     def test_a_ready_dev_verdict_without_a_required_check_does_not_release(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump()

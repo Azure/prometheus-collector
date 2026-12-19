@@ -411,7 +411,7 @@ ls -l "$OUT"
 |--------|------|-------------|-------------|----------------|
 | `inputs` | 2 | An input or pin problem, the repository isn't at `baseSha`, `baseSha` isn't on `main`, or the worktree or `mm.py` can't be set up | — | — |
 | `pmc-packages` | 3 | A target isn't on PMC for both architectures, or fails the SHA-256 check | The old package is gone from PMC, or a package couldn't be extracted | No Linux target |
-| `dt-needed` | 3 | A new library or symbol version has no provider in the Azure Linux 3.0 base repo, or no Dockerfile line to add it to | A `COPY` source was added, or there was no old package to compare with | A new package wasn't extracted, or no Linux target |
+| `dt-needed` | 3 | A new library or symbol version has no provider in the Azure Linux 3.0 base repo, or no Dockerfile line to add it to | A `COPY` source was added, or there was no old package to compare with | A new package wasn't extracted, a shipped ELF file couldn't be parsed, or no Linux target |
 | `windows-assets` | 4 | The feed package's SHA-256, nuspec id or version doesn't match; a file `setup.ps1` uses is missing; or the release isn't published, lacks the asset, or has another digest | The release isn't marked as a prerelease, its notes lack the SHA-256, or the version on main couldn't be compared | The feed or GitHub couldn't be read, GitHub reports no asset digest, or no Windows target |
 | `embedded-libs` | 5 | A library is downgraded to a version with more CVEs | A newly open CVE, or a downgrade | A CVE source couldn't be read, or nothing was extracted |
 | `release-notes` | 6 | A note changes a flag, config key, mode or launch path ama-metrics uses, in a way that breaks it | ME's or MA's internal notes weren't read, no AMA release covers the new mdsd yet, a `keys.txt` finding, or a possible CPU or memory change | The AMA notes couldn't be read while `mdsd` is a target |
@@ -653,6 +653,7 @@ How to read `dt.txt`:
 - `pass`: no new external library or symbol version, or each new one is already copied or comes from the distroless base. The base provides the dynamic loader, `libssl.so.3` and `libcrypto.so.3`; never copy those (copying OpenSSL would bypass the base image's FIPS setup).
 - `warn` "added COPY": `mm dt` inserted the library's builder path into the final-stage `COPY --from=builder` line for that component in both Dockerfiles: the line with `libcpprest` for ME, and the line with `/usr/sbin/../lib/` for mdsd. `tdnf` installs the RPM's dependencies in the builder stage, so the file exists there. Review the `git diff`, and keep the change.
 - `fail`: nothing in the Azure Linux 3.0 base repository provides the library or symbol version, or the marker line is missing. Don't upgrade that component (see Failure Handling).
+- `skipped` "could not parse": `mm dt` couldn't read that ELF file, so its libraries and symbol versions weren't checked and `dt-needed` is `skipped`. Check the file with `readelf -d`, then run this phase again.
 - The aarch64 pass usually reports libraries the x86_64 pass already added as "already copied".
 
 ## Phase 6: Check the Windows Packages
@@ -1280,7 +1281,7 @@ def cmd_dt(args):
     todo = {lib: [df for df in dockerfiles if not covered(df, lib)] for lib in added if not FROM_BASE.match(lib)}
     caps = [f"{lib}()(64bit)" for lib, missing in todo.items() if missing and lib not in where] + vers
     prov = providers("base", arch, caps) if caps else {}
-    out = [("warn", f"{comp} {arch}: could not parse {e}") for e in errors]
+    out = [("skipped", f"{comp} {arch}: could not parse {e}, so its library needs weren't checked") for e in errors]
     for lib in added:
         who = f"{lib} (needed by {', '.join(new_libs[lib][:3])})"
         if lib not in todo:
@@ -1300,7 +1301,7 @@ def cmd_dt(args):
     for v in (v for v in vers if v not in prov):
         out.append(("fail", f"{comp} {arch}: new symbol version {v} (needed by {', '.join(new_vers[v][:2])}) "
                             "is provided by NOTHING in azurelinux 3.0 base"))
-    if not added and not vers:
+    if not added and not vers and not errors:
         out.append(("pass", f"{comp} {arch}: no new external DT_NEEDED or symbol versions ({len(new_libs)} external libraries)"))
     if old_root == "-":
         out.append(("warn", f"{comp} {arch}: no baseline package, so every external library was treated as new"))

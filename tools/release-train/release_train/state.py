@@ -6,7 +6,9 @@ import re
 
 from .tz import fmt_date, fmt_pt, parse_iso
 
-_STATE_RE = re.compile(r"<!--\s*release-train-state\s+(\{.*?\})\s*-->", re.DOTALL)
+# encode() escapes < and > and json.dumps writes one line, so a real block never spans markup or lines.
+_STATE_RE = re.compile(r"<!--\s*release-train-state\s+(\{[^<>\n]*\})\s*-->")
+_MARKER_RE = re.compile(r"<!--(?=\s*release-train-state)")
 
 PHASES = [
     "PREP", "PREGATE", "GATE", "BUMP_SKILL", "BUMP_PR", "CANDIDATE", "CONFIG_TESTS", "VALIDATE_DEV",
@@ -22,9 +24,12 @@ COMMANDS_HELP = (
 
 
 def extract(body: str | None) -> dict | None:
+    """The state in the body's last block: render() appends the real block after the visible text."""
     if not body:
         return None
-    m = _STATE_RE.search(body)
+    m = None
+    for m in _STATE_RE.finditer(body):
+        pass
     if not m:
         return None
     try:
@@ -44,6 +49,9 @@ def encode(state: dict) -> str:
 
 
 def render(visible: str, state: dict, max_chars: int = 65000) -> str:
+    # Visible text quotes PR titles and stop reasons; break any state marker in it so only the footer parses.
+    visible = _MARKER_RE.sub("&lt;!--", visible)
+
     def build(text, s):
         return f"{text.rstrip()}\n\n<!-- release-train-state {encode(s)} -->\n"
 
@@ -128,7 +136,8 @@ def cycle_markdown(st: dict, cyc, ado_url: str, repo_url: str, extra: list | Non
         for pr in gating["prs"]:
             needs = ", ".join(pr.get("needs") or []) or "ready to merge"
             pr_url = f"{repo_url}/pull/{pr['number']}"
-            lines.append(f"- {_link('#' + str(pr['number']), pr_url)} {pr.get('title', '')[:100]} — {needs}")
+            title = (pr.get("title") or "")[:100].replace("<", "&lt;").replace(">", "&gt;")
+            lines.append(f"- {_link('#' + str(pr['number']), pr_url)} {title} — {needs}")
         lines.append("")
     hist = st.get("history") or []
     if hist:

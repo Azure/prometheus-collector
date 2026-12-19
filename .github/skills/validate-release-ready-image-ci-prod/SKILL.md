@@ -22,7 +22,8 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `releaseRunId` | The 978 run that pushed the candidate and deployed it to the prod CI clusters. Never "the latest" run. |
 | `deployedAt` | When that run's `Deploy_to_Prod_Clusters` stage finished. Data before it never counts for the candidate. |
 | `soakHours` | Soak length in whole hours, counted from the start of window C. |
-| `configTestsRunId` | The 979 run the dev validation used; `null` when there was none, and then block 4 finds the run by correlation. |
+| `configTestsRunId` | The 979 run the dev validation used; `null` when there was none, and then block 4 finds the run by correlation (unless the config tests were waived). |
+| `configTestsOverride` | `null`, or `{by, reason, runId}` when a maintainer waived the config tests with `/release override-validation`: who waived them, why, and the waived 979 run (`null` if none ran). Never set together with `configTestsRunId`. |
 
 - **Output:** only `$RELEASE_TRAIN_OUTPUT_DIR/verdict.json` (`schemaVersion` 1, `skill` `validate-release-ready-image-ciprod`), moved there by the last block. Everything else stays in `$RELEASE_TRAIN_WORK_DIR`: `rt.sh`, `rt.py`, query results, `checks.jsonl`, `report.md`.
 - **Required checks:** the `REQUIRED` list in the last block. Only `grafana-dashboards` is optional.
@@ -50,17 +51,17 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 
 | `name` | Block | Rule |
 |---|---|---|
-| `inputs` | 2 | Every input key is present and well formed: `deployedAt` parses and isn't in the future, `soakHours` is a positive whole number, and `configTestsRunId` is a run id or `null`. |
+| `inputs` | 2 | Every input key is present and well formed: `deployedAt` parses and isn't in the future, `soakHours` is a positive whole number, `configTestsRunId` is a run id or `null`, and `configTestsOverride` is `null` or a waiver naming who gave it, never set together with `configTestsRunId`. |
 | `release-run-978` | 2 | Run `releaseRunId` completed and succeeded, and its `_Azureprometheus-collector` pipeline resource version is `candidateTag`. `failed` or `canceled` fail, naming the failed tasks; `partiallySucceeded` fails when `Check images and ARC chart are pushed to MCR` or `Deploy to ci-prod-aks-mac-weu` failed, and warns otherwise; still running is skipped. |
-| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the start of that job in the next `main` 440 run. Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing or outside that period is skipped. |
-| `deploy-window` | 5, 14 | Window C was found. Warn if the first candidate sample is more than 30 minutes from `deployedAt` or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen, or it was replaced. |
+| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the start of that job in the next `main` 440 run. Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, or a period that can't be established (unreadable 440 runs) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
+| `deploy-window` | 5, 14 | Window C was found. Warn if the first candidate sample is more than 30 minutes from `deployedAt` or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced, or the final re-check returns no image samples. |
 | `soak-window` | 5, 14 | Pass when the soak has ended and the candidate is still current at the end of the run; otherwise skipped. |
 | `pod-status` | 7 | Step 1 at `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 7 | Step 2: AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
 | `container-logs` | 8 | Step 3: ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. |
 | `probes` | 8 | Step 4: liveness and readiness probe counts in the chart templates at the candidate's commit (the tag's trailing sha8) are not lower than at B's commit; `Unhealthy` events in C: none pass, startup-only or at B's rate warn, otherwise fail. |
 | `config-sources` | 9 | Step 5a: every scrape job at `tB` (5 minutes before the first candidate sample) still exists at `tC = evalAt − 5m`; no `up` series has an unresolved `$`, `NODE_NAME` or `NODE_IP` in `instance`. |
-| `replicaset-config` | 9 | Step 5b: non-node jobs: nothing newly down (down at both times warns, such as the reference-app jobs that are down on ci-prod), no unexplained scrape interval change; target count changes are noted. |
+| `replicaset-config` | 9 | Step 5b: non-node jobs: no target newly down, compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB`, fails; the same targets still down warn, such as the reference-app jobs that are down on ci-prod. No unexplained scrape interval change; target count changes are noted. |
 | `daemonset-config` | 9 | Step 5c: node jobs (every instance is a node name or IP, including `custom-kubelet-win` and `custom-cadvisor`): the down and interval rules, and node coverage kept. Env substitution is checked on `node-configmap`/`windows-node-configmap` targets when they exist; ci-prod has none, so the details say there is no evidence for it. |
 | `metrics-ingestion` | 10 | Step 6: `count(up)`, `count(kube_pod_info)` and `count(scrape_samples_scraped)` are above 0 at `evalAt`. |
 | `amw-platform-metrics` | 11 | Step 6b, ARM metrics API (Maximum): fail when `EventsPerMinuteIngested` or `ActiveTimeSeries` averages −15% or worse after the deployment, or `EventsDropped` or `TimeSeriesSamplesDropped` stays above its baseline maximum for 3 or more consecutive points; warn when a volume metric rises more than 15% or a dropped metric exceeds its baseline maximum for 1–2 points; skipped when a volume metric has no points in either range. A dropped metric without points counts as 0. |
@@ -234,6 +235,7 @@ CSHA = TAG.rsplit('-', 1)[-1] if TAG else ''
 D = ts(I.get('deployedAt'))
 SH = I.get('soakHours')
 SOAK_H = int(SH) if isinstance(SH, (int, float)) and not isinstance(SH, bool) and SH > 0 and float(SH).is_integer() else None
+WV = I.get('configTestsOverride') if isinstance(I.get('configTestsOverride'), dict) and str(I['configTestsOverride'].get('by') or '').strip() else None
 RFIX = (f'Another image replaced {TAG} on {CLUSTER}: find out why, redeploy it by re-running the Deploy_to_Prod_Clusters '
         f'stage of 978 run {RID}, then comment /release retry, or comment /release override-validation with the reason')
 
@@ -329,16 +331,17 @@ def failed(res):
 
 
 def a_inputs():
-    cid = I.get('configTestsRunId')
+    cid, wv = I.get('configTestsRunId'), I.get('configTestsOverride')
     bad = [k for k, ok in (
         ('candidateTag', re.fullmatch(r'\d+\.\d+\.\d+-[0-9A-Za-z.-]+', TAG)),
         ('releaseRunId', re.fullmatch(r'\d+', RID)),
         ('deployedAt', D and D <= now() + MIN),
         ('soakHours', SOAK_H),
-        ('configTestsRunId', cid is None or re.fullmatch(r'\d+', str(cid)))) if not ok]
+        ('configTestsRunId', cid is None or re.fullmatch(r'\d+', str(cid))),
+        ('configTestsOverride', 'configTestsOverride' in I and (wv is None or WV) and (cid is None or wv is None))) if not ok]
     if bad: return rec('inputs', 'fail', 'missing or malformed: ' + ', '.join(bad), fix=MAL)
     rec('inputs', 'pass', f"candidate {TAG}, 978 run {RID}, deployed {iso(D)}, soak {SOAK_H}h, "
-                          f"979 run {cid if cid is not None else 'none (found by correlation)'}")
+                          f"979 run {cid if cid is not None else ('none (config tests waived)' if WV else 'none (found by correlation)')}")
 
 
 def a_release():
@@ -458,7 +461,7 @@ python3 - <<'PY'
 from rt import *
 c = load('cfg.json') or {}
 w0, w1 = ts(c.get('w0')), ts(c.get('w1'))
-with open(p('q979.txt'), 'w') as o: o.write(f"{iso(w0)} {iso(w1 or now())}\n" if I.get('configTestsRunId') is None and w0 else '')
+with open(p('q979.txt'), 'w') as o: o.write(f"{iso(w0)} {iso(w1 or now())}\n" if I.get('configTestsRunId') is None and not WV and w0 else '')
 PY
 read -r Q0 Q1 < q979.txt && ado "build/builds?definitions=979&branchName=refs/heads/main&minTime=$Q0&maxTime=$Q1&queryOrder=startTimeDescending&%24top=20&api-version=7.1" > l979.json 2> l979.err
 python3 - <<'PY'
@@ -468,7 +471,7 @@ w0, w1 = ts(c.get('w0')), ts(c.get('w1'))
 pick = ''
 if cid is not None:
     pick = str(cid) if re.fullmatch(r'\d+', str(cid)) else ''
-elif w0 and isinstance(d, dict):
+elif w0 and not WV and isinstance(d, dict):
     v = [b for b in d.get('value') or [] if b.get('status') == 'completed' and ts(b.get('startTime')) and ts(b.get('finishTime'))
          and ts(b['startTime']) >= w0 and ts(b['finishTime']) <= (w1 or now())]
     pick = str(max(v, key=lambda b: ts(b['startTime']))['id']) if v else ''
@@ -483,16 +486,21 @@ from rt import *
 
 def a_979():
     n, cid, c = 'config-processing-979', I.get('configTestsRunId'), load('cfg.json') or {}
+    if cid is None and WV:
+        r = str(WV.get('runId') or '')
+        return rec(n, 'warn', f"not evaluated: @{clean(WV['by'], 40)} waived the config tests with /release override-validation"
+                              + (f' (979 run {r})' if re.fullmatch(r'\d+', r) else '') + f": {clean(WV.get('reason') or 'no reason given', 300)}",
+                   [ADO_UI + r] if re.fullmatch(r'\d+', r) else [])
     w0, w1, rid = ts(c.get('w0')), ts(c.get('w1')), text('id979.txt').strip()
+    e = c.get('error') or 'block 3 did not run'
+    unknown = nofix('ado', e) if 'unreadable' in e else f'Check the config tests for {TAG} by hand, then comment /release override-validation with the reason'
     period = f"ci-dev-aks-tests period {hm(w0)}..{hm(w1) if w1 else 'now'}"
     late = (f'No 979 run tested {TAG} while it was on ci-dev-aks-tests (until {iso(w1)}): comment /release override-validation with the reason'
             if w1 else f'Run the config tests (979) on main while {TAG} is on ci-dev-aks-tests, then comment /release retry')
     if not rid:
         if cid is not None: return rec(n, 'skipped', 'configTestsRunId is malformed', fix=MAL)
-        e = c.get('error') or 'block 3 did not run'
         if not w0:
-            return rec(n, 'skipped', f'no 979 run given and the ci-dev-aks-tests period is unknown: {e}',
-                       fix=nofix('ado', e) if 'unreadable' in e else f'Check the config tests for {TAG} by hand, then comment /release override-validation with the reason')
+            return rec(n, 'skipped', f'no 979 run given and the ci-dev-aks-tests period is unknown: {e}', fix=unknown)
         if not isinstance(load('l979.json'), dict):
             return rec(n, 'skipped', f"the 979 run list is unreadable: {why('l979')}", fix=nofix('ado', why('l979')))
         return rec(n, 'skipped', f'no completed main 979 run started and finished in the {period}', fix=late)
@@ -522,15 +530,17 @@ def a_979():
         return rec(n, 'skipped', f'979 run {rid} {res}; {len(tk)} scenario tasks' + (f"; not run: {', '.join(other)[:200]}" if other else ''), ev,
                    'Run the config tests to completion, then comment /release retry')
     s0, s1 = ts(b.get('startTime')), ts(b.get('finishTime'))
-    if w0 and (not s0 or s0 < w0 or (w1 and (not s1 or s1 > w1))):
+    if not w0:
+        return rec(n, 'skipped', f"979 run {rid} {res}, but the ci-dev-aks-tests period couldn't be established, so it isn't known to have tested {TAG}: {e}",
+                   ev, unknown)
+    if not s0 or s0 < w0 or (w1 and (not s1 or s1 > w1)):
         return rec(n, 'skipped', f'979 run {rid} ran {hm(s0)}..{hm(s1)}, outside the {period}', ev, late)
     unread = [short(k) for k, s in logs.items() if not s.strip()]
     if unread:
         return rec(n, 'skipped', f"979 run {rid}: {len(unread)} of {len(tk)} task logs unreadable ({', '.join(unread)[:150]})", ev,
                    nofix('ado', why('t979')))
-    notes = ['found by correlation' if cid is None else 'given by the engine']
-    notes.append(f'ran {hm(s0)}..{hm(s1)} inside the {period}' if w0 else f"period not checked: {c.get('error') or 'block 3 did not run'}")
-    inc = w0 and not c.get('complete', True)
+    notes = ['found by correlation' if cid is None else 'given by the engine', f'ran {hm(s0)}..{hm(s1)} inside the {period}']
+    inc = not c.get('complete', True)
     if inc: notes.append('not every later 440 run could be read, so the period may have ended earlier')
     rec(n, 'warn' if inc else 'pass', f"979 run {rid} succeeded: {len(tk)} scenario and setup tasks passed, no apply errors; {'; '.join(notes)}", ev)
 
@@ -897,7 +907,10 @@ def a_config():
     for w in 'bc':
         for m, v in q['up-' + w]: jobs[w].setdefault(m.get('job'), []).append(m)
     node = {j for w in 'bc' for j, ms in jobs[w].items() if all(host(m.get('instance')) in names[w] | ips[w] for m in ms)}
-    down = {w: {m.get('job') for m, v in q['dn-' + w]} for w in 'bc'}
+    down = {w: {} for w in 'bc'}
+    for w in 'bc':
+        for m, v in q['dn-' + w]: down[w].setdefault(m.get('job'), set()).add(str(m.get('instance')))
+    upb = {(m.get('job'), str(m.get('instance'))) for m, v in q['up-b']}
     iv = {w: {m.get('job'): v[-1][1] for m, v in q['iv-' + w] if v} for w in 'bc'}
     diff = '\n'.join(x for x in text('cfg-diff.txt').splitlines() if x[:1] in '+-' and not x.startswith(('+++', '---')))
     expl = bool(re.search(r'(?i)interval', diff))
@@ -909,10 +922,14 @@ def a_config():
     for n, sel in ((NS[1], lambda j: j not in node), (NS[2], lambda j: j in node)):
         js = sorted(j for j in set(jobs['b']) & set(jobs['c']) if sel(j))
         fails, warns, notes = [], [], []
-        nd = [j for j in js if j in down['c'] and j not in down['b']]
-        both = [j for j in js if j in down['c'] and j in down['b']]
-        if nd: fails.append(f"newly down: {', '.join(nd)[:150]}")
-        if both: warns.append(f"down at both times: {', '.join(both)[:150]}")
+        nd, both = [], []
+        for j in js:
+            db, dc = down['b'].get(j, set()), down['c'].get(j, set())
+            up = sorted(i for i in dc - db if (j, i) in upb)
+            if up or len(dc) > len(db): nd.append(f"{j} ({', '.join(up) or f'{len(db)}->{len(dc)} targets down'})")
+            elif dc: both.append(f'{j} ({len(dc)})')
+        if nd: fails.append(f"newly down: {'; '.join(nd)[:200]}")
+        if both: warns.append(f"same targets still down: {', '.join(both)[:150]}")
         ch = [f"{j} {iv['b'][j]:g}->{iv['c'][j]:g}" for j in js if iv['b'].get(j) and iv['c'].get(j) and not 0.75 <= iv['c'][j] / iv['b'][j] <= 1.34]
         if ch: (warns if expl else fails).append(f"samples per 5m changed: {', '.join(ch)[:150]}" + (' (the config diff changes an interval)' if expl else ''))
         tc = {j: (len(jobs['b'][j]), len(jobs['c'][j])) for j in js}
@@ -1154,7 +1171,7 @@ source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && chk '<check-name>'
 
 ### 14. Final re-check and verdict
 
-Always run it last, even after failures. It repeats the image query from the end of window C to now: if another image replaced the candidate on ci-prod-aks-mac-weu, `deploy-window`, `soak-window` and every live check that didn't fail become `skipped`; otherwise it evaluates `soak-window` again. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
+Always run it last, even after failures. It repeats the image query from the end of window C to now: if another image replaced the candidate on ci-prod-aks-mac-weu, `deploy-window`, `soak-window` and every live check that didn't fail become `skipped`; if the query fails or returns no samples, `deploy-window` and a passing `soak-window` become `skipped`; otherwise it evaluates `soak-window` again. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
@@ -1172,12 +1189,15 @@ def pre(n, s):
 def recheck():
     global REP
     s = prom('c2')
-    if s is None:
-        w = why('c2')
-        return rec('deploy-window', 'skipped', pre('deploy-window', f'final re-check failed ({w})'), fix=nofix('amw', w))
     pts, keep = {}, set(WIN.get('stale') or [])
-    for m, vs in s:
+    for m, vs in s or []:
         for t, v in vs: pts.setdefault(t, set()).add(tagof(m.get('image')))
+    if not pts:
+        w = why('c2') if s is None else ''
+        d = f'final re-check failed ({w})' if s is None else f"final re-check returned no image samples since {WIN.get('end')}"
+        fix = nofix('amw', w) if s is None else f'Check that {CLUSTER} still sends ama-metrics data to the AMW, then comment /release retry'
+        if got().get('soak-window', {}).get('status') == 'pass': rec('soak-window', 'skipped', pre('soak-window', d), fix=fix)
+        return rec('deploy-window', 'skipped', pre('deploy-window', d), fix=fix)
     for t in sorted(pts):
         new = sorted(pts[t] - CAND - keep)
         if new or not pts[t] & CAND:

@@ -147,6 +147,7 @@ class Train:
         self.errors_this_tick = 0
         self.errors: list = []  # [{"where", "class"}] for the JSON document: locations and classes, never messages
         self.foreign_notes: list = []
+        self.foreign_gaps: list | None = None  # what scan_foreign couldn't check this tick; None until it finishes
         self._snapshot = None
         self._pending_stop: dict | None = None
         self._resume_by: str | None = None
@@ -434,11 +435,16 @@ class Train:
             found.setdefault(int(ci["number"]), ci)
         out = []
         for number in sorted(found):
-            fresh = self.gh.get_issue(number)
-            if fresh.get("state") == "open" and stop_label in _label_names(fresh):
+            fresh = self._still_labelled(number, stop_label)
+            if fresh:
                 out.append(fresh)
         self._labelled = out
         return out
+
+    def _still_labelled(self, number: int, stop_label: str) -> dict | None:
+        """The issue re-read when it's open and still carries the stop label (label listings can lag), else None."""
+        fresh = self.gh.get_issue(number)
+        return fresh if fresh.get("state") == "open" and stop_label in _label_names(fresh) else None
 
     def _label_actor(self, number, event: str, bot: str | None = None) -> str | None:
         """`@login` of whoever last added (event="labeled") or removed ("unlabeled") the stop label on an issue;
@@ -779,10 +785,12 @@ class Train:
         Raises StopUnknown when the stop label or commands can't be read: an unreadable stop never permits a write."""
         try:
             stop_label = self.labels["stopped"]
-            if self._label_override is not False:
-                hits = self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1)
-                if hits:
-                    return f"the `{stop_label}` label is on #{hits[0]['number']}"
+            hits = self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1)
+            if self._label_override is False:
+                # `/release resume` removed the label this tick and the listing can lag: trust only a fresh read.
+                hits = [h for h in hits if self._still_labelled(int(h["number"]), stop_label)]
+            if hits:
+                return f"the `{stop_label}` label is on #{hits[0]['number']}"
             processed, latest = self._processed(), None
             for comment in self.gh.comments_since(self._comment_cursor or self._cursor_base()):
                 cmd = self._command_from(comment, processed)
@@ -1038,7 +1046,8 @@ class Train:
     def scan_foreign(self):
         """Classify release and rollout runs the train doesn't know yet. Runs pinned to an open cycle's candidate are
         adopted; any other release run pauses the train (unless it failed or the train is already stopped); other
-        rollout runs are only noted."""
+        rollout runs are only noted. `foreign_gaps` lists what couldn't be checked: the cycles queue no release or
+        rollout run on a tick whose scan has gaps or didn't finish."""
         since = _ts(self.gstate.get("since")) or self.now
         min_time = iso(max(since, self.now - FOREIGN_WINDOW))
         pipelines = self.cfg["ado"]["pipelines"]
@@ -1052,6 +1061,7 @@ class Train:
             if build_id:
                 by_candidate[build_id] = runner
         release_pid = self.pid("release")
+        gaps = []
         for name in ROLLOUT_SLOTS:
             pid = self.pid(name)
             label = self.ado.pipeline_name(pid)
@@ -1059,6 +1069,7 @@ class Train:
                 runs = self.ado.builds(pid, top=50, min_time=min_time)
             except HttpError as exc:
                 self._error(f"list {label} runs", exc)
+                gaps.append(f"couldn't list the {label} runs")
                 continue
             for b in sorted(runs, key=lambda x: x.get("queueTime") or ""):
                 rid = _int(b.get("id"))
@@ -1072,6 +1083,7 @@ class Train:
                     pinned, tag = self.ado.pinned(pid, rid)
                 except HttpError as exc:
                     self._error(f"read {label} run {rid}", exc)
+                    gaps.append(f"couldn't read {label} run {rid}")
                     continue
                 known.add(key)
                 runner = by_candidate.get(pinned) if pinned else None
@@ -1080,6 +1092,7 @@ class Train:
                         runner.adopt(pid, rid, b.get("queueTime"))
                     except HttpError as exc:
                         self._error(f"adopt {label} run {rid}", exc)
+                        gaps.append(f"couldn't adopt {label} run {rid}")
                         continue
                     try:
                         self.checkpoint(runner)
@@ -1109,6 +1122,7 @@ class Train:
                 foreign[key] = {"action": action, "version": version, "tag": tag, "at": iso(self.now),
                                 "queuedAt": b.get("queueTime"), "pipelineId": pid, "runId": rid}
                 self.log(f"{label} run {rid} ({tag}) queued outside the train: {action}")
+        self.foreign_gaps = gaps
 
     def _auto_pause(self, label: str, rid: int, tag, b: dict, key: str):
         """A release run the train didn't queue: stop the train so it can't race a release made by hand."""
@@ -1468,6 +1482,8 @@ class Train:
                     break
         if self._stopped_mid_tick and not self.halted:
             self._labelled = None
+            if self._label_override is False:  # a resume earlier in this tick no longer outranks a label added since
+                self._label_override = None
             self._step("commands", self.process_commands)
             self._step("stop state", self.evaluate_stop)
         rec = self.gstate.get("stopped")

@@ -1249,6 +1249,16 @@ class CycleRunner:
                           "To continue without them, comment `/release override-validation <reason>`."])
         return self.note(f"{name} run {ct['runId']} {b.get('result')}; see the email for the options")
 
+    def config_tests_inputs(self) -> dict:
+        """The skills' 979 inputs: the run to evaluate or, once `/release override-validation` waived the config
+        tests, who waived them and why. The skills then record config-processing-979 as a warning."""
+        ct = self.st.get("configTests") or {}
+        o = ct.get("override")
+        if o:
+            return {"configTestsRunId": None,
+                    "configTestsOverride": {"by": o.get("by"), "reason": o.get("reason"), "runId": ct.get("runId")}}
+        return {"configTestsRunId": ct.get("runId"), "configTestsOverride": None}
+
     def h_validate_dev(self) -> bool:
         dv = self.st.setdefault("devValidation", {})
         cand = self.st["candidate"]
@@ -1265,7 +1275,7 @@ class CycleRunner:
 
         def inputs():
             return {"candidateTag": cand["tag"], "buildRunId": cand["buildId"], "buildSha": cand["sha"],
-                    "configTestsRunId": (self.st.get("configTests") or {}).get("runId"),
+                    **self.config_tests_inputs(),
                     "deployWindows": self.deploy_windows(), "avoidWindowUtc": self.nightly_window()}
         if self._run_validation(dv, "devValidation", "dev validation", inputs, self.DEV_OPTIONS):
             return self.goto("RELEASE_HOLD", "dev validation READY")
@@ -1357,6 +1367,9 @@ class CycleRunner:
             return self.note(f"the release pipeline is queued at {fmt_pt(at)}")
         cand, pid = self.st["candidate"], self.pid("release")
         name = self.ado.pipeline_name(pid)
+        hold = self.foreign_hold()
+        if hold:
+            return self.note(f"not queueing {name} yet: {hold}")
         run = self.ado.queue(pid, f"queue {name} pinned to build {cand['buildId']} ({cand['tag']})",
                              pin_run=cand["buildId"])
         if not run:
@@ -1421,17 +1434,29 @@ class CycleRunner:
 
         def inputs():
             return {"candidateTag": cand["tag"], "releaseRunId": rel["runId"], "deployedAt": rel["prodDeployedAt"],
-                    "soakHours": self.cal.soak_hours,
-                    "configTestsRunId": (self.st.get("configTests") or {}).get("runId")}
+                    "soakHours": self.cal.soak_hours, **self.config_tests_inputs()}
         if self._run_validation(pv, "prodValidation", "prod validation", inputs, self.PROD_OPTIONS):
             self.st["canaryReadyAt"] = iso(self.now)
             return self.goto("CANARY_HOLD", "prod validation READY; canary-ready")
         return False
 
     # --- CANARY_HOLD, ROLLOUT_AKS, ROLLOUT_ARC --------------------------------------------
+    def foreign_hold(self) -> str | None:
+        """Why no release or rollout run may be queued this tick, else None: the train couldn't check every run
+        queued outside it, and one of them may be a release made by hand."""
+        gaps = self.train.foreign_gaps
+        if gaps == []:
+            return None
+        return ("the train couldn't check every release and rollout run queued outside it ("
+                + ("; ".join(gaps) if gaps else "the check didn't finish") + "); it checks again on the next tick")
+
     def _queue_rollout(self, slot_name: str, pipeline: str) -> dict | None:
         cand, pid = self.st["candidate"], self.pid(pipeline)
         name = self.ado.pipeline_name(pid)
+        hold = self.foreign_hold()
+        if hold:
+            self.note(f"not queueing {name} yet: {hold}")
+            return None
         old = self.st.get(slot_name) or {}
         run = self.ado.queue(pid, f"queue {name} pinned to build {cand['buildId']} ({cand['tag']})",
                              pin_run=cand["buildId"], params=dict(self.cfg["ado"].get("rolloutParameters") or {}))
