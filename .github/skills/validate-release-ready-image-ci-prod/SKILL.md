@@ -54,12 +54,12 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `inputs` | 2 | Every input key is present and well formed: `deployedAt` parses and isn't in the future, `soakHours` is a positive whole number, `configTestsRunId` is a run id or `null`, and `configTestsOverride` is `null` or a waiver naming who gave it, never set together with `configTestsRunId`. |
 | `release-run-978` | 2 | Run `releaseRunId` completed and succeeded, and its `_Azureprometheus-collector` pipeline resource version is `candidateTag`. `failed` or `canceled` fail, naming the failed tasks; `partiallySucceeded` fails when `Check images and ARC chart are pushed to MCR` or `Deploy to ci-prod-aks-mac-weu` failed, and warns otherwise; still running is skipped. |
 | `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the start of that job in the next `main` 440 run. Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, or a period whose start can't be established or whose end isn't confirmed (an unreadable 440 run or run list, or none of the first 10 later `main` 440 runs started that job) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
-| `deploy-window` | 5, 14 | Window C was found. Warn if the first candidate sample is more than 30 minutes from `deployedAt` or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced, or the final re-check returns no image samples. |
-| `soak-window` | 5, 14 | Pass when the soak has ended and the candidate is still current at the end of the run; otherwise skipped. |
+| `deploy-window` | 5, 14 | Window C was found. Warn if the first candidate sample is more than 30 minutes from `deployedAt` or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced (including by an old image coming back), or the final re-check returns no image samples or none from the last 15 minutes. |
+| `soak-window` | 5, 14 | Pass when the soak has ended and the final re-check shows the candidate still current, with an image sample from the last 15 minutes; otherwise skipped. |
 | `pod-status` | 7 | Step 1 at `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 7 | Step 2: AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
 | `container-logs` | 8 | Step 3: ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. |
-| `probes` | 8 | Step 4: liveness and readiness probe counts in the chart templates at the candidate's commit (the tag's trailing sha8) are not lower than at B's commit; `Unhealthy` events in C: none pass, startup-only or at B's rate warn, otherwise fail. |
+| `probes` | 8 | Step 4: liveness and readiness probe counts in the chart templates at the candidate's commit (the tag's trailing sha8) are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` events in C: none pass, startup-only or at B's rate warn, otherwise fail. |
 | `config-sources` | 9 | Step 5a: every scrape job at `tB` (5 minutes before the first candidate sample) still exists at `tC = evalAt − 5m`; no `up` series has an unresolved `$`, `NODE_NAME` or `NODE_IP` in `instance`. |
 | `replicaset-config` | 9 | Step 5b: non-node jobs: no target newly down, compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB`, fails; the same targets still down warn, such as the reference-app jobs that are down on ci-prod. No unexplained scrape interval change; target count changes are noted. |
 | `daemonset-config` | 9 | Step 5c: node jobs (every instance is a node name or IP, including `custom-kubelet-win` and `custom-cadvisor`): the down and interval rules, and node coverage kept. Env substitution is checked on `node-configmap`/`windows-node-configmap` targets when they exist; ci-prod has none, so the details say there is no evidence for it. |
@@ -848,6 +848,7 @@ def a_probes():
         cc = (len(re.findall(r'(?m)^\s*livenessProbe:', c)), len(re.findall(r'(?m)^\s*readinessProbe:', c)))
         bb = (len(re.findall(r'(?m)^\s*livenessProbe:', b)), len(re.findall(r'(?m)^\s*readinessProbe:', b))) if b.strip() else ref
         if not c.strip(): miss.append(f'{f}.yaml unreadable at {CSHA or "an unknown commit"}')
+        elif BSHA and not b.strip(): miss.append(f'{f}.yaml unreadable at B {BSHA}')
         elif cc[0] < bb[0] or cc[1] < bb[1]: issues.append(f'{f}.yaml has {cc[0]} liveness/{cc[1]} readiness probes, {"B" if b.strip() else "reference"} has {bb[0]}/{bb[1]}')
         cnt.append(f'{f.replace("ama-metrics-", "")} {cc[0]}/{cc[1]}')
     ev = rows('ev')
@@ -855,7 +856,7 @@ def a_probes():
     un = [x for x in ev or [] if x.get('Reason') == 'Unhealthy' and ts(x.get('LastSeen'))]
     c = [x for x in un if CP <= ts(x.get('LastSeen')) <= EVAL]
     b = [x for x in un if B0 and BEND and B0 <= ts(x.get('LastSeen')) < BEND]
-    d = f"probe counts {', '.join(cnt)} (B {BSHA or 'unknown'}); Unhealthy event groups: C {len(c)}, B {len(b)}"
+    d = f"probe counts {', '.join(cnt)} ({f'B {BSHA}' if BSHA else 'B commit unknown: compared with reference counts'}); Unhealthy event groups: C {len(c)}, B {len(b)}"
     if c and ev is not None:
         hc, hb = max((EVAL - CP).total_seconds(), 300) / 3600, max((BEND - B0).total_seconds(), 300) / 3600 if B0 and BEND else 0
         if all(at_start(x.get('Name'), ts(x.get('FirstSeen')) or ts(x.get('LastSeen')), ts(x.get('LastSeen'))) for x in c):
@@ -865,8 +866,8 @@ def a_probes():
         else:
             issues.append(f"Unhealthy events in C: {', '.join(sorted({str(x.get('Name')) for x in c}))[:150]}")
     if issues: return rec(n, 'fail', '; '.join(issues) + '; ' + d, fix='Fix the ama-metrics probes or the probe failures (see details), then comment /release retry')
-    if miss: return rec(n, 'skipped', 'missing evidence: ' + '; '.join(miss) + '; ' + d, fix=nofix('la', why('ev')) if ev is None else 'Check that the repository clone can read the chart templates, then comment /release retry')
-    rec(n, 'warn' if c else 'pass', d)
+    if miss: return rec(n, 'skipped', 'missing evidence: ' + '; '.join(miss) + '; ' + d, fix=nofix('la', why('ev')) if ev is None else 'Check that the repository clone has the candidate and B commits and can read their chart templates, then comment /release retry')
+    rec(n, 'warn' if c or not BSHA else 'pass', d)
 
 
 if not EVAL: nowin(NS)
@@ -1179,13 +1180,14 @@ source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && chk '<check-name>'
 
 ### 14. Final re-check and verdict
 
-Always run it last, even after failures. It repeats the image query from the end of window C to now: if another image replaced the candidate on ci-prod-aks-mac-weu, `deploy-window`, `soak-window` and every live check that didn't fail become `skipped`; if the query fails or returns no samples, `deploy-window` and a passing `soak-window` become `skipped`; otherwise it evaluates `soak-window` again. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
+Always run it last, even after failures. It repeats the image query from the end of window C to now: if another image replaced the candidate on ci-prod-aks-mac-weu or an old image came back, `deploy-window`, `soak-window` and every live check that didn't fail become `skipped` (old pods still running at the end of window C, which already fail `pod-status`, are allowed only while they keep running); if the query fails, returns no samples, or its newest sample is more than 15 minutes old, `deploy-window` and a passing `soak-window` become `skipped`; otherwise it evaluates `soak-window` again. Then it records the missing checks, writes the summary and unblock steps, builds `verdict.json` in WORK, validates it and moves it to OUT, and writes `report.md` in WORK. Then reply with one short paragraph: the verdict and the failing or skipped required checks it printed.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
 test -n "$END" && amw query_range --data-urlencode 'query=max by (image) (kube_pod_container_info{cluster="ci-prod-aks-mac-weu",namespace="kube-system",pod=~"ama-metrics.*",image=~".*/prometheus-collector/images:.*"})' --data-urlencode "start=$END" --data-urlencode "end=$(date -u +%FT%TZ)" --data-urlencode step=300 > c2.json 2> c2.err
 python3 - <<'PY'
 from rt import *
+SFIX = f'Check that {CLUSTER} still sends ama-metrics data to the AMW, then comment /release retry'
 REP = WIN.get('replacedAt') if WIN.get('replaced') else ''
 
 
@@ -1194,23 +1196,26 @@ def pre(n, s):
     return d if d.startswith(s) else f'{s}; {d}'
 
 
+def nodata(d, fix):
+    if got().get('soak-window', {}).get('status') == 'pass': rec('soak-window', 'skipped', pre('soak-window', d), fix=fix)
+    return rec('deploy-window', 'skipped', pre('deploy-window', d), fix=fix)
+
+
 def recheck():
     global REP
     s = prom('c2')
-    pts, keep = {}, set(WIN.get('stale') or [])
+    pts, keep = {}, set(WIN.get('staleNow') or [])
     for m, vs in s or []:
         for t, v in vs: pts.setdefault(t, set()).add(tagof(m.get('image')))
-    if not pts:
-        w = why('c2') if s is None else ''
-        d = f'final re-check failed ({w})' if s is None else f"final re-check returned no image samples since {WIN.get('end')}"
-        fix = nofix('amw', w) if s is None else f'Check that {CLUSTER} still sends ama-metrics data to the AMW, then comment /release retry'
-        if got().get('soak-window', {}).get('status') == 'pass': rec('soak-window', 'skipped', pre('soak-window', d), fix=fix)
-        return rec('deploy-window', 'skipped', pre('deploy-window', d), fix=fix)
+    if s is None: return nodata(f"final re-check failed ({why('c2')})", nofix('amw', why('c2')))
+    if not pts: return nodata(f"final re-check returned no image samples since {WIN.get('end')}", SFIX)
     for t in sorted(pts):
+        keep &= pts[t]
         new = sorted(pts[t] - CAND - keep)
         if new or not pts[t] & CAND:
             REP = iso(t - 5 * MIN)
             return rec('deploy-window', 'skipped', pre('deploy-window', f"candidate replaced at {REP} by {', '.join(sorted({base(x) for x in new}))[:80] or 'no candidate image'}"), fix=RFIX)
+    if max(pts) < now() - 15 * MIN: return nodata(f'final re-check: the newest image sample, at {iso(max(pts))}, is more than 15 minutes old', SFIX)
     print(f'final re-check: {TAG} is still current on {CLUSTER}')
     soak(START, ts(WIN.get('soakEnd')))
 

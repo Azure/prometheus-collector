@@ -494,6 +494,73 @@ class StopResumeTest(unittest.TestCase):
         self.assertEqual(d.new_subjects(), [f"{PREFIX}] STOPPED: release train stopped by @alice"])
         self.assertIsNone(w.ado.last(978))
 
+    def test_a_stop_that_cant_be_authorized_blocks_every_change_until_it_is_handled(self):
+        """A later comment moves the cursor past the stop: neither the stop check nor the next tick may lose it."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        d.later(minutes=5)
+        d.comment("/release stop hold the release")
+        w.gh.fail("GET", r"/collaborators/alice/permission$", 502, times=1000)
+        d.later(minutes=20)
+        d.comment("Unrelated: the dashboards look fine.", login="carol")
+        d.new_subjects()
+        d.at(2027, 1, 11, 6, 0)  # the 978 slot
+        for _ in range(2):
+            self.assertGreaterEqual(w.tick(), 1)
+            d.later(minutes=15)
+        self.assertIsNone(w.ado.last(978), "978 was queued while a stop couldn't be authorized")
+        self.assertNotIn("stopped", w.control_state())
+        self.assertEqual(w.bot_comments(d.control_n()), [], "the stop is answered once it's handled")
+        self.assertEqual(sorted(d.new_subjects()), [f"{PREFIX}] ERROR: conductor error in command permission check",
+                                                    f"{PREFIX}] ERROR: conductor error in stop check"])
+        w.gh._faults.clear()
+        d.tick()
+        self.assertEqual(w.control_state()["stopped"]["by"], "@alice")
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] STOPPED: release train stopped by @alice"])
+        self.assertIsNone(w.ado.last(978))
+
+    def test_a_resume_waits_for_an_earlier_stop_that_cant_be_handled_yet(self):
+        d = Drive(self).go_live().prep()
+        w = d.w
+        n = d.control_n()
+        d.comment("/release stop hold on")
+        d.later(minutes=1)
+        d.comment("/release resume", login="bob")
+        w.gh.fail("GET", r"/collaborators/alice/permission$", 502, times=1000)
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertEqual(w.bot_comments(n), [], "bob's resume ran before alice's stop")
+        w.gh._faults.clear()
+        d.later(minutes=15)
+        d.tick()
+        self.assertNotIn("stopped", w.control_state())
+        stop, resume = w.bot_comments(n)
+        self.assertTrue(stop.startswith("> /release stop hold on\n\n@alice: Stopping the release train"), stop)
+        self.assertEqual(resume, f"> /release resume\n\n@bob: Cancelled the stop @{ZWSP}alice requested earlier in "
+                                 "this tick: the train keeps running.")
+
+    def test_a_command_that_cant_be_handled_for_a_day_is_dropped_with_a_reply(self):
+        d = Drive(self).go_live().prep()
+        w = d.w
+        cycle_n = int(w.cycle_issue(CY)["number"])
+        before = len(w.bot_comments(cycle_n))
+        retry = d.comment("/release retry", n=cycle_n, login="bob")
+        w.gh.fail("GET", r"/collaborators/bob/permission$", 502, times=1000)
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertEqual(len(w.bot_comments(cycle_n)), before, "the command is retried, not answered yet")
+        d.later(hours=24)
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertEqual(w.bot_comments(cycle_n)[before:], [
+            "> /release retry\n\n@bob: This command is more than a day old and still couldn't be handled: the "
+            "permission check failed (HTTP 502). The train stopped retrying it; comment it again if it's still "
+            "needed."])
+        self.assertIn((retry["id"], "confused"), w.gh.reactions)
+        w.gh._faults.clear()
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(len(w.bot_comments(cycle_n)), before + 1)
+
     def test_commands_need_write_access_and_bot_comments_are_ignored(self):
         d = Drive(self).go_live()
         w = d.w

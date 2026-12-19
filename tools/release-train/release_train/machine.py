@@ -36,6 +36,7 @@ FOREIGN_RETENTION = timedelta(days=30)
 FOREIGN_NOTE_DAYS = timedelta(days=14)
 CLOSED_WINDOW = timedelta(days=30)
 COMMENT_OVERLAP = timedelta(minutes=10)
+COMMAND_RETRY = timedelta(days=1)
 CURSOR_SAVE_STEP = timedelta(hours=1)
 QUIET_SAVE = timedelta(hours=1)
 ERROR_RETENTION = timedelta(days=1)
@@ -68,6 +69,10 @@ def _int(value) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _http_what(exc: HttpError) -> str:
+    return f"HTTP {exc.status}" if exc.status else "a network error"
 
 
 def _label_names(issue: dict | None) -> set:
@@ -865,13 +870,19 @@ class Train:
 
     # --- commands -----------------------------------------------------------------------
     def process_commands(self):
-        """Handle new `/release` comments on the train's issues, oldest first. Every command gets a reply."""
+        """Handle new `/release` comments on the train's issues, oldest first. Every command gets a reply.
+
+        A command that can't be handled yet (its author's permission or the stop state can't be read, or an API call
+        fails) stays unprocessed, and the comment cursor stays behind it, so later ticks retry it. Meanwhile the
+        guard's stop check still reads it: a pending `/release stop` that can't be authorized blocks every write. A
+        stop is retried until it's handled; any other command is dropped with a reply once it's a day old. A stop or
+        resume waits for an earlier pending one, so they apply in order."""
         base = self._cursor_base()
         comments = self.gh.comments_since(base)
         stamps = [t for t in (_ts(c.get("updated_at")) for c in comments) if t]
-        cursor = max(stamps) if stamps else self.now - COMMENT_OVERLAP
+        top = max(stamps) if stamps else self.now - COMMENT_OVERLAP
         prev = _ts(self.gstate.get("lastCommentAt"))
-        self._comment_cursor = iso(max(cursor, prev) if prev else cursor)
+        top = max(top, prev) if prev else top
         # An edit bumps updated_at: an old command comment edited later is not a new command.
         oldest = (_ts(base) or self.now) - timedelta(days=7)
         processed, found = self._processed(), {}
@@ -881,17 +892,39 @@ class Train:
                 continue
             cmd = self._command_from(comment, processed)
             if cmd is not None:
-                found[cmd.comment_id] = cmd
-        for cmd in sorted(found.values(), key=lambda c: (c.created_at, c.comment_id)):
-            self._handle(cmd, processed)
+                # `since` keeps a comment updated at that very second; one second earlier is safe either way.
+                found[cmd.comment_id] = (cmd, (_ts(comment.get("updated_at")) or created) - timedelta(seconds=1))
+        # The guard's stop check reads comments from the cursor: until handled, every command stays in its view.
+        self._comment_cursor = iso(min([top] + [at for _, at in found.values()]))
+        if found:
+            self.guard.recheck()
+        held, waiting = [], False
+        for cmd, at in sorted(found.values(), key=lambda f: (f[0].created_at, f[0].comment_id)):
+            control = cmd.name in commands_mod.CONTROL_COMMANDS
+            if control and waiting:
+                why = "it waits for an earlier `/release stop` or `/release resume` that couldn't be handled yet"
+            else:
+                why = self._handle(cmd, processed)
+            if why is None:
+                continue
+            if cmd.name != "stop" and self.now - (_ts(cmd.created_at) or self.now) >= COMMAND_RETRY:
+                self._reply(cmd, f"This command is more than a day old and still couldn't be handled: {why}. The "
+                                 "train stopped retrying it; comment it again if it's still needed.", "confused")
+                self._mark_processed(cmd.comment_id, processed)
+                continue
+            self.log(f"`/release {cmd.name}` (comment {cmd.comment_id}) is retried on the next tick: {why}")
+            held.append(at)
+            waiting = waiting or control
+        self._comment_cursor = iso(min([top] + held))
 
-    def _handle(self, cmd, processed: set):
+    def _handle(self, cmd, processed: set) -> str | None:
+        """Handle a command and mark it processed: None. Otherwise it stays unprocessed, and this says why."""
         self.log(f"command `/release {cmd.name}` by @{cmd.author} on #{cmd.issue_number}")
         try:
             allowed = commands_mod.authorized(self.gh.permission(cmd.author))
         except HttpError as exc:
             self._error("command permission check", exc)
-            return  # not marked processed: retried on the next tick
+            return f"the permission check failed ({_http_what(exc)})"
         try:
             if not allowed:
                 self._reply(cmd, "Only maintainers (write access or above) can run release-train commands, so this "
@@ -902,10 +935,14 @@ class Train:
                 self.cmd_resume(cmd)
             else:
                 self._cycle_command(cmd)
-        except (HttpError, StopUnknown) as exc:
-            self._error(f"/release {cmd.name}", exc)  # not marked processed: retried on the next tick
-            return
+        except StopUnknown as exc:
+            self._error(f"/release {cmd.name}", exc)
+            return "the stop state couldn't be read"
+        except HttpError as exc:
+            self._error(f"/release {cmd.name}", exc)
+            return f"a GitHub or ADO call failed ({_http_what(exc)})"
         self._mark_processed(cmd.comment_id, processed)
+        return None
 
     def _mark_processed(self, comment_id, processed: set):
         processed.add(int(comment_id))

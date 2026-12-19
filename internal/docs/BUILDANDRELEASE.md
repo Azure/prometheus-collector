@@ -142,7 +142,7 @@ The train emails each approval as soon as it starts waiting, at any hour, with a
 
 ### Commands
 
-Comment a command on a release-train issue, at the start of a line. Only users with write access or above can use them, and the train replies to each.
+Comment a command on a release-train issue, at the start of a line. Only users with write access or above can use them, and the train replies to each. If the train can't handle a command yet, for example because it can't read your permission, it retries on later ticks. A pending `/release stop` blocks every automated change until it's handled; any other command is dropped with a reply after a day.
 
 | Command | Where | What it does |
 |---|---|---|

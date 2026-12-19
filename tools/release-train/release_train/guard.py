@@ -39,6 +39,10 @@ class Guard:
         self._stop_unknown = False
         self._last_check = None
 
+    def recheck(self):
+        """Read the stop state again before the next mutation, even inside the throttle window."""
+        self._last_check = None
+
     def _check_stop(self):
         if self._stopped_reason:
             raise (StopUnknown if self._stop_unknown else Stopped)(self._stopped_reason)
