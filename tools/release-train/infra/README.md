@@ -64,8 +64,9 @@ With SAS disabled, the workflow's access keys grant nothing, so they need no rot
 
 The engine, in the agent's terminal, gets a token for `email.tokenResource` (`https://management.azure.com/`) as the
 UAMI and sends it as `Authorization: Bearer <token>` with the JSON request (2.3). It fetches the token on a run's
-first email and reuses it; after a 401 it fetches a new one and retries once. The checks (recipient allow-list,
-subject prefix and body cap) still limit what a compromised caller could send.
+first email and reuses it; after a 401 it fetches a new one and retries once, after the same stop and lease checks as
+the first attempt. The checks (recipient allow-list, subject prefix and body cap) still limit what a compromised
+caller could send.
 
 **Unverified:** that the resource provider keeps `sasAuthenticationPolicy`. The Bicep types don't know the property
 yet, so the template adds it with `union()`. After the first deployment, this must show `sasAuthenticationPolicy`

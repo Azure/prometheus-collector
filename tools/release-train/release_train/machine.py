@@ -22,6 +22,7 @@ from . import commands as commands_mod
 from . import net
 from . import state as state_mod
 from .cycle import _CONTROL, _OK, DAILY, SLOTS, CycleRunner, issue_title, new_state, version_key
+from .github import IncompleteListing
 from .guard import DryRunStop, Stopped, StopUnknown
 from .net import HttpError
 from .notifier import ApprovalTracker, Email, Link, Notifier, Table, approval_email, subject
@@ -164,6 +165,7 @@ class Train:
         self._labelled: list | None = None
         self._stopped_mid_tick = False
         self._comment_cursor: str | None = None
+        self._cursor_behind = False  # the comment listing stopped early: save the cursor whenever it moves
         self._requesters: dict = {}
         self._error_keys: set = set()
         self._cache: dict = {}
@@ -800,7 +802,8 @@ class Train:
 
     def _stop_check(self) -> str | None:
         """Guard hook run before mutations (throttled): the reason the train must stop right now, else None.
-        Raises StopUnknown when the stop label or commands can't be read: an unreadable stop never permits a write."""
+        Raises StopUnknown when the stop label or commands can't be read, or only in part (a comment listing that
+        didn't end): an unreadable stop never permits a write."""
         try:
             stop_label = self.labels["stopped"]
             hits = self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1)
@@ -889,11 +892,23 @@ class Train:
         fails) stays unprocessed, and the comment cursor stays behind it, so later ticks retry it. Meanwhile the
         guard's stop check still reads it: a pending `/release stop` that can't be authorized blocks every write. A
         stop is retried until it's handled; any other command is dropped with a reply once it's a day old. A stop or
-        resume waits for an earlier pending one, so they apply in order."""
+        resume waits for an earlier pending one, so they apply in order.
+
+        When the comment listing doesn't end (more comments than one listing reads), the commands among the comments
+        read are handled now and the cursor stops one second before the last of them, so later ticks read the rest.
+        Until they do, the guard's stop check can't read every comment either and blocks every write."""
         base = self._cursor_base()
-        comments = self.gh.comments_since(base)
+        try:
+            comments, complete = self.gh.comments_since(base), True
+        except IncompleteListing as exc:
+            self.log(f"WARN: {exc}: the commands among them are handled now, the rest on later ticks")
+            comments, complete = exc.items, False
         stamps = [t for t in (_ts(c.get("updated_at")) for c in comments) if t]
-        top = max(stamps) if stamps else self.now - COMMENT_OVERLAP
+        if complete:
+            top = max(stamps) if stamps else self.now - COMMENT_OVERLAP
+        else:  # the comments not read yet may share the last second read
+            top = max(stamps) - timedelta(seconds=1) if stamps else (_ts(base) or self.now - COMMENT_OVERLAP)
+        self._cursor_behind = not complete
         prev = _ts(self.gstate.get("lastCommentAt"))
         top = max(top, prev) if prev else top
         # An edit bumps updated_at: an old command comment edited later is not a new command.
@@ -1487,13 +1502,15 @@ class Train:
                 del records[k]
 
     def save(self):
-        """Write the control state. A tick that changed nothing writes at most hourly (heartbeat and cursor)."""
+        """Write the control state. A tick that changed nothing writes at most hourly (heartbeat and cursor), or
+        whenever the comment cursor moves while it catches up with a listing that didn't end."""
         ci = self.control_issue
         if not ci or not ci.get("number"):
             return
         last_tick, prev_cursor = _ts(self.gstate.get("lastTickAt")), _ts(self.gstate.get("lastCommentAt"))
         cursor = _ts(self._comment_cursor)
-        cursor_moved = cursor is not None and (prev_cursor is None or cursor - prev_cursor >= CURSOR_SAVE_STEP)
+        cursor_moved = cursor is not None and (prev_cursor is None or cursor - prev_cursor >= CURSOR_SAVE_STEP
+                                               or (self._cursor_behind and cursor > prev_cursor))
         if (self._stable() == self._snapshot and last_tick is not None and self.now - last_tick < QUIET_SAVE
                 and not cursor_moved):
             return

@@ -12,6 +12,7 @@ from datetime import timedelta
 from unittest import mock
 
 from release_train import machine, memdsd, releasenotes
+from release_train import github as github_mod
 from release_train import state as state_mod
 from release_train.ado import Ado
 from release_train.guard import Guard
@@ -523,6 +524,49 @@ class StopResumeTest(unittest.TestCase):
         self.assertEqual(w.control_state()["stopped"]["by"], "@alice")
         self.assertEqual(d.new_subjects(), [f"{PREFIX}] STOPPED: release train stopped by @alice"])
         self.assertIsNone(w.ado.last(978))
+
+    def busy(self, count: int, spacing: int) -> Drive:
+        """At the 978 slot, with `count` unrelated comments `spacing` seconds apart before alice's stop."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        other = w.gh.add_issue("Unrelated discussion", user="carol")
+        for i in range(count):
+            d.later(seconds=spacing)
+            w.gh.add_comment(other, f"note {i}", login="carol")
+        d.later(seconds=spacing)
+        d.comment("/release stop hold the release")
+        d.new_subjects()
+        d.at(2027, 1, 11, 6, 0)  # the 978 slot
+        return d
+
+    def test_a_stop_behind_thousands_of_other_comments_still_stops_the_train(self):
+        """The commands and the stop check each read at most 1,000 comments: the stop came after both."""
+        d = self.busy(2100, 1)
+        w = d.w
+        d.tick()
+        self.assertIsNone(w.ado.last(978), "978 was queued after the stop")
+        self.assertEqual(w.control_state()["stopped"]["by"], "@alice")
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] STOPPED: release train stopped by @alice"])
+
+    def test_a_comment_listing_that_doesnt_end_blocks_every_change_until_later_ticks_read_the_rest(self):
+        d = self.busy(1000, 10)
+        w = d.w
+        cursors = []
+        with mock.patch.object(github_mod, "MAX_COMMENT_REQUESTS", 2):
+            for _ in range(12):
+                w.tick()
+                self.assertIsNone(w.ado.last(978), "978 was queued before every comment was read")
+                if w.control_state().get("stopped"):
+                    break
+                cursors.append(w.control_state()["lastCommentAt"])
+                d.later(minutes=15)
+        self.assertEqual(w.control_state()["stopped"]["by"], "@alice")
+        self.assertGreater(len(cursors), 1)
+        self.assertEqual(cursors, sorted(set(cursors)), "each tick moves the comment cursor on")
+        self.assertTrue(any(line.startswith("WARN: the comment listing didn't end within 2 requests")
+                            for line in w.logs))
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] ERROR: conductor error in stop check",
+                                            f"{PREFIX}] STOPPED: release train stopped by @alice"])
 
     def test_a_stop_that_cant_be_authorized_blocks_every_change_until_it_is_handled(self):
         """A later comment moves the cursor past the stop: neither the stop check nor the next tick may lose it."""

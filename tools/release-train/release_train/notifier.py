@@ -95,6 +95,7 @@ class Notifier:
         self.post = post or self._post
         self.token_fn = token_fn  # an Entra token the Logic App's OAuth policy accepts (the agent's managed identity)
         self._token: str | None = None
+        self._repermit = None  # while send() posts: asks the guard again, as send() did, before _post() resends
         self.sent: list = []
 
     def _headers(self, fresh: bool = False) -> dict:
@@ -105,9 +106,10 @@ class Notifier:
         return {"Authorization": f"Bearer {self._token}"}
 
     def _post(self, payload: dict):
-        """POST the email to the Logic App with a bearer token, fetched on the first send and reused; a 401 fetches a
-        new token and sends once more. Nothing else is retried: the email then isn't marked as sent, so a later
-        tick sends it again."""
+        """POST the email to the Logic App with a bearer token, fetched on the first send and reused. A 401 fetches a
+        new token and sends once more, after the guard permits the send again (the stop state and the lease, with the
+        same bypass as send()): the refused request and the new token can take longer than the guard's stop-check
+        interval. Nothing else is retried: the email then isn't marked as sent, so a later tick sends it again."""
         if not self.url:
             raise RuntimeError("email.logicAppUrl isn't set")
         try:
@@ -116,7 +118,10 @@ class Notifier:
             if exc.status != 401 or self.token_fn is None:
                 raise
             self.log("email: the Logic App refused the token (HTTP 401); retrying once with a new token")
-            net.request("POST", self.url, self._headers(fresh=True), body=payload, timeout=RELAY_TIMEOUT)
+            headers = self._headers(fresh=True)
+            if self._repermit is not None and not self._repermit():
+                raise
+            net.request("POST", self.url, headers, body=payload, timeout=RELAY_TIMEOUT)
 
     def due(self, key: str | None, repeat: timedelta | None) -> bool:
         if not key or key not in self.state:
@@ -130,7 +135,8 @@ class Notifier:
         """Send unless deduplicated. repeat=None sends once per key; otherwise at most once per `repeat`."""
         if not self.due(key, repeat):
             return False
-        if not self.guard.permit(f"email '{email.subject}' to {', '.join(self.to)}", bypass=bypass):
+        what = f"email '{email.subject}' to {', '.join(self.to)}"
+        if not self.guard.permit(what, bypass=bypass):
             return False
         payload = {
             "to": ";".join(self.to),
@@ -138,7 +144,11 @@ class Notifier:
             "htmlBody": email.html(self.footer_links),
             "importance": email.importance,
         }
-        self.post(payload)
+        self._repermit = lambda: self.guard.permit(f"resend {what} with a new token", bypass=bypass)
+        try:
+            self.post(payload)
+        finally:
+            self._repermit = None
         self.sent.append(email)
         if key:
             entry = self.state.setdefault(key, {"count": 0})

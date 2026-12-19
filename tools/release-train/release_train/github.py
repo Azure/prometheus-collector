@@ -4,13 +4,17 @@ from __future__ import annotations
 import base64
 import json
 import urllib.parse
+from datetime import datetime, timedelta
 
 from . import commands, net
 from .guard import Stopped
+from .tz import UTC, iso, parse_iso
 
 MAX_PR_FILES = 3000  # GitHub lists at most this many files of a pull request
+MAX_COMMENT_REQUESTS = 100  # requests per comments_since() call, 100 comments each: about 10,000 comments
 _PASSING = ("success", "neutral", "skipped")
 _DECIDING_REVIEWS = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class ActorMismatch(Stopped):
@@ -20,6 +24,22 @@ class ActorMismatch(Stopped):
 class StaleBase(Exception):
     """A branch already contains newer upstream commits than the base of the commit meant for it: committing would
     revert them. Nothing was written."""
+
+
+class IncompleteListing(Exception):
+    """A listing stopped before its end. `items` holds what was read: the start of the listing, oldest update
+    first."""
+
+    def __init__(self, message: str, items: list):
+        super().__init__(message)
+        self.items = items
+
+
+def _stamp(value) -> datetime | None:
+    try:
+        return parse_iso(value)
+    except (TypeError, ValueError):
+        return None
 
 
 class GitHub:
@@ -171,10 +191,47 @@ class GitHub:
         return self.paginate(self.rp(f"/issues/{number}/comments"), max_pages=10)
 
     def comments_since(self, since: str | None) -> list:
-        params = {"sort": "updated", "direction": "asc"}
-        if since:
-            params["since"] = since
-        return self.paginate(self.rp("/issues/comments"), params, max_pages=10)
+        """Every comment on the repository's issues and PRs updated at or after `since` (all when None), oldest
+        update first.
+
+        The listing is ordered by update time. After each full page, the next request starts again at page 1, from
+        one second before the last update read, rather than asking for the next page: editing a comment moves it to
+        the end of the listing, which shifts the later pages and would skip a comment. Only a full page updated
+        within about one second continues with the next page of the same query. A comment read twice is kept once,
+        in its latest version. Raises IncompleteListing, with the comments read so far, when the listing doesn't end
+        within MAX_COMMENT_REQUESTS requests: a truncated listing is never mistaken for a complete one."""
+        per_page = 100
+        cursor, page, seen = since, 1, {}
+        for _ in range(MAX_COMMENT_REQUESTS):
+            params = {"sort": "updated", "direction": "asc", "per_page": per_page, "page": page}
+            if cursor:
+                params["since"] = cursor
+            data = self.get(self.rp("/issues/comments"), params) or []
+            if not isinstance(data, list):
+                raise ValueError("the comment listing isn't a list")
+            for item in data:
+                seen[item.get("id")] = item
+            if len(data) < per_page:
+                return self._by_update(seen.values())
+            last = _stamp(data[-1].get("updated_at"))
+            nxt = iso(last - timedelta(seconds=1)) if last else None
+            if nxt and (_stamp(cursor) is None or _stamp(nxt) > _stamp(cursor)):
+                cursor, page = nxt, 1
+            else:
+                page += 1
+        items = self._by_update(seen.values())
+        raise IncompleteListing(f"the comment listing didn't end within {MAX_COMMENT_REQUESTS} requests "
+                                f"({len(items)} comments read)", items)
+
+    @staticmethod
+    def _by_update(comments) -> list:
+        def key(comment):
+            try:
+                number = int(comment.get("id") or 0)
+            except (TypeError, ValueError):
+                number = 0
+            return _stamp(comment.get("updated_at")) or _EPOCH, number
+        return sorted(comments, key=key)
 
     def react(self, comment_id: int, content: str, bypass: bool = False):
         return self.mutate("POST", self.rp(f"/issues/comments/{comment_id}/reactions"), {"content": content},

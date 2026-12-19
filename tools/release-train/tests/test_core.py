@@ -10,9 +10,11 @@ from datetime import datetime, timedelta
 from unittest import mock
 
 from release_train import commands, net, state, tz
+from release_train import github as github_mod
 from release_train.cycle import fill_template
-from release_train.github import ActorMismatch, GitHub, StaleBase
+from release_train.github import ActorMismatch, GitHub, IncompleteListing, StaleBase
 from release_train.guard import DryRunStop, Guard, Stopped
+from release_train.lease import LeaseLost
 from release_train.notifier import ApprovalTracker, Email, Link, Notifier, Table, approval_email
 from release_train.schedule import Calendar
 
@@ -183,6 +185,47 @@ class NotifierTests(unittest.TestCase):
         with mock.patch.object(net, "request", refused), self.assertRaises(net.HttpError):
             n.send(Email(subject="three", title="t"))
         self.assertEqual(calls, ["Bearer t2", "Bearer t3"], "a second 401 is not retried")
+
+    def test_a_resend_with_a_new_token_needs_the_guards_permission_again(self):
+        """A slow 401 and the token refresh can outlast the guard's stop-check interval: the resend is checked like
+        the first send (the stop state unless bypassed, and the lease)."""
+        self.cfg["email"]["logicAppUrl"] = self.URL
+
+        def send(stop=False, lose_lease=False, bypass=False):
+            clock, checks, posts, gstate = FakeClock(), [], [], {}
+
+            def stop_check():
+                checks.append("stop")
+                return "@bob stopped the train" if stop and clock.t else None
+
+            def lease_check():
+                checks.append("lease")
+                if lose_lease and clock.t:
+                    raise LeaseLost("another run holds the lease")
+
+            def request(method, url, headers=None, body=None, **_kwargs):
+                posts.append(headers["Authorization"])
+                if len(posts) == 1:
+                    clock.t = 25.0  # the refused request is slow
+                    raise net.HttpError(401, method, url, "expired")
+                return 202, {}, b""
+
+            guard = Guard(False, lambda _m: None, stop_check=stop_check, clock=clock, lease_check=lease_check)
+            tokens = iter(["t1", "t2"])
+            n = Notifier(self.cfg, guard, gstate, self.now, lambda _m: None, token_fn=lambda: next(tokens))
+            with mock.patch.object(net, "request", request):
+                try:
+                    outcome = n.send(Email(subject="s", title="t"), key="k", bypass=bypass)
+                except Stopped as exc:
+                    outcome = type(exc).__name__
+            return outcome, posts, checks, sorted(gstate["emails"])
+
+        self.assertEqual(send(stop=True), ("Stopped", ["Bearer t1"], ["stop", "lease", "stop"], []))
+        self.assertEqual(send(lose_lease=True),
+                         ("LeaseLost", ["Bearer t1"], ["stop", "lease", "stop", "lease"], []))
+        self.assertEqual(send(stop=True, bypass=True),
+                         (True, ["Bearer t1", "Bearer t2"], ["lease", "lease"], ["k"]))
+        self.assertEqual(send(), (True, ["Bearer t1", "Bearer t2"], ["stop", "lease", "stop", "lease"], ["k"]))
 
     def test_the_engine_waits_longer_for_the_logic_app_than_it_takes_to_answer(self):
         """An email the workflow is still sending when the engine stops waiting isn't marked as sent, so a later tick
@@ -597,6 +640,58 @@ class GitHubClientTests(unittest.TestCase):
         last = write(newer, "7.7.2\n")
         self.assertEqual(fake.commits[last]["parents"], [child, newer], "a newer base is merged in")
         self.assertEqual(fake.read(branch, "docs/new.md"), "new\n")
+
+    @staticmethod
+    def commented(per_second):
+        """A repository with one issue and per_second[i] comments in the i-th second: (fake, client, ids, clock)."""
+        from tests.fakes import OWNER, REPO, FakeGitHub
+
+        clock = {"t": utc(2027, 1, 8, 12)}
+        fake = FakeGitHub(lambda: clock["t"])
+        n, ids = fake.add_issue("a busy discussion"), []
+        for count in per_second:
+            clock["t"] += timedelta(seconds=1)
+            ids += [fake.add_comment(n, f"comment {len(ids) + i}")["id"] for i in range(count)]
+        gh = GitHub("t", OWNER, REPO, Guard(False, lambda _m: None), lambda _m: None,
+                    request=lambda *a, **k: fake.request(*a, **k), raw=fake.raw)
+        return fake, gh, ids, clock
+
+    def test_the_comment_listing_is_read_to_its_end(self):
+        for per_second in ([1] * 1050, [30, 250, 30]):
+            with self.subTest(comments=sum(per_second), seconds=len(per_second)):
+                fake, gh, ids, _clock = self.commented(per_second)
+                self.assertEqual([c["id"] for c in gh.comments_since(None)], ids)
+                since = fake.comments[ids[500 if len(ids) > 500 else 40]]["updated_at"]
+                self.assertEqual([c["id"] for c in gh.comments_since(since)],
+                                 [i for i in ids if fake.comments[i]["updated_at"] >= since])
+
+    def test_a_comment_edited_while_the_listing_is_read_is_neither_lost_nor_read_twice(self):
+        """An edit moves the comment to the end of the listing, which shifts every later page by one."""
+        fake, gh, ids, clock = self.commented([1] * 250)
+        real, edited = fake.request, []
+
+        def request(method, url, *args, **kwargs):
+            out = real(method, url, *args, **kwargs)
+            if not edited and method == "GET" and urllib.parse.urlsplit(url).path.endswith("/issues/comments"):
+                clock["t"] += timedelta(minutes=5)
+                fake.comments[ids[5]].update(body="edited", updated_at=fake.now())
+                edited.append(ids[5])
+            return out
+
+        fake.request = request
+        got = gh.comments_since(None)
+        self.assertEqual(len(edited), 1)
+        self.assertEqual([c["id"] for c in got], ids[:5] + ids[6:] + [ids[5]])
+        self.assertEqual(got[-1]["body"], "edited")
+
+    def test_a_comment_listing_that_doesnt_end_raises_with_the_comments_read(self):
+        _fake, gh, ids, _clock = self.commented([1] * 250)
+        with mock.patch.object(github_mod, "MAX_COMMENT_REQUESTS", 2), \
+                self.assertRaisesRegex(IncompleteListing, "didn't end within 2 requests") as caught:
+            gh.comments_since(None)
+        got = [c["id"] for c in caught.exception.items]
+        self.assertTrue(100 < len(got) < len(ids), len(got))
+        self.assertEqual(got, ids[:len(got)], "the start of the listing, oldest update first")
 
     def test_rest_raw_returns_every_http_status_unguarded(self):
         seen = []
