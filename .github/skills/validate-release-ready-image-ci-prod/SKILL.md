@@ -53,7 +53,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 |---|---|---|
 | `inputs` | 2 | Every input key is present and well formed: `deployedAt` parses and isn't in the future, `soakHours` is a positive whole number, `configTestsRunId` is a run id or `null`, and `configTestsOverride` is `null` or a waiver naming who gave it, never set together with `configTestsRunId`. |
 | `release-run-978` | 2 | Run `releaseRunId` completed and succeeded, and its `_Azureprometheus-collector` pipeline resource version is `candidateTag`. `failed` or `canceled` fail, naming the failed tasks; `partiallySucceeded` fails when `Check images and ARC chart are pushed to MCR` or `Deploy to ci-prod-aks-mac-weu` failed, and warns otherwise; still running is skipped. |
-| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the start of that job in the next `main` 440 run. Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, a task log that can't be downloaded, or a period whose start can't be established or whose end isn't confirmed (an unreadable 440 run or run list, or none of the first 10 later `main` 440 runs started that job) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
+| `config-processing-979` | 3, 4 | Config-Processing Pipeline Check. The run is `configTestsRunId`, or else the newest completed `main` 979 run that started and finished while the candidate was on `ci-dev-aks-tests`: from the finish of job `Deploy_AKS_Chart_Test_Cluster` in the 440 run numbered `candidateTag` to the earliest later start of that job by another `main` 440 run, whatever its queue time (runs take the `Deploy` stage lock in no fixed order). Never an older run. It passes when the run completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, and no task log has a `metadata.resourceVersion` apply error. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, missing, outside that period, a task log that can't be downloaded, or a period whose start can't be established or whose end isn't confirmed (an unreadable 440 run, run list or timeline, a run list at its 100-run limit, or more than 10 other `main` 440 runs to check) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
 | `deploy-window` | 5, 14 | Window C was found. Warn if C restarted after a replacement (see C), if the first candidate sample is more than 30 minutes from `deployedAt` (when C didn't restart), or if the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen, or it was replaced or rolled back without a redeploy that restarts C (including an old image coming back or no candidate image running), or the final re-check returns no image samples or none from the last 15 minutes. |
 | `soak-window` | 5, 14 | Pass when the soak has ended and the final re-check shows the candidate still current, with an image sample from the last 15 minutes; otherwise skipped. |
 | `pod-status` | 7 | Step 1 at `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
@@ -225,6 +225,18 @@ def latest(T):
     return list(jobs.values()) + [x for x in T or [] if str(x.get('type')).lower() == 'task' and x.get('parentId') in ids]
 
 
+def listing(stem):
+    d = load(stem + '.json')
+    v = d.get('value') if isinstance(d, dict) else None
+    return v if isinstance(v, list) else None
+
+
+def replacers(cand):
+    """Block 3's main 440 runs other than cand (running, or finished after it deployed), in queue order."""
+    pool = {str(b.get('id')): b for stem in ('l440r', 'l440n') for b in listing(stem) or [] if str(b.get('id')) != cand}
+    return sorted(pool.values(), key=lambda b: (ts(b.get('queueTime')) or dt.datetime.min.replace(tzinfo=UTC), b.get('id') or 0))
+
+
 try:
     with open(os.environ.get('RELEASE_TRAIN_INPUTS') or '-') as f: I = json.load(f)
 except Exception: I = {}
@@ -385,7 +397,7 @@ PY
 
 ### 3. Config-tests period (ADO)
 
-Finds when the candidate was on `ci-dev-aks-tests`, from the 440 run numbered `candidateTag` and the `main` 440 runs queued after it, and saves the period to `cfg.json` for block 4. It records no check.
+Finds when the candidate was on `ci-dev-aks-tests`, from the 440 run numbered `candidateTag` and the other `main` 440 runs that are running or finished after it deployed there, and saves the period to `cfg.json` for block 4. It records no check. Runs take the `Deploy` stage lock in no fixed order, so the period ends at the earliest later deploy by any of them, whatever its queue time; it reads at most 10 of their timelines.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
@@ -395,15 +407,21 @@ from rt import *
 d = load('l440.json')
 v = [b for b in (d.get('value') if isinstance(d, dict) else None) or [] if b.get('buildNumber') == TAG and b.get('sourceBranch') == 'refs/heads/main']
 b = max(v, key=lambda b: b.get('id') or 0) if v else None
-with open(p('q440.txt'), 'w') as o: o.write(f"{b['id']} {iso(ts(b.get('queueTime')))}\n" if b and ts(b.get('queueTime')) else '')
+with open(p('q440.txt'), 'w') as o: o.write(f"{b['id']}\n" if b else '')
 PY
-read -r CAND_ID QT < q440.txt && ado "build/builds/$CAND_ID/timeline?api-version=7.1" > t440c.json 2> t440c.err
-read -r CAND_ID QT < q440.txt && ado "build/builds?definitions=440&branchName=refs/heads/main&minTime=$QT&queryOrder=queueTimeAscending&%24top=20&api-version=7.1" > l440n.json 2> l440n.err
+read -r CAND_ID < q440.txt && ado "build/builds/$CAND_ID/timeline?api-version=7.1" > t440c.json 2> t440c.err
 python3 - <<'PY'
 from rt import *
-q, d = text('q440.txt').split(), load('l440n.json')
-v = sorted((b for b in (d.get('value') if isinstance(d, dict) else None) or [] if q and str(b.get('id')) != q[0]), key=lambda b: str(b.get('queueTime')))
-with open(p('ids440.txt'), 'w') as o: o.write(''.join(f"{b['id']}\n" for b in v[:10]))
+j = job(records('t440c'), TEST_JOB) if text('q440.txt').strip() else None
+w0 = ts(j.get('finishTime')) if j and j.get('state') == 'completed' and j.get('result') in ('succeeded', 'succeededWithIssues') else None
+with open(p('w440.txt'), 'w') as o: o.write(f'{iso(w0)}\n' if w0 else '')
+PY
+read -r W0 < w440.txt && ado "build/builds?definitions=440&branchName=refs/heads/main&statusFilter=inProgress,cancelling&%24top=100&api-version=7.1" > l440r.json 2> l440r.err
+read -r W0 < w440.txt && ado "build/builds?definitions=440&branchName=refs/heads/main&statusFilter=completed&minTime=$W0&queryOrder=finishTimeAscending&%24top=100&api-version=7.1" > l440n.json 2> l440n.err
+python3 - <<'PY'
+from rt import *
+q = text('q440.txt').split()
+with open(p('ids440.txt'), 'w') as o: o.write(''.join(f"{b['id']}\n" for b in (replacers(q[0])[:10] if q else [])))
 PY
 for b in $(cat ids440.txt 2>/dev/null); do ado "build/builds/$b/timeline?api-version=7.1" > "t440-$b.json" 2> "t440-$b.err"; done
 python3 - <<'PY'
@@ -413,8 +431,7 @@ from rt import *
 def a_period():
     q, out = text('q440.txt').split(), {'run440': '', 'w0': '', 'w1': '', 'by': '', 'complete': True, 'error': ''}
     if not q:
-        l = load('l440.json')
-        out['error'] = (f"the 440 run list is unreadable: {why('l440')}" if not isinstance(l, dict)
+        out['error'] = (f"the 440 run list is unreadable: {why('l440')}" if listing('l440') is None
                         else f'no main 440 run is numbered {TAG}')
         return out
     out['run440'] = q[0]
@@ -427,23 +444,27 @@ def a_period():
     if out['error']: return out
     w0 = ts(j['finishTime'])
     out['w0'] = iso(w0)
-    l = load('l440n.json')
-    later = [b for b in (l.get('value') if isinstance(l, dict) else None) or [] if str(b.get('id')) != q[0]]
-    names = {str(b.get('id')): b.get('buildNumber') for b in later}
-    ids, hits, bad = text('ids440.txt').split(), [], []
-    for b in ids:
-        jb = job(records(f't440-{b}'), TEST_JOB)
-        if records(f't440-{b}') is None: bad.append(b)
-        s = ts((jb or {}).get('startTime'))
-        if s and s >= w0: hits.append((s, b))
-    if hits:
-        s, b = min(hits)
-        out.update(w1=iso(s), by=f"{names.get(b) or '?'} (440 run {b})")
-    out['complete'] = isinstance(l, dict) and not bad and (bool(hits) or len(later) <= len(ids))
-    if not out['complete']:
-        out['gap'] = (f"the later main 440 run list is unreadable: {why('l440n')}" if not isinstance(l, dict)
-                      else f"440 run timelines unreadable: {', '.join(bad)[:60]} ({why('t440-' + bad[0])})" if bad
-                      else f'only the first {len(ids)} of {len(later)} later main 440 runs were checked')
+    # Runs wait for the Deploy stage lock in no fixed order, so the earliest deploy after w0 ends the period, whatever its
+    # run's queue time. None starts before its run was queued, so the scan stops at a run queued at or after it.
+    ids, best, by, bad, gap = set(text('ids440.txt').split()), None, None, [], ''
+    for b in replacers(q[0]):
+        i, queued = str(b.get('id')), ts(b.get('queueTime'))
+        if best and queued and queued >= best: break
+        if i not in ids:
+            gap = f'more than {len(ids)} main 440 runs had to be checked'
+            break
+        if records(f't440-{i}') is None: bad.append(i)
+        s = ts((job(records(f't440-{i}'), TEST_JOB) or {}).get('startTime'))
+        if s and s >= w0 and (best is None or s < best): best, by = s, b
+    if best: out.update(w1=iso(best), by=f"{by.get('buildNumber') or '?'} (440 run {by.get('id')})")
+    lists = {stem: listing(stem) for stem in ('l440r', 'l440n')}
+    dead = [stem for stem, v in lists.items() if v is None]
+    full = [stem for stem, v in lists.items() if v is not None and len(v) >= 100]
+    gap = (f'a main 440 run list is unreadable: {why(dead[0])}' if dead
+           else f"440 run timelines unreadable: {', '.join(bad)[:60]} ({why('t440-' + bad[0])})" if bad
+           else 'a main 440 run list returned its 100-run limit' if full else gap)
+    out['complete'] = not gap
+    if gap: out['gap'] = gap
     return out
 
 
@@ -546,11 +567,12 @@ def a_979():
         return rec(n, 'skipped', f"979 run {rid}: {len(unread)} of {len(tk)} task logs unreadable ({', '.join(map(short, unread))[:150]}): {w}", ev,
                    nofix('ado', w))
     if not c.get('complete', True):
-        g = c.get('gap') or 'not every later main 440 run was checked'
+        g = c.get('gap') or 'not every main 440 run that may have replaced it was checked'
         return rec(n, 'skipped', f"979 run {rid} {res} and ran {hm(s0)}..{hm(s1)}, but the end of the {period} isn't confirmed ({g}), "
-                                 f"so a later build may have replaced {TAG} on ci-dev-aks-tests before 979 ran", ev,
+                                 f"so another main 440 run may have replaced {TAG} on ci-dev-aks-tests before 979 ran", ev,
                    nofix('ado', g) if 'unreadable' in g else
-                   f'Check that no later main 440 run deployed to ci-dev-aks-tests before 979 run {rid} finished; if none did, comment /release override-validation with the reason')
+                   f'Check that no other main 440 run (whatever its queue time) started deploying to ci-dev-aks-tests after {hm(w0)} '
+                   f'and before 979 run {rid} finished; if none did, comment /release override-validation with the reason')
     notes = ['found by correlation' if cid is None else 'given by the engine', f'ran {hm(s0)}..{hm(s1)} inside the {period}']
     rec(n, 'pass', f"979 run {rid} succeeded: {len(tk)} scenario and setup tasks passed, no apply errors; {'; '.join(notes)}", ev)
 

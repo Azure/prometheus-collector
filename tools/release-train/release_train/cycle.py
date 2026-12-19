@@ -1322,18 +1322,40 @@ class CycleRunner:
         return self.note(f"{label} returned {v.status}; see the email for the options")
 
     def deploy_windows(self) -> dict:
-        """Per dev cluster name: when the candidate's helm release went in and when a later build replaced it."""
+        """Per dev cluster name: when the candidate's helm release went in, and the earliest deploy of another build
+        after that. Builds don't deploy in queue order (each run's Deploy stage waits for a lock once its Build stage
+        ends), so any non-PR build still running, or finished after the candidate's first deploy, may have replaced
+        it, even one queued before the candidate. They're read in queue order, and as no deploy starts before its
+        build was queued, the scan ends at the first build queued at or after the earliest replacement found so far.
+        complete is False when the timeline budget or an ADO list ran out first; a build that wasn't read may then
+        have ended the window before to (or at all, if to is None)."""
         ado_cfg, cand, pid = self.cfg["ado"], self.st["candidate"], self.pid("build")
         tl = self.ado.timeline(pid, cand["buildId"])
-        later = [b for b in self.ado.builds(pid, top=100, min_time=cand.get("queuedAt"), order="queueTimeAscending")
-                 if int(b["id"]) != int(cand["buildId"]) and b.get("reason") != "pullRequest"]
-        budget, fetched, windows = int(ado_cfg.get("maxWindowBuilds", 15)), set(), {}
+        starts = {}
         for cluster, spec in ado_cfg["devClusters"].items():
             job = ado_cfg["candidateJobs"][spec["job"]]
-            start = tl.finish_time(job) if tl.succeeded(tl.job(job)) else None
+            starts[cluster] = (spec, job, tl.finish_time(job) if tl.succeeded(tl.job(job)) else None)
+        first = min((start for _, _, start in starts.values() if start), default=None)
+        pool, truncated, top = {}, False, 100
+        if first:
+            # Running builds are listed first, so one that finishes between the two calls is in at least one list.
+            for rows in (self.ado.builds(pid, top=top, status="inProgress,cancelling"),
+                         self.ado.builds(pid, top=top, min_time=iso(first), status="completed",
+                                         order="finishTimeAscending")):
+                truncated = truncated or len(rows) >= top
+                pool.update((int(b["id"]), b) for b in rows if b.get("reason") != "pullRequest")
+            pool.pop(int(cand["buildId"]), None)
+        never = datetime.min.replace(tzinfo=UTC)
+        later = sorted(pool.values(), key=lambda b: (parse_iso(b.get("queueTime")) or never, int(b["id"])))
+        budget, fetched, windows = int(ado_cfg.get("maxWindowBuilds", 15)), set(), {}
+        for cluster, (spec, job, start) in starts.items():
             entry = {"from": iso(start) if start else None, "to": None, "job": job, "replacedBy": None,
-                     "complete": True}
+                     "complete": not (start and truncated)}
+            best = by = None
             for b in later if start else []:
+                queued = parse_iso(b.get("queueTime"))
+                if best and queued and queued >= best:
+                    break
                 if not any(fnmatch.fnmatchcase(b.get("sourceBranch") or "", p) for p in spec["branches"]):
                     continue
                 if int(b["id"]) not in fetched and len(fetched) >= budget:
@@ -1341,9 +1363,10 @@ class CycleRunner:
                     break
                 fetched.add(int(b["id"]))
                 began = self.ado.timeline(pid, b["id"]).start_time(job)
-                if began and began >= start:
-                    entry.update(to=iso(began), replacedBy={"buildId": int(b["id"]), "tag": b.get("buildNumber")})
-                    break
+                if began and began >= start and (best is None or began < best):
+                    best, by = began, b
+            if best:
+                entry.update(to=iso(best), replacedBy={"buildId": int(by["id"]), "tag": by.get("buildNumber")})
             windows[cluster] = entry
         return windows
 

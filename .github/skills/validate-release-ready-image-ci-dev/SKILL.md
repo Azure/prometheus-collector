@@ -26,7 +26,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `buildSha` | Must equal that run's `sourceVersion`. `$RELEASE_TRAIN_REPO` is checked out at it. |
 | `configTestsRunId` | The 979 run to evaluate; `null` when the config tests were waived (see `configTestsOverride`). |
 | `configTestsOverride` | `null`, or `{by, reason, runId}` when a maintainer waived the config tests with `/release override-validation`: who waived them, why, and the waived 979 run (`null` if none ran). Exactly one of `configTestsRunId` and `configTestsOverride` is set. |
-| `deployWindows` | Per dev cluster `{from, to, job, replacedBy, complete}` from ADO deploy times. `to: null` means still current, unless `complete` is `false`: the engine ran out of its ADO budget before checking every later build, so the end is unknown. |
+| `deployWindows` | Per dev cluster `{from, to, job, replacedBy, complete}` from ADO deploy times. `from` is when the candidate's deploy job finished; `to` is when the earliest deploy job at or after `from` by another non-PR 440 run on a branch that deploys there (`replacedBy`) started, whatever that run's queue time, because runs take the `Deploy` stage lock in no fixed order. `to: null` means still current. `complete: false` means the engine couldn't check every run that may have replaced the candidate (its timeline budget, `ado.maxWindowBuilds`, or a 100-run ADO list ran out), so an unchecked run may have ended the window before `to`, or at all when `to` is `null`. |
 | `avoidWindowUtc` | `{"start": "HH:MM", "end": "HH:MM"}` or `null`: the daily UTC window of the nightly 1127 liveness run. |
 
 - **Output:** only `$RELEASE_TRAIN_OUTPUT_DIR/verdict.json` (`schemaVersion` 1, `skill` `validate-release-ready-image-cidev`), moved there by the last block. Everything else stays in `$RELEASE_TRAIN_WORK_DIR`: `rt.sh`, `rt.py`, query results, `checks.jsonl`, `report.md`.
@@ -485,8 +485,8 @@ def a_979():
                    'Run the config tests again while the candidate is on ci-dev-aks-tests, then comment /release retry')
     if not w.get('complete', True):
         return rec(n, 'skipped', f"979 run {cid} ran {hm(s0)}..{hm(s1)}, but the end of the ci-dev-aks-tests window from {hm(f)} isn't known: "
-                                 f"the engine checked only some of the later main 440 runs, so one may have replaced {TAG} before 979 ran", ev,
-                   f'Check that no later main 440 run deployed to ci-dev-aks-tests before 979 run {cid} finished; if none did, comment /release override-validation with the reason')
+                                 f"the engine couldn't check every other main 440 run, so one may have replaced {TAG} there before 979 ran", ev,
+                   f'Check that no other main 440 run (whatever its queue time) started deploying to ci-dev-aks-tests after {hm(f)} and before 979 run {cid} finished; if none did, comment /release override-validation with the reason')
     unread = [k for k, s in logs.items() if not s.strip()]
     if unread:
         w = why(f'log979-{lid[unread[0]]}')
@@ -567,7 +567,7 @@ def a_window():
                       'replaced': bool(ends), 'replacedAt': iso(end) if ends else '', 'replacedBy': by,
                       'stale': stale, 'staleNow': stale_now, 'adoFrom': iso(af), 'adoTo': iso(at), 'lastSample': iso(T[-1])})
     others = '; '.join(f"{c} {hm(ts(dwin(c).get('from')))}..{hm(ts(dwin(c).get('to'))) if dwin(c).get('to') else 'now'}"
-                       + ('' if dwin(c).get('complete', True) else ' (later runs not all checked)') for c in DEV[1:])
+                       + ('' if dwin(c).get('complete', True) else ' (end not confirmed)') for c in DEV[1:])
     d = (f"C {iso(first)}..{iso(end) if ends else 'now'} (evalAt {iso(ev)}); B from {iso(bs)} on {btag or 'no previous tag'}; "
          f"ADO from {iso(af) or 'null'}; other clusters: {others}")
     if ends:
@@ -577,7 +577,7 @@ def a_window():
     slow = [x for x in stale if x not in stale_now]
     if slow: warn.append(f"slow rollout: {', '.join(slow)[:80]} still running 15 minutes after the first candidate sample")
     if stale_now: warn.append(f"pods not updated: {', '.join(stale_now)[:80]} still running")
-    if not w.get('complete', True): warn.append('ADO checked only some later runs')
+    if not w.get('complete', True): warn.append('ADO window end not confirmed: not every other 440 run was checked')
     rec(N, 'warn' if warn else 'pass', '; '.join(warn + [d]), [ADO_UI + BID])
 
 

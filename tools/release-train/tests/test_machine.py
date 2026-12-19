@@ -14,7 +14,7 @@ from unittest import mock
 from release_train import memdsd, releasenotes
 from release_train import state as state_mod
 from release_train.safefly import SafeFly
-from release_train.tz import fmt_pt, parse_iso
+from release_train.tz import fmt_pt, iso, parse_iso
 from tests.fakes import NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World
 from tests.test_core import load_cfg, utc
 from tests.test_memdsd import CURRENT, pin_files
@@ -1079,6 +1079,67 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(w.ado.runs(978), [])
         body = next(e["htmlBody"] for e in w.emails if "] ACTION REQUIRED: dev validation NOT_READY" in e["subject"])
         self.assertIn("READY verdict lacks required check(s): testkube-arc", body)
+
+
+class DeployWindowTest(unittest.TestCase):
+    """The dev skill's deployWindows when other main 440 runs deploy to the dev clusters around the candidate."""
+
+    def windows(self, budget: int, *runs, prs: int = 0) -> tuple:
+        """Drive to dev validation with extra main 440 runs, each (queued, deploying[, finished]) relative to t0, when
+        the candidate (queued 10 minutes before) starts deploying, and `prs` running PR builds. Returns the skill's
+        deployWindows, t0 and the extra runs; the candidate's deploys finish at t0+3h (Arc t0+3h04)."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump()
+        w = d.w
+        w.cfg["ado"]["maxWindowBuilds"] = budget
+        t0, added = w.now, []
+        for queued, deploying, *finished in runs:
+            b = w.ado.add_build(440, queued=t0 + queued)
+            tl = Timeline()
+            stage = tl.stage("Deploy", start=t0 + deploying)
+            for job in w.cfg["ado"]["candidateJobs"].values():
+                tl.job(job, stage, start=t0 + deploying, finish=t0 + deploying + timedelta(minutes=5))
+            w.ado.set_timeline(b["id"], tl)
+            if finished:
+                w.ado.complete(b["id"], when=t0 + finished[0])
+            added.append(b)
+        for _ in range(prs):
+            w.ado.add_build(440, branch="refs/pull/1900/merge", reason="pullRequest")
+        d.candidate()
+        return dict(w.skills.handled)["devValidation"]["deployWindows"], t0, added
+
+    def test_the_earliest_deploy_after_the_candidate_ends_the_window_whatever_the_queue_order(self):
+        # a was queued before b but deployed after it. c was queued after b deployed, so it can't have deployed
+        # before b and isn't read: a budget of 2 timelines is enough.
+        windows, t0, (a, b, c) = self.windows(2, (timedelta(minutes=-5), timedelta(hours=4)),
+                                              (timedelta(minutes=-2), timedelta(hours=3, minutes=30)),
+                                              (timedelta(hours=3, minutes=45), timedelta(hours=4, minutes=10)))
+        for cluster, win in windows.items():
+            self.assertEqual((win["to"], win["replacedBy"], win["complete"]),
+                             (iso(t0 + timedelta(hours=3, minutes=30)), {"buildId": b["id"], "tag": b["buildNumber"]},
+                              True), cluster)
+
+    def test_a_run_queued_before_the_candidate_can_end_its_window(self):
+        # b was queued before the candidate and deployed after it. a finished before the candidate deployed, so it
+        # isn't read: a budget of 1 timeline is enough.
+        windows, t0, (a, b) = self.windows(1, (timedelta(hours=-5), timedelta(hours=-2), timedelta(hours=-1)),
+                                           (timedelta(minutes=-30), timedelta(hours=3, minutes=20)))
+        for cluster, win in windows.items():
+            self.assertEqual((win["to"], win["replacedBy"], win["complete"]),
+                             (iso(t0 + timedelta(hours=3, minutes=20)), {"buildId": b["id"], "tag": b["buildNumber"]},
+                              True), cluster)
+
+    def test_a_window_is_incomplete_when_the_timeline_budget_runs_out(self):
+        # The budget ran out after a, before b, which deployed first: a's deploy is only an upper bound.
+        windows, t0, (a, b) = self.windows(1, (timedelta(minutes=-5), timedelta(hours=4)),
+                                           (timedelta(minutes=-2), timedelta(hours=3, minutes=30)))
+        for cluster, win in windows.items():
+            self.assertEqual((win["to"], win["replacedBy"], win["complete"]),
+                             (iso(t0 + timedelta(hours=4)), {"buildId": a["id"], "tag": a["buildNumber"]}, False),
+                             cluster)
+
+    def test_a_window_is_incomplete_when_an_ado_build_list_is_full(self):
+        windows, _, _ = self.windows(15, prs=100)
+        self.assertEqual({(win["to"], win["complete"]) for win in windows.values()}, {(None, False)})
 
 
 class MergeTest(unittest.TestCase):
