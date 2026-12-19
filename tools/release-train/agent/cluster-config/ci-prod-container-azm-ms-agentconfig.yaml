@@ -1,0 +1,26 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: container-azm-ms-agentconfig
+  namespace: kube-system
+data:
+  schema-version: v1
+  config-version: ver1
+  log-data-collection-settings: |-
+    # Release validation reads ama-metrics logs (ContainerLogV2) and Normal
+    # events (KubeEvents) from Log Analytics. In kube-system, only the
+    # ama-metrics workloads below are collected; other kube-system pods are
+    # dropped. Every other Container Insights setting stays at its default.
+    [log_collection_settings]
+       [log_collection_settings.stdout]
+          enabled = true
+          exclude_namespaces = ["gatekeeper-system"]
+          collect_system_pod_logs = ["kube-system:ama-metrics", "kube-system:ama-metrics-node", "kube-system:ama-metrics-win-node", "kube-system:ama-metrics-ksm", "kube-system:ama-metrics-operator-targets"]
+       [log_collection_settings.stderr]
+          enabled = true
+          exclude_namespaces = ["gatekeeper-system"]
+          collect_system_pod_logs = ["kube-system:ama-metrics", "kube-system:ama-metrics-node", "kube-system:ama-metrics-win-node", "kube-system:ama-metrics-ksm", "kube-system:ama-metrics-operator-targets"]
+       [log_collection_settings.collect_all_kube_events]
+          enabled = true
+       [log_collection_settings.schema]
+          containerlog_schema_version = "v2"

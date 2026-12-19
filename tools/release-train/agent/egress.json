@@ -1,0 +1,24 @@
+{
+  "properties": {
+    "sandboxConfiguration": {
+      "egress": {
+        "mode": "Limited",
+        "allowedHosts": [
+          "dev.azure.com", "*.dev.azure.com", "login.microsoftonline.com", "management.azure.com",
+          "api.github.com", "learn.microsoft.com", "mcr.microsoft.com", "packages.microsoft.com",
+          "*.prometheus.monitor.azure.com", "*.grafana.azure.com", "safeflyv2.live.azure.com", "*.logic.azure.com",
+          "azcliprod.blob.core.windows.net", "azcliextensionsync.blob.core.windows.net",
+          "msazure.pkgs.visualstudio.com", "*.vsblob.vsassets.io",
+          "zlib.net", "gitlab.gnome.org", "services.nvd.nist.gov", "openssl-library.org", "curl.se",
+          "builds.dotnet.microsoft.com"
+        ],
+        "allowedCodeRepositories": ["Github"],
+        "allowedRegistries": [],
+        "allowHttpMcpServerNetworkAccess": false,
+        "httpProxy": null,
+        "vnetConfiguration": null
+      },
+      "packages": null
+    }
+  }
+}

@@ -1,0 +1,58 @@
+toolPermissions:
+  allow: []
+  ask: []
+  deny:
+    # ADO and GitHub writes: the engine does all of them
+    - TriggerBuildPipeline
+    - TriggerReleasePipeline
+    - AzureDevOps
+    - ConnectRepositoryToResourceForAzureDevOps
+    - DisconnectRepositoryFromResourceForAzureDevOps
+    - DisconnectRepositoryFromResourceForGitHub
+    - CreatePullRequest
+    # Azure, Kubernetes, Geneva: the terminal's az is limited to login and tokens
+    - RunAzCliWriteCommands
+    - RunAzCliReadCommands
+    - RunKubectlWriteCommand
+    - RunKubectlReadCommand
+    - ExecuteGenevaAction
+    # IcM
+    - "*Incident*"
+    - "*Postmortem*"
+    - "*RootCause*"
+    - "*RepairItem*"
+    - PostDiscussionEntry
+    - PostInvestigationRecordToIcm
+    - ManageInvestigationRecord
+    - RequestAssistance
+    - DowngradeSeverity
+    - AdjustMitigationTime
+    - UpdateImpactStartTime
+    - UpdateTitleOrSummary
+    - UpdateCustomField
+    # Scheduled tasks: only humans pause, resume or change them
+    - CancelScheduledTask
+    - CreateScheduledMonitoringTask
+    - PauseScheduledTask
+    - ResumeScheduledTask
+    - UpdateScheduledTask
+    # Knowledge, blob, web, delegation, questions
+    - UploadKnowledgeDocument
+    - SaveFileToBlob
+    - FetchWebpage
+    - Agent
+    - RemoteAgent
+    - Task
+    - web_search
+    - AskUserQuestion
+    # Workspace file writes (the Code Access clone is the engine the driver runs)
+    - CreateFile
+    - CreateDirectory
+    - ReplaceStringInFile
+    - MultiReplaceStringInFile
+    # Command strings of every command tool, RunInTerminal included
+    - "bash(*vault.azure.net*)"
+    - "bash(*keyvault*)"
+    - "bash(*uploads.github.com*)"
+    - "bash(*get-credentials*)"
+    - "bash(*command invoke*)"
