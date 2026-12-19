@@ -24,6 +24,7 @@ from urllib.parse import unquote, urlsplit
 import conductor
 from release_train import agentwork
 from release_train import lease as lease_mod
+from release_train import state as state_mod
 from release_train.ado import Ado
 from release_train.github import GitHub
 from release_train.machine import Train
@@ -688,6 +689,22 @@ class SkillRequestTest(unittest.TestCase):
         self.assertEqual((r.code, r.doc["status"], r.doc["request"]),
                          (0, "stopped", {"id": rid, "consumed": False, "outcome": None}))
         self.assertEqual(h.w.requests("bump")[0]["status"], "claimed")
+
+    def test_a_request_in_an_issue_the_train_didnt_open_is_never_claimed(self):
+        h = Harness(self)
+        w, rid = h.w, "rq-0badc0de"
+        rec = {"kind": "bump", "skill": "create-release-version-pr", "inputs": {}, "baseSha": "0badc0de" * 5,
+               "requestedAt": iso(w.now), "deadline": iso(w.now + timedelta(days=1)), "attempts": 0,
+               "maxAttempts": 3, "status": "pending"}
+        st = {"schemaVersion": 1, "cycle": CY, "phase": "BUMP_SKILL", "bump": {"requestId": rid},
+              "requests": {rid: rec}}
+        self.assertEqual(agentwork.pick({CY: st}, w.now), (CY, rid, rec), "a request a worker would claim")
+        body = state_mod.render("x", st)
+        n = w.gh.add_issue(f"Release train {CY}", body, labels=[w.cfg["labels"]["train"]], user="mallory")
+        r = h.run("claim-skill", "--json")
+        self.assertEqual((r.code, r.doc["status"]), (0, "none"))
+        self.assertEqual((h.request_dirs(), h.clones, w.gh.items[n]["body"]), ([], [], body))
+        self.assertEqual([c for c in h.github_writes() if c[1].endswith(f"/issues/{n}")], [])
 
     def test_a_claim_that_cant_take_or_keep_the_lease_claims_nothing(self):
         d, h, rec = at_the_bump(self)

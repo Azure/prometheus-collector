@@ -12,6 +12,7 @@ from datetime import timedelta
 from unittest import mock
 
 from release_train import memdsd, releasenotes
+from release_train import state as state_mod
 from release_train.safefly import SafeFly
 from release_train.tz import fmt_pt, parse_iso
 from tests.fakes import NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World
@@ -323,6 +324,31 @@ class ControlIssueTest(unittest.TestCase):
         w.gh._faults.clear()
         self.assertEqual(w.tick(), 0)
         self.assertEqual(len(w.subjects("ERROR")), 1)
+
+    def test_state_in_issues_the_train_didnt_open_is_ignored(self):
+        # Triage access is enough to label an issue `release-train`; its state block must never drive the train.
+        w = World(utc(2027, 1, 11, 6, 0))  # the first cycle's release slot
+        sha = "0badc0de" * 5
+        build = w.ado.add_build(440, number=HOTFIX_TAG, sha=sha, status="completed", result="succeeded")
+        cycle = {"schemaVersion": 1, "cycle": CY, "phase": "RELEASE_HOLD", "version": "7.7.0", "frozen": True,
+                 "candidate": {"buildId": build["id"], "tag": HOTFIX_TAG, "sha": sha},
+                 "runs": [], "sent": {}, "history": []}
+        bodies = {"control": state_mod.render("x", {"schemaVersion": 1, "control": True}),
+                  "cycle": state_mod.render("x", cycle)}
+        label = w.cfg["labels"]["train"]
+        forged = {w.gh.add_issue(f"Release train {key}", body, labels=[label], user="mallory"): body
+                  for key, body in bodies.items()}
+        errors = w.tick()
+        self.assertIsNone(w.ado.last(978), "978 was queued from state in an issue the train didn't open")
+        self.assertEqual(errors, 0)
+        self.assertGreater(w.control_issue()["number"], max(forged), "the train opens its own control issue")
+        self.assertIsNone(w.cycle_issue(CY))
+        for n, body in forged.items():
+            item = w.gh.items[n]
+            self.assertEqual((item["state"], item["body"], w.bot_comments(n)), ("open", body, []))
+            self.assertIn(f"WARN: #{n} has a release-train state block, but the train didn't open it (@mallory did); "
+                          "ignored", w.logs)
+        self.assertEqual(w.emails, [])
 
 
 class StopResumeTest(unittest.TestCase):
@@ -938,6 +964,36 @@ class CycleTest(unittest.TestCase):
         d.prod_deployed().images_published()
         (notes_n,) = w.open_bot_pulls()
         self.assertIn("listed 1 PR(s) that ship in this release", w.gh.items[notes_n]["body"])
+
+    def test_a_bump_retried_on_the_skills_older_base_never_reverts_main(self):
+        d = Drive(self).go_live().prep().cutoff()
+        w = d.w
+        w.gh.approve(d.dep)
+        w.gh.merge_pr(d.dep)
+        d.later(minutes=15)
+        d.tick()
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.skills.run_pending(), 1)
+        w.gh.push_main({"docs/after-the-skill.md": "kept\n"})
+        w.gh.fail("POST", r"/pulls$", 502)  # the branch is committed on the newer main, then opening its PR fails
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)
+        branch = "bot/release-7.7.0"
+        head = w.gh.refs[branch]
+        self.assertEqual(w.gh.read(branch, "docs/after-the-skill.md"), "kept\n")
+        notes = w.gh.read("main", NOTES_PATH)
+        w.gh.push_main({NOTES_PATH: notes.replace("for AKS clusters", "for AKS and Arc clusters", 1)},
+                       "docs: retitle the release notes")  # the skill's patch now applies only to its own base
+        d.new_subjects()
+        d.later(minutes=15)
+        d.tick()
+        failed = f"{PREFIX} v7.7.0] FAILED: version bump PR could not be prepared"
+        self.assertIn(failed, d.new_subjects())
+        self.assertIn("would revert", html.unescape(next(e["htmlBody"] for e in w.emails if e["subject"] == failed)))
+        self.assertEqual(w.gh.refs[branch], head)
+        self.assertEqual(w.open_bot_pulls(), [])
+        self.assertIn("failed", d.st()["bump"])
 
     def test_a_release_retried_on_a_weekend_waits_for_the_next_business_day(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release()

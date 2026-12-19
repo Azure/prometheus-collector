@@ -17,6 +17,11 @@ class ActorMismatch(Stopped):
     """A write's response names another GitHub account than the agent's: nothing more may be written this run."""
 
 
+class StaleBase(Exception):
+    """A branch already contains newer upstream commits than the base of the commit meant for it: committing would
+    revert them. Nothing was written."""
+
+
 class GitHub:
     API = "https://api.github.com"
 
@@ -353,17 +358,37 @@ class GitHub:
         return None
 
     def commit_files(self, branch: str, base_sha: str, files: dict, message: str, deletions=(),
-                     modes: dict | None = None) -> str:
+                     modes: dict | None = None, *, upstream: str) -> str:
         """Commit "the tree of base_sha + files - deletions" to `branch` and return the branch's new head.
 
         Existing files keep their git mode; new files use `modes[path]` or 100644. The branch is never forced: a new
         branch starts at base_sha; an existing one gets the commit on top of its head when it already contains
         base_sha (nothing is written when its tree is already the new tree), on base_sha when it is behind it, and
-        as a merge commit [head, base_sha] when they diverged. A 422 from the fast-forward ref update (someone else
-        moved the branch) propagates and the caller retries next tick. Every write goes through mutate(), so a stop
-        that lands mid-commit leaves the branch as it was; objects already written stay unreferenced.
+        as a merge commit [head, base_sha] when they diverged. The new tree replaces whatever the head adds to
+        base_sha, so StaleBase is raised, before anything is written, when the head already contains a commit of
+        `upstream` (the branch its PR merges into, e.g. from "Update branch" or an earlier write on a newer base)
+        that base_sha doesn't: the PR would otherwise revert that commit's changes. A 422 from the fast-forward ref
+        update (someone else moved the branch) propagates and the caller retries next tick. Every write goes through
+        mutate(), so a stop that lands mid-commit leaves the branch as it was; objects already written stay
+        unreferenced.
         """
         what = f"{branch} ({message.splitlines()[0]})"
+        head = self.ref_exists(branch)
+        parents = [base_sha]
+        if head:
+            status = self.compare(base_sha, head).get("status")
+            if status in ("ahead", "diverged"):
+                newest = (self.compare(upstream, head).get("merge_base_commit") or {}).get("sha")
+                if (newest and newest != base_sha
+                        and self.compare(base_sha, newest).get("status") in ("ahead", "diverged")):
+                    raise StaleBase(f"{branch} already contains {upstream} commit {newest[:8]}, which the new "
+                                    f"commit's base {base_sha[:8]} lacks: committing would revert the changes "
+                                    "in between")
+            if status in ("ahead", "identical"):
+                parents = [head]
+            elif status != "behind":
+                parents = [head, base_sha]
+        head_tree = self.get_commit(head)["tree"]["sha"] if parents == [head] else None
         base_tree = self.get_commit(base_sha)["tree"]["sha"]
         tree = []
         for path, content in sorted(files.items()):
@@ -377,16 +402,8 @@ class GitHub:
             tree.append({"path": path, "mode": self.path_mode(base_tree, path) or "100644", "type": "blob", "sha": None})
         new_tree = self.mutate("POST", self.rp("/git/trees"), {"base_tree": base_tree, "tree": tree},
                                f"create the tree for {what}", needs_result=True)
-        head = self.ref_exists(branch)
-        parents = [base_sha]
-        if head:
-            status = self.compare(base_sha, head).get("status")
-            if status in ("ahead", "identical"):
-                if self.get_commit(head)["tree"]["sha"] == new_tree["sha"]:
-                    return head
-                parents = [head]
-            elif status != "behind":
-                parents = [head, base_sha]
+        if head_tree == new_tree["sha"]:
+            return head
         commit = self.mutate("POST", self.rp("/git/commits"),
                              {"message": message, "tree": new_tree["sha"], "parents": parents},
                              f"create the commit for {what}", needs_result=True)

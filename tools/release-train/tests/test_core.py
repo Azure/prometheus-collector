@@ -9,7 +9,7 @@ from unittest import mock
 
 from release_train import commands, net, state, tz
 from release_train.cycle import fill_template
-from release_train.github import ActorMismatch, GitHub
+from release_train.github import ActorMismatch, GitHub, StaleBase
 from release_train.guard import DryRunStop, Guard, Stopped
 from release_train.notifier import ApprovalTracker, Email, Link, Notifier, Table, approval_email
 from release_train.schedule import Calendar
@@ -473,7 +473,7 @@ class GitHubClientTests(unittest.TestCase):
         base, branch = fake.refs["main"], "bot/release-7.7.0"
 
         def write(version, base_sha):
-            return gh.commit_files(branch, base_sha, {VERSION_PATH: version}, "chore: release 7.7.0")
+            return gh.commit_files(branch, base_sha, {VERSION_PATH: version}, "chore: release 7.7.0", upstream="main")
 
         first = write("7.7.0\n", base)
         self.assertEqual(fake.commits[first]["parents"], [base])
@@ -489,6 +489,44 @@ class GitHubClientTests(unittest.TestCase):
         fourth = write("7.7.1\n", new_base)
         self.assertEqual(fake.commits[fourth]["parents"], [new_base], "behind: the commit goes on the new base")
         self.assertEqual(fake.refs[branch], fourth)
+
+    def test_a_write_never_reverts_main_commits_the_branch_already_has(self):
+        from tests.fakes import OWNER, REPO, VERSION_PATH, FakeGitHub
+
+        fake = FakeGitHub(lambda: utc(2027, 1, 8, 21))
+        fake.seed()
+        old, branch = fake.refs["main"], "bot/release-7.7.0"
+
+        def write(base_sha, version="7.7.0\n", dry_run=False):
+            gh = GitHub("t", OWNER, REPO, Guard(dry_run, lambda _m: None), lambda _m: None, request=fake.request,
+                        raw=fake.raw)
+            return gh.commit_files(branch, base_sha, {VERSION_PATH: version}, "chore: release 7.7.0", upstream="main")
+
+        def refused(base_sha):
+            for dry_run in (False, True):
+                with self.subTest(base=base_sha[:8], dry_run=dry_run):
+                    head, objects, calls = fake.refs[branch], len(fake.commits), len(fake.calls)
+                    with self.assertRaisesRegex(StaleBase, "would revert"):
+                        write(base_sha, "7.7.9\n", dry_run)
+                    self.assertEqual((fake.refs[branch], len(fake.commits)), (head, objects))
+                    self.assertEqual([c[:2] for c in fake.calls[calls:] if c[0] != "GET"], [], "nothing written")
+
+        first = write(old)
+        new = fake.push_main({"docs/new.md": "new\n"})
+        on_new = write(new)
+        self.assertEqual(fake.commits[on_new]["parents"], [first, new])
+        refused(old)  # a fallback to an older base after the branch got a newer main
+
+        update = fake.put_commit(fake.put_tree(dict(fake.files_at(new), **{VERSION_PATH: fake.files_at(first)[
+            VERSION_PATH]})), [first, new], "Merge branch 'main' into bot/release-7.7.0")
+        fake.refs[branch] = update  # "Update branch" on the PR: main is the merge's second parent
+        refused(old)
+        child = write(new, "7.7.1\n")
+        self.assertEqual(fake.commits[child]["parents"], [update], "the base the branch has is fine")
+        newer = fake.push_main()
+        last = write(newer, "7.7.2\n")
+        self.assertEqual(fake.commits[last]["parents"], [child, newer], "a newer base is merged in")
+        self.assertEqual(fake.read(branch, "docs/new.md"), "new\n")
 
     def test_rest_raw_returns_every_http_status_unguarded(self):
         seen = []

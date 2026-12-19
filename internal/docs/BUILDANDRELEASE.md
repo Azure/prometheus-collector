@@ -142,12 +142,12 @@ The train emails each approval as soon as it starts waiting, at any hour, with a
 
 ### Commands
 
-Comment a command on a release-train issue, at the start of a line. Only users with write access or above can use them, and the train replies to each. If the train can't handle a command yet, for example because it can't read your permission, it retries on later ticks. A pending `/release stop` blocks every automated change until it's handled; any other command is dropped with a reply after a day.
+Comment a command on one of the train's issues (the control issue or a tracking issue), at the start of a line. The train ignores commands on other issues, even ones labelled `release-train`. Only users with write access or above can use them, and the train replies to each. If the train can't handle a command yet, for example because it can't read your permission, it retries on later ticks. A pending `/release stop` blocks every automated change until it's handled; any other command is dropped with a reply after a day.
 
 | Command | Where | What it does |
 |---|---|---|
-| `/release stop [--cancel-pending] <reason>` | Any open release-train issue | Stops the train. See [Stop and resume](#stop-and-resume) |
-| `/release resume` | Any open release-train issue | Resumes it |
+| `/release stop [--cancel-pending] <reason>` | Control issue or any open tracking issue | Stops the train. See [Stop and resume](#stop-and-resume) |
+| `/release resume` | Control issue or any open tracking issue | Resumes it |
 | `/release retry` | Tracking issue | Retries the current step: the ME/mdsd/MA upgrade, the bump skill, the candidate build, 979, a validation, 978 or a rollout |
 | `/release skip` | Tracking issue | Ends the cycle and closes an unmerged bump PR. Runs already queued keep going; cancel them in ADO if needed |
 | `/release restart` | Tracking issue | Starts the cycle again from the cutoff, with the minor version after `otelcollector/VERSION` on `main`. Use it after an emergency release, or to release a skipped cycle |
@@ -157,7 +157,7 @@ Comment a command on a release-train issue, at the start of a line. Only users w
 ### Stop and resume
 
 Stop the train at any time, for example to ship an emergency release. Either of these works:
-- comment `/release stop <reason>` on any open release-train issue
+- comment `/release stop <reason>` on the control issue or any open tracking issue
 - add the `release-train-stopped` label to any open release-train issue
 
 A stop halts everything the train does, including approval emails and reminders. One email lists the runs in flight, their pending approvals and the open bot PRs, and says how to cancel an EV2 rollout.

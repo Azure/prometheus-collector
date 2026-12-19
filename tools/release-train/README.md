@@ -20,7 +20,7 @@ The Azure SRE Agent `ci-prom-release-train` runs two scheduled tasks as its cust
 [Agent runtime](#agent-runtime) has the details.
 
 All state lives in GitHub:
-- Issues labelled `release-train` hold it as hidden JSON in the issue body:
+- Issues the train opened (as `agent.githubActor`) and labelled `release-train` hold it as hidden JSON in the issue body. The train ignores state in any other issue, so the label alone, which triage access can add, never gives control of the train:
   - The **Release train control** issue holds the train-wide state: the stop record, email dedup, approval waits, processed comments, and runs queued outside the train.
   - Each cycle has a tracking issue holding that cycle's state, including its skill requests.
 - Two refs outside `refs/heads`:
@@ -318,7 +318,7 @@ Hard stop: comment `/release stop <reason>`, then pause both tasks in the agent 
 | `ado.rolloutParameters` | Template parameters for 1196 and 1205 |
 | `ado.candidateJobs`, `devClusters` | Which 440 jobs deploy to which dev cluster (ci-dev-aks-mac-eus, ci-dev-aks-tests, ciprom-dev-aks-otlp and ci-dev-arc-wcus), and which branches deploy there. Every cluster's deploy window comes from these jobs, and the dev skill gets one window per cluster as `deployWindows`. The skill checks the ci-dev-aks-mac-eus window against AMW |
 | `ado.releaseProdStage`, `releasePushStage`, `aksProdStage` | Stage names the train watches |
-| `agent` | The managed identity's client ID (`uamiClientId`), the GitHub account every write must come from (`githubActor`), and the agent's portal URL for email links (`portalUrl`) |
+| `agent` | The managed identity's client ID (`uamiClientId`), the GitHub account every write must come from (`githubActor`), and the agent's portal URL for email links (`portalUrl`). The train reads state and commands only from issues `githubActor` opened, so changing it makes the train ignore its open issues and start again with a new control issue |
 | `lease` | The lease's lifetime (`ttlMinutes`, 20), when to renew it (`renewBelowMinutes`, 10), when a stalled run stops writing (`minRemainingMinutes`, 5), how many old lease refs to keep (`keepEpochs`), how often a run re-reads the lease refs (`reReadSeconds`), and how long `--wait-lock` waits (`waitLockSeconds`) |
 | `agentwork` | Skill requests: the deadline per kind (`deadlineHours`), `maxAttempts`, how long a claim lasts (`claimMinutes`), where request directories go (`requestsRoot`), and how long they're kept (`retainDays`) |
 | `skills`, `guardrails` | Each kind's skill name, and the paths each PR-producing skill may change |

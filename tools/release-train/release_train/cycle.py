@@ -21,6 +21,7 @@ from . import skills as skills_mod
 from . import state as state_mod
 from . import verdict as verdict_mod
 from .config import safefly_ready
+from .github import StaleBase
 from .guard import DryRunStop, Stopped, StopUnknown
 from .net import HttpError
 from .notifier import Email, Link, Table, subject
@@ -968,7 +969,12 @@ class CycleRunner:
                   + ("\n\nThe Windows ME/MA bump moved to the next cycle: its packages weren't uploaded to their "
                      "draft releases in time." if md.get("deferred") else ""))
         body = fill_template(self.file_at(TEMPLATE_PATH, base), description, footer)
-        sha = self.gh.commit_files(branch, base, changed, title)
+        try:
+            sha = self.gh.commit_files(branch, base, changed, title, upstream=self.base_branch)
+        except StaleBase as exc:
+            self._memdsd_fail(md, "failed",
+                              f"could not commit the upgrade change from skill request {out.run_id}: {exc}", link)
+            return
         if not sha:
             return
         existing = self.gh.pulls_for_head(branch)
@@ -1072,7 +1078,10 @@ class CycleRunner:
         body = fill_template(self.file_at(TEMPLATE_PATH, base), out.text("pr-body.md") or f"Release {self.version}.",
                              footer)
         branch = BUMP_BRANCH.format(self.version)
-        sha = self.gh.commit_files(branch, base, files, title)
+        try:
+            sha = self.gh.commit_files(branch, base, files, title, upstream=self.base_branch)
+        except StaleBase as exc:
+            return self._bump_failed(bump, out.run_id, f"the skill's change can't be committed: {exc}", link)
         if not sha:
             return False
         existing = self.gh.pulls_for_head(branch)
@@ -1808,7 +1817,12 @@ class CycleRunner:
             self.event(f"{NOTES_PATH} has no `<TBD>` image tags to fill")
             return
         branch = NOTES_BRANCH.format(self.version)
-        sha = self.gh.commit_files(branch, main, {NOTES_PATH: new}, NOTES_TITLE.format(self.version))
+        try:
+            sha = self.gh.commit_files(branch, main, {NOTES_PATH: new}, NOTES_TITLE.format(self.version),
+                                       upstream=self.base_branch)
+        except StaleBase as exc:  # the branch got a newer main after this tick read main: the next tick redoes it
+            self.log(f"WARN: not committing {branch} this tick: {exc}")
+            return
         if not sha:
             return
         rn.update(branch=branch, headSha=sha, filled=changes, regeneratedFor=main, late=late, problems=problems)

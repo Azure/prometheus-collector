@@ -140,6 +140,7 @@ class Train:
         self.labels = cfg["labels"]
         self.limits = cfg.get("limits") or {}
         self.bots = {b.lower() for b in cfg.get("botLogins") or []}
+        self.actor = cfg["agent"]["githubActor"].strip().lower()
         guard.stop_check = self._stop_check
         self.runners: dict = {}
         self.cycle_states: dict = {}
@@ -299,6 +300,16 @@ class Train:
         login = (login or "").lower()
         return login.endswith("[bot]") or login in self.bots or login.replace("[bot]", "") in self.bots
 
+    def _train_issue(self, issue: dict) -> bool:
+        """True when the train opened the issue (as agent.githubActor). Only those issues hold its state and take its
+        commands: the `release-train` label alone (triage access) never gives control of the train."""
+        login = ((issue.get("user") or {}).get("login") or "").lower()
+        if login == self.actor:
+            return True
+        self.log(f"WARN: #{issue['number']} has a release-train state block, but the train didn't open it "
+                 f"(@{login or 'unknown'} did); ignored")
+        return False
+
     def load(self) -> list:
         """Read the control issue and every cycle's tracking issue. Returns (where, error) problems to report."""
         label = self.labels["train"]
@@ -311,7 +322,7 @@ class Train:
         for number in sorted(found):
             issue = found[number]
             st = state_mod.extract(issue.get("body"))
-            if not isinstance(st, dict):
+            if not isinstance(st, dict) or not self._train_issue(issue):
                 continue
             if st.get("control"):
                 controls.append((issue, st))
@@ -356,7 +367,7 @@ class Train:
         for number in sorted(found):
             issue = found[number]
             st = state_mod.extract(issue.get("body"))
-            if not isinstance(st, dict):
+            if not isinstance(st, dict) or not self._train_issue(issue):
                 continue
             if st.get("control"):
                 controls.append((issue, st))

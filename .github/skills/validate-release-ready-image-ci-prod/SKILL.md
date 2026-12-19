@@ -59,7 +59,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `pod-status` | 7 | Step 1 at `evalAt`: in KubePodInventory, every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
 | `pod-restarts` | 7 | Step 2: AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
 | `container-logs` | 8 | Step 3: ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. |
-| `probes` | 8 | Step 4: liveness and readiness probe counts in the chart templates at the candidate's commit (the tag's trailing sha8) are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` events in C: none pass, startup-only or at B's rate warn, otherwise fail. |
+| `probes` | 8 | Step 4: liveness and readiness probe counts in the chart templates at the candidate's commit (the tag's trailing sha8) are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` probe failures in C and B come from KubeEvents `Count` increases: each update of an event (a new `LastSeen`) adds its increase over the event's previous update, looked up over 28 days; an update with no earlier one adds its full `Count` if the event started in the last 27 days, otherwise 1. None in C pass; all within 10 minutes after a container start, or an hourly rate no higher than B's, warn; otherwise fail. The check is skipped if the event query hits its 50,000-row limit. |
 | `config-sources` | 9 | Step 5a: every scrape job at `tB` (5 minutes before the first candidate sample) still exists at `tC = evalAt − 5m`; no `up` series has an unresolved `$`, `NODE_NAME` or `NODE_IP` in `instance`. |
 | `replicaset-config` | 9 | Step 5b: every non-node job at `tC`, including jobs new since `tB`: no target newly down (every `up` sample 0 for 30 minutes), compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB` (any down target in a new job), fails; the same targets still down warn, such as the reference-app jobs that are down on ci-prod. Jobs present at both times: no unexplained scrape interval change; target count changes are noted. |
 | `daemonset-config` | 9 | Step 5c: node jobs (every instance is a node name or IP, including `custom-kubelet-win` and `custom-cadvisor`): the down rule for every node job at `tC`; the interval rule and node coverage kept for jobs present at both times. Env substitution is checked on `node-configmap`/`windows-node-configmap` targets when they exist; ci-prod has none, so the details say there is no evidence for it. |
@@ -651,14 +651,14 @@ PY
 
 ### 6. Container Insights (Log Analytics)
 
-Saves pod inventory, events and log signatures for blocks 7 and 8.
+Saves pod inventory, events, `Unhealthy` event updates and log signatures for blocks 7 and 8.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" || exit 1
 test -n "$START" || echo 'no candidate window: run the deploy-window block first'
 test -n "$START" && la 'KubePodInventory | where ClusterName == "ci-prod-aks-mac-weu" and Namespace == "kube-system" and Name startswith "ama-metrics" | summarize arg_max(TimeGenerated, PodStatus, ContainerStatus, ContainerStatusReason, ControllerName, ControllerKind) by Name, ContainerName' "$P_FROM/$EVAL" > kpi.json 2> kpi.err
 test -n "$START" && la 'KubePodInventory | where ClusterName == "ci-prod-aks-mac-weu" and Namespace == "kube-system" and Name startswith "ama-metrics" | summarize by Name, ContainerName, ContainerStartTime, ContainerLastStatus | take 5000' "$B_START/$EVAL" > kpic.json 2> kpic.err
-test -n "$START" && la 'KubeEvents | where ClusterName == "ci-prod-aks-mac-weu" and Namespace == "kube-system" and Name startswith "ama-metrics" and Reason in ("BackOff", "OOMKilling", "Killing", "Failed", "Unhealthy") | summarize Count = max(Count), LastSeen = max(LastSeen) by Name, Reason, Message = substring(Message, 0, 300), FirstSeen | take 5000' "$B_START/$(date -u +%FT%TZ)" > ev.json 2> ev.err
+test -n "$START" && la 'KubeEvents | where ClusterName == "ci-prod-aks-mac-weu" and Namespace == "kube-system" and Name startswith "ama-metrics" and Reason in ("BackOff", "OOMKilling", "Killing", "Failed") | summarize Count = max(Count), LastSeen = max(LastSeen) by Name, Reason, Message = substring(Message, 0, 300), FirstSeen | take 5000' "$B_START/$(date -u +%FT%TZ)" > ev.json 2> ev.err
 python3 - <<'PY'
 from rt import *
 if START and CP and BEND:
@@ -681,11 +681,24 @@ union
  | extend kind = "sig" | take 3000)'''
     q = q.replace('S_ISO', iso(BEND)).replace('CP_ISO', iso(CP)).replace('RES_ID', CLUSTER_ID.lower())
     with open(p('q-logs.kql'), 'w') as o: o.write(q)
+if START and CP:
+    q = r'''let b0 = datetime(B0_ISO);
+let un = KubeEvents
+| where ClusterName == "ci-prod-aks-mac-weu" and Namespace == "kube-system" and Name startswith "ama-metrics" and Reason == "Unhealthy"
+| extend Msg = iff(Message startswith "(combined from similar events)", "(combined from similar events)", substring(Message, 0, 300))
+| summarize by Name, Msg, FirstSeen, LastSeen, Count;
+// every update since b0, plus the last update before b0 of each event updated since then (its previous Count)
+union (un | where LastSeen >= b0),
+    (un | where LastSeen < b0 | join kind=leftsemi (un | where LastSeen >= b0 | distinct Name, Msg, FirstSeen) on Name, Msg, FirstSeen
+    | summarize LastSeen = max(LastSeen), Count = max(Count) by Name, Msg, FirstSeen)
+| take 50000'''
+    with open(p('q-un.kql'), 'w') as o: o.write(q.replace('B0_ISO', iso(ts(WIN.get('bStart')) or CP)))
 PY
 test -s q-logs.kql && la "$(cat q-logs.kql)" "$B_START/$EVAL" > logs.json 2> logs.err
+test -s q-un.kql && la "$(cat q-un.kql)" P28D > un.json 2> un.err
 python3 - <<'PY'
 from rt import *
-for s in ('kpi', 'kpic', 'ev', 'logs'):
+for s in ('kpi', 'kpic', 'ev', 'un', 'logs'):
     r = rows(s)
     print(f"{s}: " + (f'unreadable ({why(s)})' if r is None else f'{len(r)} rows'))
 PY
@@ -817,6 +830,32 @@ def at_start(pod, a, b, c=None):
 def short(s): return re.sub(r'[^A-Za-z0-9 _.:=,/()-]', '', str(s))[:60]
 
 
+def unhealthy(rs):
+    # Count is cumulative per event (Name, Msg, FirstSeen): each update adds its increase over the previous one, at its LastSeen.
+    sr, old = {}, now() - dt.timedelta(days=27)
+    for x in rs:
+        f, l = ts(x.get('FirstSeen')), ts(x.get('LastSeen'))
+        try: k = round(float(x.get('Count')))
+        except Exception: continue
+        if f and l: sr.setdefault((x.get('Name'), x.get('Msg'), f), set()).add((l, k))
+    nc = nb = unk = 0
+    pods, early = set(), True
+    for (pod, _, f), us in sr.items():
+        pl = pk = None
+        for l, k in sorted(us):
+            if pk is not None: d, lo = k - pk, pl
+            elif f >= old: d, lo = k, f  # the event started inside the 28-day lookback
+            else: d, lo = 1, None  # earlier count unknown: at least 1
+            pl, pk = l, max(k, pk or 0)  # a running maximum never counts interleaved duplicates twice
+            if d <= 0: continue
+            if CP <= l <= EVAL:
+                nc, unk = nc + d, unk + (lo is None)
+                pods.add(str(pod))
+                early = early and lo is not None and at_start(pod, l if d == 1 else lo, l)
+            elif B0 and BEND and B0 <= l < BEND: nb, unk = nb + d, unk + (lo is None)
+    return nc, nb, unk, pods, early
+
+
 def a_logs():
     n, rs = NS[0], rows('logs')
     if rs is None: return rec(n, 'skipped', f"ContainerLogV2 query failed: {why('logs')}", fix=nofix('la', why('logs')))
@@ -851,23 +890,24 @@ def a_probes():
         elif BSHA and not b.strip(): miss.append(f'{f}.yaml unreadable at B {BSHA}')
         elif cc[0] < bb[0] or cc[1] < bb[1]: issues.append(f'{f}.yaml has {cc[0]} liveness/{cc[1]} readiness probes, {"B" if b.strip() else "reference"} has {bb[0]}/{bb[1]}')
         cnt.append(f'{f.replace("ama-metrics-", "")} {cc[0]}/{cc[1]}')
-    ev = rows('ev')
-    if ev is None: miss.append(f"KubeEvents: {why('ev')}")
-    un = [x for x in ev or [] if x.get('Reason') == 'Unhealthy' and ts(x.get('LastSeen'))]
-    c = [x for x in un if CP <= ts(x.get('LastSeen')) <= EVAL]
-    b = [x for x in un if B0 and BEND and B0 <= ts(x.get('LastSeen')) < BEND]
-    d = f"probe counts {', '.join(cnt)} ({f'B {BSHA}' if BSHA else 'B commit unknown: compared with reference counts'}); Unhealthy event groups: C {len(c)}, B {len(b)}"
-    if c and ev is not None:
+    u, nc, ud = rows('un'), 0, ''
+    if u is None: miss.append(f"KubeEvents: {why('un')}")
+    elif len(u) >= 50000: miss.append('KubeEvents: the Unhealthy query hit its 50000-row limit')
+    else:
+        nc, nb, unk, pods, early = unhealthy(u)
         hc, hb = max((EVAL - CP).total_seconds(), 300) / 3600, max((BEND - B0).total_seconds(), 300) / 3600 if B0 and BEND else 0
-        if all(at_start(x.get('Name'), ts(x.get('FirstSeen')) or ts(x.get('LastSeen')), ts(x.get('LastSeen'))) for x in c):
-            d += '; all within 10 minutes after a container start'
-        elif b and len(c) / hc <= len(b) / hb:
-            d += f'; at or below the B rate ({len(c) / hc:.2f} vs {len(b) / hb:.2f} per hour)'
-        else:
-            issues.append(f"Unhealthy events in C: {', '.join(sorted({str(x.get('Name')) for x in c}))[:150]}")
+        ud = (f"; Unhealthy probe failures, from Count increases: C {nc} in {hc:.1f}h, " + (f'B {nb} in {hb:.1f}h' if B0 and BEND else 'no B window')
+              + (f"; {unk} update{'s' if unk > 1 else ''} with no earlier count in the 28-day lookback counted as 1" if unk else ''))
+        if nc and early: ud += '; all within 10 minutes after a container start'
+        elif nc and nb and nc / hc <= nb / hb: ud += f'; at or below the B rate ({nc / hc:.2f} vs {nb / hb:.2f} per hour)'
+        elif nc: issues.append(f"Unhealthy probe failures in C: {', '.join(sorted(pods))[:150]}")
+    d = f"probe counts {', '.join(cnt)} ({f'B {BSHA}' if BSHA else 'B commit unknown: compared with reference counts'})" + ud
     if issues: return rec(n, 'fail', '; '.join(issues) + '; ' + d, fix='Fix the ama-metrics probes or the probe failures (see details), then comment /release retry')
-    if miss: return rec(n, 'skipped', 'missing evidence: ' + '; '.join(miss) + '; ' + d, fix=nofix('la', why('ev')) if ev is None else 'Check that the repository clone has the candidate and B commits and can read their chart templates, then comment /release retry')
-    rec(n, 'warn' if c or not BSHA else 'pass', d)
+    if miss:
+        fx = (nofix('la', why('un')) if u is None else 'Look at the ama-metrics Unhealthy events in KubeEvents (50000 or more updates since B started), fix the probe failures, then comment /release retry'
+              if len(u) >= 50000 else 'Check that the repository clone has the candidate and B commits and can read their chart templates, then comment /release retry')
+        return rec(n, 'skipped', 'missing evidence: ' + '; '.join(miss) + '; ' + d, fix=fx)
+    rec(n, 'warn' if nc or not BSHA else 'pass', d)
 
 
 if not EVAL: nowin(NS)

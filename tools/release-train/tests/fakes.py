@@ -220,11 +220,12 @@ class FakeGitHub(_Recorder):
         return seen
 
     def merge_base(self, a: str, b: str) -> str | None:
-        anc = self.ancestors(self.resolve(b))
-        for sha in self.first_parents(self.resolve(a)):
-            if sha in anc:
-                return sha
-        return None
+        """The newest common ancestor (commits are stored parents first, so the newest is the last stored)."""
+        common = self.ancestors(self.resolve(a)) & self.ancestors(self.resolve(b))
+        if not common:
+            return None
+        order = {sha: i for i, sha in enumerate(self.commits)}
+        return max(common, key=order.__getitem__)
 
     def changed(self, base_sha: str | None, head_sha: str) -> tuple:
         old = self.trees[self.commits[base_sha]["tree"]] if base_sha else {}
@@ -802,13 +803,16 @@ class FakeGitHub(_Recorder):
             if not base or not head:
                 raise self._missing(method, url)
             if base == head:
-                return {"status": "identical", "ahead_by": 0, "behind_by": 0, "total_commits": 0, "commits": []}
-            mb = self.merge_base(head, base)
-            ahead = list(itertools.takewhile(lambda s: s != mb, self.first_parents(head)))
-            behind = list(itertools.takewhile(lambda s: s != mb, self.first_parents(base)))
+                return {"status": "identical", "ahead_by": 0, "behind_by": 0, "total_commits": 0, "commits": [],
+                        "merge_base_commit": self._commit_summary(base)}
+            order = {sha: i for i, sha in enumerate(self.commits)}
+            ahead = sorted(self.ancestors(head) - self.ancestors(base), key=order.__getitem__)
+            behind = self.ancestors(base) - self.ancestors(head)
             status = "ahead" if not behind else "behind" if not ahead else "diverged"
+            mb = self.merge_base(head, base)
             return {"status": status, "ahead_by": len(ahead), "behind_by": len(behind),
-                    "total_commits": len(ahead), "commits": [self._commit_summary(s) for s in reversed(ahead)]}
+                    "total_commits": len(ahead), "commits": [self._commit_summary(s) for s in ahead],
+                    "merge_base_commit": self._commit_summary(mb) if mb else None}
 
         # releases
         m = match(r"/releases/tags/(.+)")
@@ -1116,7 +1120,7 @@ class SkillBot:
         done = 0
         while True:
             cycles = {}
-            for issue in w.issues(w.cfg["labels"]["train"]):
+            for issue in w.train_issues(w.cfg["labels"]["train"]):
                 st = state_mod.extract(issue["body"]) or {}
                 if st.get("cycle"):
                     cycles[st["cycle"]] = (issue, st)
@@ -1296,8 +1300,12 @@ class World:
                 and (label is None or label in {x["name"] for x in i["labels"]})]
         return rows
 
+    def train_issues(self, label: str | None = None, state: str = "open") -> list:
+        """The issues the train opened (as the bot): the only ones it reads state from."""
+        return [i for i in self.issues(label, state) if i["user"]["login"] == BOT]
+
     def control_issue(self) -> dict | None:
-        rows = [i for i in self.issues(state="all") if (state_mod.extract(i["body"]) or {}).get("control")]
+        rows = [i for i in self.train_issues(state="all") if (state_mod.extract(i["body"]) or {}).get("control")]
         return rows[0] if rows else None
 
     def control_state(self) -> dict:
@@ -1305,7 +1313,7 @@ class World:
         return (state_mod.extract(issue["body"]) or {}) if issue else {}
 
     def cycle_issue(self, cycle_id: str) -> dict | None:
-        for issue in self.issues(state="all"):
+        for issue in self.train_issues(state="all"):
             if (state_mod.extract(issue["body"]) or {}).get("cycle") == cycle_id:
                 return issue
         return None
@@ -1317,7 +1325,7 @@ class World:
     def requests(self, kind: str | None = None) -> list:
         """Every skill request in the cycle states (oldest first), optionally of one kind, with its id and cycle."""
         rows = []
-        for issue in self.issues(state="all"):
+        for issue in self.train_issues(state="all"):
             st = state_mod.extract(issue["body"]) or {}
             for rid, rec in (st.get("requests") or {}).items():
                 if kind is None or rec.get("kind") == kind:
