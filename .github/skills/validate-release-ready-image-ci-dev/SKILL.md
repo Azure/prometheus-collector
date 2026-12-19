@@ -66,8 +66,8 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `container-logs` | 7 | ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. |
 | `probes` | 7 | Liveness and readiness probe counts in the chart templates are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` events in C: none pass, startup-only or at B's rate warn, otherwise fail. |
 | `config-sources` | 8 | Every scrape job at `start − 5m` still exists at `evalAt − 5m`; no `up` series has an unresolved `$`, `NODE_NAME` or `NODE_IP` in `instance`. |
-| `replicaset-config` | 8 | Non-node jobs: no target newly down, compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB`, fails; the same targets still down warn. No unexplained scrape interval change; target count changes are noted. |
-| `daemonset-config` | 8 | Node jobs (every instance is a node name or IP): the down and interval rules, node coverage kept, and `node-configmap`/`windows-node-configmap` labels resolved to real node names and IPs. |
+| `replicaset-config` | 8 | Every non-node job at `tC`, including jobs new since `tB`: no target newly down (every `up` sample 0 for 30 minutes), compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB` (any down target in a new job), fails; the same targets still down warn. Jobs present at both times: no unexplained scrape interval change; target count changes are noted. |
+| `daemonset-config` | 8 | Node jobs (every instance is a node name or IP): the down rule for every node job at `tC`; the interval rule and node coverage kept for jobs present at both times; and `node-configmap`/`windows-node-configmap` labels resolved to real node names and IPs. |
 | `metrics-ingestion` | 9 | `count(up)`, `count(kube_pod_info)` and `count(scrape_samples_scraped)` are above 0 at `evalAt`. |
 | `grafana-data` | 9 | Each key dashboard metric has series at `evalAt`, and `count(up)` has no gap over 10 minutes outside the avoid window. |
 | `grafana-dashboards` | 10 | Grafana API: the data source points at this AMW, and the panels of the `azure-managed-prometheus` dashboards return data (error, throttling and swap panels may be empty). Optional. |
@@ -870,13 +870,15 @@ def a_config():
     d = f"{len(jobs['b'])} jobs at tB, {len(jobs['c'])} at tC" + (f"; new: {', '.join(new)[:150]}" if new else '')
     rec(NS[0], 'fail' if issues else 'pass', '; '.join(issues + [d]), fix=FIX)
     for n, sel in ((NS[1], lambda j: j not in node), (NS[2], lambda j: j in node)):
-        js = sorted(j for j in set(jobs['b']) & set(jobs['c']) if sel(j))
+        cj = sorted(j for j in jobs['c'] if sel(j))
+        js = [j for j in cj if j in jobs['b']]
         fails, warns, notes = [], [], []
         nd, both = [], []
-        for j in js:
+        for j in cj:
             db, dc = down['b'].get(j, set()), down['c'].get(j, set())
             up = sorted(i for i in dc - db if (j, i) in upb)
-            if up or len(dc) > len(db): nd.append(f"{j} ({', '.join(up) or f'{len(db)}->{len(dc)} targets down'})")
+            what = ', '.join(up) or (f'{len(db)}->{len(dc)} targets down' if j in jobs['b'] else f'new since tB, {len(dc)} targets down')
+            if up or len(dc) > len(db): nd.append(f'{j} ({what})')
             elif dc: both.append(f'{j} ({len(dc)})')
         if nd: fails.append(f"newly down: {'; '.join(nd)[:200]}")
         if both: warns.append(f"same targets still down: {', '.join(both)[:150]}")
@@ -899,7 +901,7 @@ def a_config():
                 if badv: fails.append(f"env substitution: {', '.join(badv)[:200]}")
                 else: notes.append(f'{job} labels resolved on {len(ms)} targets')
             notes.append(f"nodes linux {cls['c']['linux']}, windows {cls['c']['windows']}")
-        d = f"{len(js)} {'node' if n == NS[2] else 'non-node'} jobs compared"
+        d = f"{len(cj)} {'node' if n == NS[2] else 'non-node'} jobs at tC checked for down targets, {len(js)} also at tB compared"
         st = 'fail' if fails else 'warn' if warns else 'pass'
         rec(n, st, '; '.join(fails + warns + notes + [d]), fix=FIX)
 
