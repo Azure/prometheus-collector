@@ -165,18 +165,23 @@ func SetBearerTokenFileConfig(yamlConfigFile string, tokenFile string) error {
 	return os.WriteFile(yamlConfigFile, out, fs.FileMode(0644))
 }
 
-// addKubeStateAuthIfEnabled adds the service account token to the kube-state-metrics job when
-// the ksm-config options turn on kube-state-metrics' auth_filter. Without auth_filter the job
-// is left unchanged.
+// addKubeStateAuthIfEnabled adds the least-privilege ama-metrics-ksm-scraper token to the
+// kube-state-metrics job when the ksm-config options turn on kube-state-metrics' auth_filter.
+// The kube-state-metrics endpoint is plain HTTP, so the collector's own service account token
+// is never sent to it; the scraper identity can only GET the /metrics non-resource URL.
+// Without auth_filter the job is left unchanged.
 func addKubeStateAuthIfEnabled() {
 	if strings.ToLower(os.Getenv("AZMON_KSM_AUTH_FILTER_ENABLED")) != "true" {
 		return
 	}
-	if err := SetBearerTokenFileConfig(kubeStateDefaultFile, serviceAccountTokenFilePath); err != nil {
+	if _, err := os.Stat(ksmScraperTokenFilePath); err != nil {
+		log.Printf("kube-state-metrics auth_filter is enabled but the scraper token %s is not available yet; the target will report down until it is mounted: %v\n", ksmScraperTokenFilePath, err)
+	}
+	if err := SetBearerTokenFileConfig(kubeStateDefaultFile, ksmScraperTokenFilePath); err != nil {
 		log.Printf("kube-state-metrics auth_filter is enabled but the scrape job could not be updated with credentials; the target will report 401: %v\n", err)
 		return
 	}
-	log.Println("kube-state-metrics auth_filter is enabled; scraping kube-state-metrics with the service account token")
+	log.Println("kube-state-metrics auth_filter is enabled; scraping kube-state-metrics with the ama-metrics-ksm-scraper token")
 }
 
 func AppendMetricRelabelConfig(yamlConfigFile, keepListRegex string) error {

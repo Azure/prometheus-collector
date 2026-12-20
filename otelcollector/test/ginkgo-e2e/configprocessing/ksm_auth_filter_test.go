@@ -16,7 +16,7 @@ import (
 /*
  * With ksm-config setting auth_filter: true, kube-state-metrics must refuse unauthenticated
  * callers on both of its ports, keep its health probes working, and still be scraped by the
- * ama-metrics replicaset, which sends its service account token.
+ * ama-metrics replicaset, which authenticates with the least-privilege ama-metrics-ksm-scraper token.
  */
 var _ = Describe("kube-state-metrics auth_filter enabled through ksm-config", Ordered, Label(utils.ConfigProcessingKSMAuthFilter), func() {
 	httpClient := &http.Client{Timeout: 10 * time.Second}
@@ -101,11 +101,32 @@ var _ = Describe("kube-state-metrics auth_filter turned off through ksm-config",
 		}, 10*time.Minute, 15*time.Second).Should(Equal(http.StatusOK))
 		openSince = time.Now()
 
+		// The endpoint must have reopened through a reload of the same pod. A replacement pod
+		// (rollout or recreation) or a container restart after the settings change would also
+		// reopen it, so require exactly one pod that was created, and whose containers were
+		// last started, before the settings ConfigMap was last modified. Restarts that happened
+		// before the change do not affect the result.
+		settings, err := K8sClient.CoreV1().ConfigMaps("kube-system").Get(context.TODO(), "ama-metrics-settings-configmap", metav1.GetOptions{})
+		Expect(err).NotTo(HaveOccurred())
+		changedAt := settings.CreationTimestamp.Time
+		for _, entry := range settings.ManagedFields {
+			if entry.Time != nil && entry.Time.Time.After(changedAt) {
+				changedAt = entry.Time.Time
+			}
+		}
+
 		pods, err := utils.GetPodsWithLabel(K8sClient, "kube-system", "app.kubernetes.io/name", "ama-metrics-ksm")
 		Expect(err).NotTo(HaveOccurred())
-		Expect(pods).NotTo(BeEmpty())
-		for _, status := range pods[0].Status.ContainerStatuses {
-			Expect(status.RestartCount).To(BeZero(), "kube-state-metrics container %s restarted", status.Name)
+		Expect(pods).To(HaveLen(1), "expected exactly one ama-metrics-ksm pod")
+		pod := pods[0]
+		Expect(pod.CreationTimestamp.Time.Before(changedAt)).To(BeTrue(),
+			"ama-metrics-ksm pod %s (uid %s) was created at %s, after the settings change at %s", pod.Name, pod.UID, pod.CreationTimestamp.Time, changedAt)
+		Expect(pod.Status.ContainerStatuses).NotTo(BeEmpty())
+		for _, status := range pod.Status.ContainerStatuses {
+			Expect(status.State.Running).NotTo(BeNil(), "kube-state-metrics container %s is not running", status.Name)
+			Expect(status.State.Running.StartedAt.Time.Before(changedAt)).To(BeTrue(),
+				"kube-state-metrics container %s (restartCount %d) started at %s, after the settings change at %s",
+				status.Name, status.RestartCount, status.State.Running.StartedAt.Time, changedAt)
 		}
 	})
 

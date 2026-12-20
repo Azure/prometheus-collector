@@ -1,0 +1,57 @@
+# Least-privilege identity used by the ama-metrics collector to authenticate to
+# kube-state-metrics when ksm-config sets auth_filter: true. Its only permission is
+# GET on the /metrics non-resource URL. The kube-state-metrics endpoint is plain HTTP,
+# so the collector sends this token instead of its own (broader) service account token.
+# These objects are inert unless auth_filter is turned on.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  labels:
+    app.kubernetes.io/component: ama-metrics
+    app.kubernetes.io/name: ama-metrics-ksm-scraper
+    app.kubernetes.io/part-of: ama-metrics-ksm
+  name: ama-metrics-ksm-scraper
+  namespace: kube-system
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  labels:
+    app.kubernetes.io/component: ama-metrics
+    app.kubernetes.io/name: ama-metrics-ksm-scraper
+    app.kubernetes.io/part-of: ama-metrics-ksm
+  name: ama-metrics-ksm-scraper-token
+  namespace: kube-system
+  annotations:
+    kubernetes.io/service-account.name: ama-metrics-ksm-scraper
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    app.kubernetes.io/component: ama-metrics
+    app.kubernetes.io/name: ama-metrics-ksm-scraper
+    app.kubernetes.io/part-of: ama-metrics-ksm
+  name: ama-metrics-ksm-scraper
+rules:
+- nonResourceURLs: ["/metrics"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  labels:
+    app.kubernetes.io/component: ama-metrics
+    app.kubernetes.io/name: ama-metrics-ksm-scraper
+    app.kubernetes.io/part-of: ama-metrics-ksm
+  name: ama-metrics-ksm-scraper
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ama-metrics-ksm-scraper
+subjects:
+- kind: ServiceAccount
+  name: ama-metrics-ksm-scraper
+  namespace: kube-system

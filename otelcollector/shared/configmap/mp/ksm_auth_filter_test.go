@@ -67,16 +67,16 @@ var _ = ginkgo.Describe("kube-state-metrics auth_filter", func() {
 
 	ginkgo.It("adds the service account token to every scrape config", func() {
 		path := writeTempFile(dir, "kubestate.yml", testKubeStateJob)
-		gomega.Expect(SetBearerTokenFileConfig(path, serviceAccountTokenFilePath)).To(gomega.Succeed())
+		gomega.Expect(SetBearerTokenFileConfig(path, ksmScraperTokenFilePath)).To(gomega.Succeed())
 		job := kubeStateJob(path)
-		gomega.Expect(job["bearer_token_file"]).To(gomega.Equal(serviceAccountTokenFilePath))
+		gomega.Expect(job["bearer_token_file"]).To(gomega.Equal(ksmScraperTokenFilePath))
 		gomega.Expect(job["job_name"]).To(gomega.Equal("kube-state-metrics"))
 		gomega.Expect(job["scrape_interval"]).To(gomega.Equal("30s"))
 	})
 
 	ginkgo.It("fails when the file has no scrape configs", func() {
 		path := writeTempFile(dir, "empty.yml", "global: {}\n")
-		gomega.Expect(SetBearerTokenFileConfig(path, serviceAccountTokenFilePath)).NotTo(gomega.Succeed())
+		gomega.Expect(SetBearerTokenFileConfig(path, ksmScraperTokenFilePath)).NotTo(gomega.Succeed())
 	})
 
 	ginkgo.Context("when updating the default kube-state-metrics job", func() {
@@ -115,7 +115,7 @@ var _ = ginkgo.Describe("kube-state-metrics auth_filter", func() {
 			os.Setenv("AZMON_KSM_AUTH_FILTER_ENABLED", "true")
 			addKubeStateAuthIfEnabled()
 			job := kubeStateJob(kubeStateDefaultFile)
-			gomega.Expect(job["bearer_token_file"]).To(gomega.Equal(serviceAccountTokenFilePath))
+			gomega.Expect(job["bearer_token_file"]).To(gomega.Equal(ksmScraperTokenFilePath))
 		})
 	})
 })
