@@ -63,7 +63,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `config-processing-979` | 3 | Run `configTestsRunId` completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, no `metadata.resourceVersion` apply error, and it ran inside the `ci-dev-aks-tests` window. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, outside the window, a task log that can't be downloaded, or a window whose end isn't known (`complete: false`) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
 | `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced or rolled back (including an old image coming back or no candidate image running), if C or the final re-check has a gap (see Gaps), or if the final re-check returns no image samples or none from the last 15 minutes. |
 | `pod-status` | 6 | At `evalAt`: in the KubePodInventory rows from the 10 minutes before `evalAt` (older inventory is missing evidence), every expected controller has pods and every pod and container is running; in AMW, no container is not-ready or waiting, DaemonSets and Deployments are fully ready, and every `prometheus-collector`, `targetallocator` and `config-reader` container runs a candidate tag. |
-| `pod-restarts` | 6 | AMW restart increases in C, with causes from the last terminated reason, `ContainerLastStatus` and `BackOff`/`OOMKilling`/`Killing`/`Failed` events. None pass; transient with a known cause warn; OOM, unexplained, or in the last hour fail. |
+| `pod-restarts` | 6 | Restarts in C, counted per 5-minute step as the rise of the AMW restart counter over its last value in the hour before (a container with no value in that hour counts its whole counter). Each restart needs its own cause: `ContainerLastStatus` terminations that finished from 15 minutes before a step to 1 minute after pair with its restarts one to one, in time order; a `BackOff`/`OOMKilling`/`Killing`/`Failed` event (its first and last occurrence; not one naming another container) belongs to the first step from 1 minute before it to 15 minutes after, and a last terminated reason to the latest step at most 10 minutes before it; together, these explain one restart of a step without a paired termination. Reasons compare case-insensitively. Restarts in a step touching the avoid window are ignored, but still use up their own terminations and events. None pass; restarts that each have their own cause and all stopped over an hour before `evalAt` warn; OOM, a restart without its own cause, a restart in the last hour, or a `BackOff` event in the last hour fail; a restart without a cause while a cause source is unreadable is skipped instead. |
 | `container-logs` | 7 | ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. The signature query keeps at most 3,000 rows: fatal first, then B, then C newest first. If it hits that limit, a fatal or new-in-the-last-hour signature still fails, and otherwise the check is skipped. |
 | `probes` | 7 | Liveness and readiness probe counts in the chart templates are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` probe failures in C and B come from KubeEvents `Count` increases: each update of an event (a new `LastSeen`) adds its increase over the event's previous update, looked up over 28 days; an update with no earlier one adds its full `Count` if the event started in the last 27 days, otherwise 1. Updates and minutes inside the avoid window count toward neither the failures nor the hourly rates. None in C pass; all within 10 minutes after a container start, or an hourly rate no higher than B's, warn; otherwise fail. The check is skipped if the event query hits its 50,000-row limit. |
 | `config-sources` | 8 | Every scrape job at `start − 5m` still exists at `evalAt − 5m`; no `up` series has an unresolved `$`, `NODE_NAME` or `NODE_IP` in `instance`. |
@@ -694,7 +694,7 @@ test -n "$START" && amw query --data-urlencode 'query=max by (daemonset) (kube_d
 test -n "$START" && amw query --data-urlencode 'query=max by (deployment) (kube_deployment_status_replicas_ready{cluster="ci-dev-aks-mac-eus",namespace="kube-system",deployment=~"ama-metrics.*"})' --data-urlencode "time=$EVAL" > p-dr.json 2> p-dr.err
 test -n "$START" && amw query --data-urlencode 'query=max by (deployment) (kube_deployment_spec_replicas{cluster="ci-dev-aks-mac-eus",namespace="kube-system",deployment=~"ama-metrics.*"})' --data-urlencode "time=$EVAL" > p-ds.json 2> p-ds.err
 test -n "$START" && amw query --data-urlencode 'query=max by (pod, container, image) (kube_pod_container_info{cluster="ci-dev-aks-mac-eus",namespace="kube-system",pod=~"ama-metrics.*",container=~"prometheus-collector|targetallocator|config-reader"})' --data-urlencode "time=$EVAL" > p-img.json 2> p-img.err
-test -n "$START" && amw query_range --data-urlencode 'query=sum by (pod, container) (increase(kube_pod_container_status_restarts_total{cluster="ci-dev-aks-mac-eus",namespace="kube-system",pod=~"ama-metrics.*"}[5m])) > 0' --data-urlencode "start=$CP_START" --data-urlencode "end=$EVAL" --data-urlencode step=300 > r-inc.json 2> r-inc.err
+test -n "$START" && amw query_range --data-urlencode 'query=max by (pod, container) (kube_pod_container_status_restarts_total{cluster="ci-dev-aks-mac-eus",namespace="kube-system",pod=~"ama-metrics.*"}) - (max by (pod, container) (last_over_time(kube_pod_container_status_restarts_total{cluster="ci-dev-aks-mac-eus",namespace="kube-system",pod=~"ama-metrics.*"}[1h] offset 5m)) or 0 * max by (pod, container) (kube_pod_container_status_restarts_total{cluster="ci-dev-aks-mac-eus",namespace="kube-system",pod=~"ama-metrics.*"})) > 0' --data-urlencode "start=$CP_START" --data-urlencode "end=$EVAL" --data-urlencode step=300 > r-inc.json 2> r-inc.err
 test -n "$START" && amw query_range --data-urlencode 'query=max by (pod, container, reason) (kube_pod_container_status_last_terminated_reason{cluster="ci-dev-aks-mac-eus",namespace="kube-system",pod=~"ama-metrics.*"})' --data-urlencode "start=$CP_START" --data-urlencode "end=$EVAL" --data-urlencode step=300 > r-why.json 2> r-why.err
 python3 - <<'PY'
 from rt import *
@@ -750,39 +750,68 @@ def a_restarts():
     n, inc, lt = NS[1], prom('r-inc'), prom('r-why')
     if inc is None: return rec(n, 'skipped', f"AMW restart query failed: {why('r-inc')}", fix=nofix('amw', why('r-inc')))
     kp, ev = rows('kpic'), rows('ev')
-    hits, ign = {}, 0
+    S = {}  # (pod, container): the 5-minute steps with restarts, each needing its own cause for every restart in it
     for m, vs in inc:
         for t, v in vs:
-            if v <= 0: continue
-            if avoid_sample(t): ign += 1
-            else: hits.setdefault((m.get('pod'), m.get('container')), []).append(t)
-    note = f'; {ign} restart samples inside the avoid window ignored' if ign else ''
-    if not hits: return rec(n, 'pass', f'no restarts from {iso(CP)} to {iso(EVAL)}{note}')
+            if v > 0: S.setdefault((m.get('pod'), m.get('container')), []).append({'t': t, 'n': max(1, round(v)), 'kp': 0, 'lev': False, 'why': set()})
+    if not S: return rec(n, 'pass', f'no restarts from {iso(CP)} to {iso(EVAL)}')
+    known, term = {}, {}
+    for pod, c in list(S) + [(m.get('pod'), m.get('container')) for m, vs in lt or []]: known.setdefault(pod, set()).add(c)
+    for x in kp or []:
+        k = (x.get('Name'), str(x.get('ContainerName')).split('/')[-1])
+        known.setdefault(k[0], set()).add(k[1])
+        try: ls = json.loads(x.get('ContainerLastStatus') or '{}')
+        except Exception: ls = {}
+        f = ts(ls.get('finishedAt')) if isinstance(ls, dict) else None
+        if f and ls.get('reason'): term.setdefault(k, {})[f] = str(ls['reason']).lower()
+    # causes are matched over every step, so restarts in the avoid window keep their own terminations and events
+    for k, st in S.items():
+        st.sort(key=lambda s: s['t'])
+        fs = sorted(term.get(k, {}).items())
+        for s in st:
+            # one termination per restart, paired in time order: each finished from 15 minutes before its step to 1 minute after
+            for y in [y for y in fs if -60 <= (s['t'] - y[0]).total_seconds() <= 900][:s['n']]:
+                s['kp'] += 1; s['why'].add(y[1]); fs.remove(y)
+    for m, vs in lt or []:
+        st, r = S.get((m.get('pod'), m.get('container'))) or [], str(m.get('reason') or '').lower()
+        for u, x in vs:
+            # a last terminated reason belongs to the latest step at most 10 minutes before it
+            at = ([s for s in st if s['t'] <= u] or [None])[-1]
+            if x > 0 and r and at and (u - at['t']).total_seconds() <= 600: at['lev'] = True; at['why'].add(r)
+    for x in ev or []:
+        pod, r = x.get('Name'), str(x.get('Reason') or '')
+        if r not in ('BackOff', 'OOMKilling', 'Killing', 'Failed'): continue
+        cs = known.get(pod, set())
+        # an event that names a container of its pod counts for that container only
+        named = {w.lower() for w in re.findall(r'containers? "?([a-z0-9-]+)"?', str(x.get('Message') or ''), re.I)} & cs
+        for c in named or cs:
+            for o in {ts(x.get('FirstSeen')), ts(x.get('LastSeen'))} - {None}:
+                at = next((s for s in S.get((pod, c)) or [] if -60 <= (s['t'] - o).total_seconds() <= 900), None)
+                if at: at['lev'] = True; at['why'].add(r.lower())
+    ign = sum(s['n'] for st in S.values() for s in st if avoid_sample(s['t']))
+    note = f'; {ign} restarts inside the avoid window ignored' if ign else ''
+    E = {k: [s for s in st if not avoid_sample(s['t'])] for k, st in S.items()}
+    E = {k: st for k, st in E.items() if st}
+    if not E: return rec(n, 'pass', f'no restarts from {iso(CP)} to {iso(EVAL)}{note}')
     bad, unk, out = [], [], []
-    for (pod, c), tl in sorted(hits.items()):
-        why_, last = set(), max(tl)
-        for t in tl:
-            why_ |= {m.get('reason') for m, vs in lt or [] if m.get('pod') == pod and m.get('container') == c
-                     and any(x > 0 and abs((u - t).total_seconds()) <= 600 for u, x in vs)}
-            for x in kp or []:
-                if x.get('Name') == pod and str(x.get('ContainerName')).split('/')[-1] == c:
-                    try: ls = json.loads(x.get('ContainerLastStatus') or '{}')
-                    except Exception: ls = {}
-                    f = ts(ls.get('finishedAt')) if isinstance(ls, dict) else None
-                    if f and ls.get('reason') and abs((f - t).total_seconds()) <= 900: why_.add(str(ls['reason']))
-            why_ |= {x.get('Reason') for x in ev or [] if x.get('Name') == pod and x.get('Reason') in ('BackOff', 'OOMKilling', 'Killing', 'Failed')
-                     and ts(x.get('LastSeen')) and abs((ts(x.get('LastSeen')) - t).total_seconds()) <= 900}
-        why_.discard(None)
+    for (pod, c), st in sorted(E.items()):
+        last, why_ = st[-1]['t'], set().union(*(s['why'] for s in st))
+        # a step's paired terminations explain that many of its restarts; a last terminated reason or an event alone explains one
+        un = [(s['t'], s['n'] - min(s['n'], max(s['kp'], int(s['lev'])))) for s in st]
+        un = [u for u in un if u[1]]
+        k = sum(u[1] for u in un)
         backoff = any(x.get('Name') == pod and x.get('Reason') == 'BackOff' and ts(x.get('LastSeen')) and ts(x.get('LastSeen')) >= EVAL - 60 * MIN
                       and not in_avoid(ts(x.get('LastSeen'))) for x in ev or [])
-        s = f"{pod}/{c} x{len(tl)} last {hm(last)} ({', '.join(sorted(why_)) or 'cause unknown'})"
-        out.append(s)
-        if why_ & {'OOMKilled', 'OOMKilling'} or last >= EVAL - 60 * MIN or backoff: bad.append(s)
-        elif not why_: (unk if None in (lt, kp, ev) else bad).append(s)
-    d = f"{len(hits)} container{'s' if len(hits) > 1 else ''} restarted from {iso(CP)} to {iso(EVAL)}: " + '; '.join(out) + note
+        line = (f"{pod}/{c} x{sum(s['n'] for s in st)} last {hm(last)} ({', '.join(sorted(why_)) or 'cause unknown'}"
+                + (f"; {k} without a cause at {', '.join(hm(t) for t, _ in un[:3])}{' ...' if len(un) > 3 else ''}" if k and why_ else '') + ')')
+        out.append(line)
+        if why_ & {'oomkilled', 'oomkilling'} or last >= EVAL - 60 * MIN or backoff: bad.append(line)
+        elif k: (unk if None in (lt, kp, ev) else bad).append(line)
+    d = f"{len(E)} container{'s' if len(E) > 1 else ''} restarted from {iso(CP)} to {iso(EVAL)}: " + '; '.join(out) + note
     if bad: return rec(n, 'fail', d, fix='Find why the ama-metrics containers restarted (OOM, ongoing or unexplained) and fix it, then comment /release retry')
-    if unk: return rec(n, 'skipped', 'cause sources unreadable; ' + d, fix=nofix('la', why('ev' if ev is None else 'kpic')))
-    rec(n, 'warn', 'transient restarts with a known cause, stopped over an hour before evalAt; ' + d)
+    gone = [g for g in (('amw', 'r-why', 'last terminated reasons', lt), ('la', 'kpic', 'KubePodInventory', kp), ('la', 'ev', 'KubeEvents', ev)) if g[3] is None]
+    if unk: return rec(n, 'skipped', f"cause sources unreadable ({', '.join(g[2] for g in gone)}); " + d, fix=nofix(gone[0][0], why(gone[0][1])))
+    rec(n, 'warn', 'transient restarts, each with its own known cause, stopped over an hour before evalAt; ' + d)
 
 
 if not EVAL: nowin(NS)
