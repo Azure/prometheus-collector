@@ -31,7 +31,7 @@ from release_train.github import GitHub
 from release_train.machine import Train
 from release_train.net import HttpError
 from release_train.tz import iso, parse_iso
-from tests.fakes import OWNER, REPO, World
+from tests.fakes import BOT, OWNER, REPO, World
 from tests.test_agentwork import FAILED
 from tests.test_lease import BASE, OTHER, FakeClock, FakeRest
 from tests.test_machine import CY, START, Drive, runs_outside_the_train
@@ -764,6 +764,25 @@ class SkillRequestTest(unittest.TestCase):
         self.assertEqual((r.code, r.doc["status"]), (0, "none"))
         self.assertEqual((h.request_dirs(), h.clones, w.gh.items[n]["body"]), ([], [], body))
         self.assertEqual([c for c in h.github_writes() if c[1].endswith(f"/issues/{n}")], [])
+
+    def test_newer_issues_others_label_dont_hide_a_pending_request(self):
+        """The worker lists only the train's own issues, so others' can't push the tracking issue out of the listing.
+        When the train's own don't fit in it, one beyond it could hold a request: nothing is claimed."""
+        d, h, rec = at_the_bump(self)
+        w = h.w
+        label = w.cfg["labels"]["train"]
+        for i in range(500):
+            w.gh.add_issue(f"Question {i}", labels=[label], user="mallory")
+        r = h.run("claim-skill", "--dry-run", "--json")
+        self.assertEqual((r.code, r.doc["status"], (r.doc["request"] or {}).get("id")), (0, "claimed", rec["id"]))
+
+        for i in range(500):
+            w.gh.add_issue(f"Old note {i}", labels=[label], user=BOT, user_type="Bot")
+        r = h.run("claim-skill", "--json")
+        self.assertEqual((r.code, r.doc["status"], r.doc["errors"], r.doc["request"]),
+                         (1, "failed", [{"where": "conductor", "class": "IncompleteListing"}], None))
+        self.assertIn(f"the train opened 500 or more open `{label}` issues", r.err)
+        self.assertEqual((h.request_dirs(), h.github_writes(), w.requests("bump")[0]["status"]), ([], [], "pending"))
 
     def test_a_claim_that_cant_take_or_keep_the_lease_claims_nothing(self):
         d, h, rec = at_the_bump(self)

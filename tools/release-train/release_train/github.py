@@ -157,12 +157,15 @@ class GitHub:
 
     # --- issues -------------------------------------------------------------
     def list_issues(self, labels: str, state: str = "open", max_pages: int = 5, since: str | None = None,
-                    complete: bool = False) -> list:
-        """Issues (not PRs) carrying all the comma-separated labels, newest first; `since` filters on updated_at.
-        With `complete`, a listing that doesn't end within `max_pages` raises IncompleteListing (see paginate)."""
+                    creator: str | None = None, complete: bool = False) -> list:
+        """Issues (not PRs) carrying all the comma-separated labels, newest first; `since` filters on updated_at, and
+        `creator` on the login that opened the issue. With `complete`, a listing that doesn't end within `max_pages`
+        raises IncompleteListing (see paginate)."""
         params = {"labels": labels, "state": state, "sort": "created", "direction": "desc"}
         if since:
             params["since"] = since
+        if creator:
+            params["creator"] = creator
         items = self.paginate(self.rp("/issues"), params, max_pages=max_pages, complete=complete)
         return [i for i in items if "pull_request" not in i]
 

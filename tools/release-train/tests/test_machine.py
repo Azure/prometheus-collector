@@ -20,7 +20,7 @@ from release_train.guard import Guard
 from release_train.net import HttpError
 from release_train.safefly import SafeFly
 from release_train.tz import fmt_pt, iso, parse_iso
-from tests.fakes import (ISSUE_BODY_LIMIT, NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World,
+from tests.fakes import (BOT, ISSUE_BODY_LIMIT, NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World,
                          release_section, unified_patch)
 from tests.test_core import FakeClock, load_cfg, utc
 from tests.test_memdsd import CURRENT, pin_files
@@ -333,29 +333,79 @@ class ControlIssueTest(unittest.TestCase):
         self.assertEqual(len(w.subjects("ERROR")), 1)
 
     def test_state_in_issues_the_train_didnt_open_is_ignored(self):
-        # Triage access is enough to label an issue `release-train`; its state block must never drive the train.
-        w = World(utc(2027, 1, 11, 6, 0))  # the first cycle's release slot
-        sha = "0badc0de" * 5
-        build = w.ado.add_build(440, number=HOTFIX_TAG, sha=sha, status="completed", result="succeeded")
-        cycle = {"schemaVersion": 1, "cycle": CY, "phase": "RELEASE_HOLD", "version": "7.7.0", "frozen": True,
-                 "candidate": {"buildId": build["id"], "tag": HOTFIX_TAG, "sha": sha},
-                 "runs": [], "sent": {}, "history": []}
-        bodies = {"control": state_mod.render("x", {"schemaVersion": 1, "control": True}),
-                  "cycle": state_mod.render("x", cycle)}
+        # Triage access is enough to label an issue `release-train`; its state block must never drive the train. The
+        # train lists only the issues it opened, and still checks each one's author in case a listing isn't filtered.
+        for filtered in (True, False):
+            with self.subTest(creator_filter=filtered):
+                w = World(utc(2027, 1, 11, 6, 0))  # the first cycle's release slot
+                w.gh.creator_filter = filtered
+                sha = "0badc0de" * 5
+                build = w.ado.add_build(440, number=HOTFIX_TAG, sha=sha, status="completed", result="succeeded")
+                cycle = {"schemaVersion": 1, "cycle": CY, "phase": "RELEASE_HOLD", "version": "7.7.0", "frozen": True,
+                         "candidate": {"buildId": build["id"], "tag": HOTFIX_TAG, "sha": sha},
+                         "runs": [], "sent": {}, "history": []}
+                bodies = {"control": state_mod.render("x", {"schemaVersion": 1, "control": True}),
+                          "cycle": state_mod.render("x", cycle)}
+                label = w.cfg["labels"]["train"]
+                forged = {w.gh.add_issue(f"Release train {key}", body, labels=[label], user="mallory"): body
+                          for key, body in bodies.items()}
+                errors = w.tick()
+                self.assertIsNone(w.ado.last(978), "978 was queued from state in an issue the train didn't open")
+                self.assertEqual(errors, 0)
+                self.assertGreater(w.control_issue()["number"], max(forged), "the train opens its own control issue")
+                self.assertIsNone(w.cycle_issue(CY))
+                for n, body in forged.items():
+                    item = w.gh.items[n]
+                    self.assertEqual((item["state"], item["body"], w.bot_comments(n)), ("open", body, []))
+                    warn = (f"WARN: #{n} has a release-train state block, but the train didn't open it (@mallory did); "
+                            "ignored")
+                    self.assertEqual(warn in w.logs, not filtered)
+                self.assertEqual(w.emails, [])
+
+    def test_newer_issues_others_label_dont_hide_the_trains_own(self):
+        """However many `release-train` issues others open, the train still finds its control and tracking issues: the
+        stop holds, and no new control issue starts its state again."""
+        d = Drive(self).go_live().prep()
+        w = d.w
         label = w.cfg["labels"]["train"]
-        forged = {w.gh.add_issue(f"Release train {key}", body, labels=[label], user="mallory"): body
-                  for key, body in bodies.items()}
-        errors = w.tick()
-        self.assertIsNone(w.ado.last(978), "978 was queued from state in an issue the train didn't open")
-        self.assertEqual(errors, 0)
-        self.assertGreater(w.control_issue()["number"], max(forged), "the train opens its own control issue")
-        self.assertIsNone(w.cycle_issue(CY))
-        for n, body in forged.items():
-            item = w.gh.items[n]
-            self.assertEqual((item["state"], item["body"], w.bot_comments(n)), ("open", body, []))
-            self.assertIn(f"WARN: #{n} has a release-train state block, but the train didn't open it (@mallory did); "
-                          "ignored", w.logs)
-        self.assertEqual(w.emails, [])
+        d.comment("/release stop investigating a regression")
+        d.later(minutes=15)
+        d.tick()
+        keys = ("source", "by", "reason", "url")
+        rec = {k: w.control_state()["stopped"].get(k) for k in keys}
+        before = [i["number"] for i in w.train_issues(state="all")]
+        self.assertEqual(before, sorted([d.control_n(), int(w.cycle_issue(CY)["number"])]))
+        others = [w.gh.add_issue(f"Question {i}", labels=[label], user="carol") for i in range(500)]
+        d.new_subjects()
+        d.at(2027, 1, 7, 21, 0)  # the final reminder
+        d.tick()
+        self.assertEqual([i["number"] for i in w.train_issues(state="all")], before)
+        self.assertEqual({k: w.control_state()["stopped"].get(k) for k in keys}, rec)
+        self.assertEqual(d.new_subjects(), [])
+        for n in others:
+            self.assertEqual((w.gh.items[n]["state"], labels(w.gh.items[n]), w.bot_comments(n)), ("open", {label}, []))
+
+    def test_as_many_issues_of_its_own_as_it_reads_stop_the_tick_before_any_write(self):
+        """One of the train's own issues beyond the listing could hold its control or cycle state: the tick stops
+        before it writes anything, instead of starting that state again."""
+        for state, count in (("open", 500), ("closed", 300)):
+            with self.subTest(state=state):
+                d = Drive(self).go_live()
+                w = d.w
+                label = w.cfg["labels"]["train"]
+                for i in range(count):
+                    n = w.gh.add_issue(f"Old note {i}", labels=[label], user=BOT, user_type="Bot")
+                    if state == "closed":
+                        w.gh._patch_issue(w.gh.items[n], {"state": "closed"})
+                d.later(minutes=15)  # the first cycle's prep
+                calls, items, emails = len(w.gh.calls), len(w.gh.items), len(w.emails)
+                with self.assertRaises(github_mod.IncompleteListing) as caught:
+                    w.tick()
+                window = " updated in the last 30 days" if state == "closed" else ""
+                self.assertIn(f"the train opened {count} or more {state} `{label}` issues{window}, as many as it reads",
+                              str(caught.exception))
+                self.assertEqual([c for c in w.gh.calls[calls:] if c[0] != "GET"], [])
+                self.assertEqual((len(w.gh.items), len(w.emails), w.ado.queued), (items, emails, []))
 
 
 def runs_outside_the_train(test: unittest.TestCase, pipelines: tuple, noted: int, new: int,

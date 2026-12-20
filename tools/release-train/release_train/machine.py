@@ -381,14 +381,30 @@ class Train:
                  "ignored")
         return False
 
-    def load(self) -> list:
-        """Read the control issue and every cycle's tracking issue. Returns (where, error) problems to report."""
+    def _own_issues(self) -> dict:
+        """{number: issue} of the `release-train` issues the train opened: the open ones, and the closed ones updated
+        within CLOSED_WINDOW. GitHub filters on the creator, so issues others label can't push the train's own out of
+        the listing. Raises IncompleteListing when a listing doesn't end: an issue beyond it could hold the control
+        state or a cycle's, and a run that missed it would start that state again."""
         label = self.labels["train"]
         found: dict = {}
-        for issue in self.gh.list_issues(label, state="open", max_pages=5):
-            found[int(issue["number"])] = issue
-        for issue in self.gh.list_issues(label, state="closed", max_pages=3, since=iso(self.now - CLOSED_WINDOW)):
-            found.setdefault(int(issue["number"]), issue)
+        for state, pages, since in (("open", 5, None), ("closed", 3, iso(self.now - CLOSED_WINDOW))):
+            try:
+                issues = self.gh.list_issues(label, state=state, max_pages=pages, since=since, creator=self.actor,
+                                             complete=True)
+            except IncompleteListing as exc:
+                window = f" updated in the last {CLOSED_WINDOW.days} days" if since else ""
+                raise IncompleteListing(
+                    f"the train opened {len(exc.items)} or more {state} `{label}` issues{window}, as many as it reads, "
+                    "so it can't tell whether one more holds its control or cycle state, and the run stops here. "
+                    f"Remove the `{label}` label from the ones it no longer needs", exc.items) from exc
+            for issue in issues:
+                found.setdefault(int(issue["number"]), issue)
+        return found
+
+    def load(self) -> list:
+        """Read the control issue and every cycle's tracking issue. Returns (where, error) problems to report."""
+        found = self._own_issues()
         controls, cycles, problems = [], {}, []
         for number in sorted(found):
             issue = found[number]
@@ -428,12 +444,7 @@ class Train:
     def peek(self) -> dict:
         """A read-only load (claim-skill): the control state, and {cycle id: (issue, state)} of the tracking issue
         load() would use for each cycle. Writes nothing: no control issue is created or reopened."""
-        label = self.labels["train"]
-        found: dict = {}
-        for issue in self.gh.list_issues(label, state="open", max_pages=5):
-            found[int(issue["number"])] = issue
-        for issue in self.gh.list_issues(label, state="closed", max_pages=3, since=iso(self.now - CLOSED_WINDOW)):
-            found.setdefault(int(issue["number"]), issue)
+        found = self._own_issues()
         controls, cycles = [], {}
         for number in sorted(found):
             issue = found[number]

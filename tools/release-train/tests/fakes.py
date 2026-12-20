@@ -122,6 +122,7 @@ class FakeGitHub(_Recorder):
         self.permissions: dict = {}  # login (lower case) -> role
         self.repo_labels: dict = {}
         self.reactions: list = []
+        self.creator_filter = True  # False: the issue listing ignores `creator`, as if GitHub dropped the filter
         self.checks: dict = {}  # commit sha -> SUCCESS / PENDING / FAILURE (no entry: no CI yet)
         self.merges: list = []  # (number, PUT /merge body) per merge the train asked for
         self.releases: dict = {}  # tag -> release, drafts included
@@ -334,6 +335,7 @@ class FakeGitHub(_Recorder):
         state = params.get("state") or "open"
         wanted = [x for x in (params.get("labels") or "").split(",") if x]
         since = parse_iso(params.get("since"))
+        creator = (params.get("creator") or "").lower() if self.creator_filter else ""
         rows = []
         for item in self.items.values():
             if state != "all" and item["state"] != state:
@@ -342,6 +344,8 @@ class FakeGitHub(_Recorder):
             if any(x not in names for x in wanted):
                 continue
             if since and parse_iso(item["updated_at"]) < since:
+                continue
+            if creator and item["user"]["login"].lower() != creator:
                 continue
             rows.append(item)
         key = "updated_at" if params.get("sort") == "updated" else "created_at"
