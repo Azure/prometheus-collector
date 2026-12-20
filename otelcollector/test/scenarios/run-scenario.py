@@ -974,8 +974,13 @@ def verify_ksm_settings(host, original):
             if len(pods) == 1 and any(item["name"] == "ama-metrics-ksm" and item.get("ready")
                                       for item in pods[0]["status"].get("containerStatuses", [])):
                 name = pods[0]["metadata"]["name"]
-                metrics = host.kube("get", "--raw",
-                                    f"/api/v1/namespaces/kube-system/pods/{name}:8081/proxy/metrics", private=True)
+                try:
+                    metrics = host.kube("get", "--raw",
+                                        f"/api/v1/namespaces/kube-system/pods/{name}:8081/proxy/metrics", private=True)
+                except RuntimeError:
+                    # A KSM that still enforces auth_filter answers 401; treat it as not yet restored so
+                    # the restart fallback below can run.
+                    metrics = ""
                 values = {}
                 for line in metrics.splitlines():
                     if 'filename="/etc/config/settings/ksm-config"' in line and 'type="config"' in line:
