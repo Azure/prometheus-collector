@@ -58,7 +58,7 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `inputs` | 2 | Every input key is present and well formed. |
 | `candidate-build` | 2 | Run `buildRunId`: `buildNumber == candidateTag`, `sourceVersion == buildSha`, `sourceBranch == refs/heads/main`, and its `Build` stage succeeded. |
 | `deploy-ci-dev-aks-mac-eus`, `deploy-ci-dev-aks-tests`, `deploy-ciprom-dev-aks-otlp`, `deploy-ci-dev-arc-wcus` | 2 | Latest attempt of jobs `Deploy_AKS_Chart`, `Deploy_AKS_Chart_Test_Cluster`, `Deploy_AKS_Chart_OTel_Cluster` and `Deploy_Chart_ARC`: `succeeded` pass; `succeededWithIssues` warn, naming the task; `failed` or `canceled` fail; anything else skipped. |
-| `testkube-aks`, `testkube-otel`, `testkube-arc` | 2 | Jobs `Testkube`, `Testkube_OTel`, `Testkube_ARC`, with the `Failed workflows:` and `Successful workflows:` lists of their "Run TestKube workflow" log. `succeededWithIssues` passes only with `All workflows completed successfully.`, and is skipped when that log can't be downloaded. A failure is never downgraded as flaky. |
+| `testkube-aks`, `testkube-otel`, `testkube-arc` | 2 | Jobs `Testkube`, `Testkube_OTel` and `Testkube_ARC`, which test `ci-dev-aks-mac-eus`, `ciprom-dev-aks-otlp` and `ci-dev-arc-wcus`, with the `Failed workflows:` and `Successful workflows:` lists of their "Run TestKube workflow" log. The latest attempt passes if it `succeeded`, or `succeededWithIssues` with `All workflows completed successfully.`, and ran entirely inside its cluster's window: it started at or after `from` and, when `to` is set, finished by `to`. A job tests whatever is deployed when it runs, and re-running it doesn't redeploy the candidate, so running, outside the window, a window whose end isn't known (`complete: false`), or a `succeededWithIssues` attempt whose log can't be downloaded is skipped. A failure fails wherever it ran, and is never downgraded as flaky. |
 | `testkube-summary` | 2 | Job `TestKube_Summary`, matched by YAML name. Optional: anything but `succeeded` is `warn`. |
 | `config-processing-979` | 3 | Run `configTestsRunId` completed and succeeded, every `Run tests for …`, `Test ConfigTests workflow setup` and `Test HPA compatibility …` task succeeded, no `metadata.resourceVersion` apply error, and it ran inside the `ci-dev-aks-tests` window. Failed tasks or a `failed`/`partiallySucceeded` run fail; running, outside the window, a task log that can't be downloaded, or a window whose end isn't known (`complete: false`) is skipped. With `configTestsOverride` it isn't evaluated and warns, naming who waived the config tests and why. |
 | `deploy-window` | 4, 12 | Window C was found. Warn if its start differs from the ADO `from` by more than 15 minutes or the rollout was slow; skipped if the AMW is unreadable, the candidate was never seen or was replaced or rolled back (including an old image coming back or no candidate image running), if C or the final re-check has a gap (see Gaps), or if the final re-check returns no image samples or none from the last 15 minutes. |
@@ -348,7 +348,8 @@ JOBS = {'deploy-ci-dev-aks-mac-eus': ('Deploy_AKS_Chart', 'ci-dev-aks-mac-eus'),
         'deploy-ci-dev-aks-tests': ('Deploy_AKS_Chart_Test_Cluster', 'ci-dev-aks-tests'),
         'deploy-ciprom-dev-aks-otlp': ('Deploy_AKS_Chart_OTel_Cluster', 'ciprom-dev-aks-otlp'),
         'deploy-ci-dev-arc-wcus': ('Deploy_Chart_ARC', 'ci-dev-arc-wcus')}
-TK = {'testkube-aks': 'Testkube', 'testkube-otel': 'Testkube_OTel', 'testkube-arc': 'Testkube_ARC'}
+TK = {'testkube-aks': ('Testkube', 'ci-dev-aks-mac-eus'), 'testkube-otel': ('Testkube_OTel', 'ciprom-dev-aks-otlp'),
+      'testkube-arc': ('Testkube_ARC', 'ci-dev-arc-wcus')}
 ADO_CHECKS = ['candidate-build', *JOBS, *TK, 'testkube-summary']
 
 
@@ -437,23 +438,45 @@ def a_ado():
         else:
             rec(n, 'skipped', f"{name} is {j.get('state')}/{j.get('result')}; {win}", [link(j)],
                 f'Wait for job {name} in run {BID} to finish, then comment /release retry')
-    for n, name in TK.items():
-        j, stem = job(name), n.replace('testkube', 'tk')
+    dj = {cl: x for x, cl in JOBS.values()}
+    for n, (name, c) in TK.items():
+        j, stem, w = job(name), n.replace('testkube', 'tk'), dwin(c)
         if not j:
             rec(n, 'skipped', f'job {name} not found in run {BID}', ev, f'Check job {name} in run {BID}, then comment /release retry')
             continue
-        r, o, fix = j.get('result'), tksum(stem), f'Re-run the failed TestKube job {name} in run {BID}, then comment /release retry'
-        lists = f"; failed: {', '.join(o['failed']) or 'none'}; passed ({len(o['passed'])}): {', '.join(o['passed'])[:200]}" if o else ''
-        if r == 'succeeded':
-            rec(n, 'pass', f"{name} succeeded (attempt {j.get('attempt')}){lists}", [link(j)])
-        elif r == 'succeededWithIssues' and o is None:
-            rec(n, 'skipped', f'{name} succeededWithIssues and its TestKube log is unreadable: {why(stem)}', [link(j)], fix)
-        elif r == 'succeededWithIssues':
-            rec(n, 'pass' if o['ok'] else 'fail', f'{name} succeededWithIssues, ' + ('all workflows completed successfully' if o['ok'] else 'no "All workflows completed successfully."') + lists, [link(j)], fix)
-        elif r in ('failed', 'canceled'):
-            rec(n, 'fail', f"{name} {r} (attempt {j.get('attempt')}){lists}", [link(j)], fix)
+        # The job tests whatever is on its cluster when it runs, and re-running it doesn't redeploy the candidate, so its
+        # latest attempt counts for the candidate only if it ran entirely inside the candidate's window there.
+        f, to, s0, s1 = ts(w.get('from')), ts(w.get('to')), ts(j.get('startTime')), ts(j.get('finishTime'))
+        r, o, rb = j.get('result'), tksum(stem), w.get('replacedBy') if isinstance(w.get('replacedBy'), dict) else {}
+        if to:
+            fix = (f"{TAG} was replaced on {c} at {hm(to)} by {clean(rb.get('tag') or 'a later 440 run', 40)}, so a re-run of {name} would test "
+                   'that build: comment /release retarget with the run id of a later main 440 build, or /release override-validation with the reason')
+        elif not f:
+            fix = f'Job {dj[c]} in run {BID} has not deployed {TAG} to {c} successfully: check it, then comment /release retry'
         else:
-            rec(n, 'skipped', f"{name} is {j.get('state')}/{r}", [link(j)], f'Wait for job {name} in run {BID} to finish, then comment /release retry')
+            fix = f'Re-run TestKube job {name} in run {BID} while {TAG} is still on {c}, then comment /release retry'
+        head = f"{name} {r} (attempt {j.get('attempt')})" + ((', all workflows completed successfully' if o['ok'] else
+                                                               ', no "All workflows completed successfully."') if o and r == 'succeededWithIssues' else '')
+        lists = f"; failed: {', '.join(o['failed']) or 'none'}; passed ({len(o['passed'])}): {', '.join(o['passed'])[:200]}" if o else ''
+        ran = f'ran {hm(s0)}..{hm(s1)}'
+        win = f"the {c} window {hm(f)}..{hm(to) if to else 'now'}" if f else f'the {c} window (none: {dj[c]} has not succeeded)'
+        out = not f or not s0 or s0 < f or (to and (not s1 or s1 > to))
+        if r in ('failed', 'canceled') or (r == 'succeededWithIssues' and o and not o['ok']):
+            rec(n, 'fail', f"{head}, {ran}{', outside ' + win if out else ''}{lists}", [link(j)], fix)
+        elif r not in ('succeeded', 'succeededWithIssues'):
+            rec(n, 'skipped', f"{name} is {j.get('state')}/{r}", [link(j)],
+                fix if to or not f else f'Wait for job {name} in run {BID} to finish, then comment /release retry')
+        elif out:
+            rec(n, 'skipped', f'{head}, but {ran}, outside {win}{lists}', [link(j)], fix)
+        elif not w.get('complete', True):
+            rec(n, 'skipped', f"{head}, {ran}, but the end of the {c} window from {hm(f)} isn't known: the engine couldn't check every other "
+                              f'440 run that deploys there, so one may have replaced {TAG} before {name} finished{lists}', [link(j)],
+                f'Check that no other non-PR 440 run (whatever its queue time) started deploying to {c} after {hm(f)} and before {name} '
+                f'finished at {hm(s1)}; if none did, comment /release override-validation with the reason')
+        elif o is None and r == 'succeededWithIssues':
+            rec(n, 'skipped', f'{name} succeededWithIssues and its TestKube log is unreadable: {why(stem)}', [link(j)], fix)
+        else:
+            rec(n, 'pass', f'{head}, {ran} inside {win}{lists}', [link(j)])
     j = job('TestKube_Summary', 'Deploy.TestKube_Summary.__default')
     rec('testkube-summary', 'pass' if j and j.get('result') == 'succeeded' else 'warn',
         f"TestKube_Summary {(j or {}).get('result') or 'not found'}", [link(j)] if j else ev)
