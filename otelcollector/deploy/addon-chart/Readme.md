@@ -11,6 +11,12 @@ az aks update --disable-azure-monitor-metrics -n <cluster-name> -g <cluster-reso
 ```
 We need this step because we need to get the secret created for the addon-token-adapter to serve, which is only created when the addon is enabled.
 
+Disabling the addon keeps the `aad-msi-auth-token` secret in `kube-system`, but it also deletes the data collection endpoint (DCE), data collection rule (DCR), and DCR association (DCRA) that enabling created. Step 2 recreates them; without them, metrics are not ingested.
+
+Before you disable the addon, record the values you need later:
+- The addon-token-adapter image tag that AKS currently deploys: `kubectl get ds ama-metrics-node -n kube-system -o jsonpath="{.spec.template.spec.containers[?(@.name=='addon-token-adapter')].image}"`
+- The cluster Kubernetes version: `az aks show -n <cluster-name> -g <cluster-resource-group> --query currentKubernetesVersion -o tsv`
+
 
 ### **Step 2: Deploy ARM templates for configuration** 
 Instructions on how to deploy ARM template(JSON) -
@@ -24,15 +30,24 @@ cd prometheus-collector\otelcollector\deploy\addon-chart
 ```
 ### **Step 4: Update the chart/values file accordingly based on what needs to be tested with your backdoor deployment**
 
-Update, local_testing_aks.ps1 within the azure-monitor-metrics-addon/ folder with the apporpritate ImageTag, Cluster Region and Cluster Resource ID (lines 9 to 11). Run the powershell file to generate the Chart and Values from the template files. (Recommend running this in VSCode )
+Run local_testing_aks.ps1 in the azure-monitor-metrics-addon/ folder to generate Chart.yaml and values.yaml from the template files:
+```
+.\azure-monitor-metrics-addon\local_testing_aks.ps1 -ImageTag <image-tag> -AKSRegion <cluster-region> -AKSResourceId <cluster-resource-id> -AddonTokenAdapterImageTag <token-adapter-tag> -KubernetesVersion <cluster-kubernetes-version>
+```
+- `-ImageTag` is the Linux image tag, for example `7.5.0-main-12-07-2026-de2cb36c`. The `-win`, `-cfg`, and `-targetallocator` images use the same tag with a suffix.
+- `-AddonTokenAdapterImageTag` and `-KubernetesVersion` are optional; use the values you recorded in Step 1. The token-adapter image is hard-coded in the `AADMsiTokenAdapterLinuxYaml` and `AADMsiTokenAdapterWindowsYaml` values, and the `AzureMonitorMetrics.AddonTokenAdapter.*` values are not used by the templates. The Kubernetes version decides whether the HPA, PodDisruptionBudget, and parts of the ClusterRole are rendered.
+- `-McrRepository` defaults to the cidev repository, `/azuremonitor/containerinsights/cidev/prometheus-collector/images`.
+
+The script works in Windows PowerShell 5.1 and PowerShell 7, removes the chart dependencies, writes UTF-8 files, and fails if any `${...}` placeholder is left.
 
 If you do not run the script and manually generate the Chart, Values yaml files then please do the following :
 
 Values.yaml has some settings that need to be replaced, that are specific to your cluster. Please replace them before installing the helm chart.
  - global.commonGlobals.Region
  - global.commonGlobals.Customer.AzureResourceID
+ - The image tags and repository placeholders, and the `${ARC_*}` and `${INCLUDE_DEPENDENT_CHARTS}` placeholders.
 
- Additionally, AzureMonitorMetrics.AddonTokenAdapter.ImageRepository and AzureMonitorMetrics.AddonTokenAdapter.ImageTag, should also be updated to the latest from the
+ Additionally, update the addon-token-adapter image in `Azure.Identity.AADMsiTokenAdapterLinuxYaml` and `Azure.Identity.AADMsiTokenAdapterWindowsYaml` to the latest from the
  AKS-RP repo so that the backdoor deployment gets the latest image that is deployed by the AKS-RP
 
 Repository: https://msazure.visualstudio.com/CloudNativeCompute/_git/aks-rp?path=/ccp/charts/addon-charts/azure-monitor-metrics-addon/templates/ama-metrics-daemonset.yaml&version=GBrashmi/prom-addon-arm64&line=136&lineEnd=136&lineStartColumn=56&lineEndColumn=85&lineStyle=plain&_a=contents

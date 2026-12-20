@@ -35,8 +35,10 @@ var _ = DescribeTable("The containers should be running",
  */
 var _ = DescribeTable("otelcollector is running",
 	func(namespace, labelName, labelValue, containerName string, processes []string) {
-		err := utils.CheckAllProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
-		Expect(err).NotTo(HaveOccurred())
+		// Linux launches otelcollector ~40s after container start (token wait, MDSD, ME).
+		Eventually(func() error {
+			return utils.CheckAllProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
+		}, 5*time.Minute, 15*time.Second).Should(Succeed())
 	},
 	Entry("when checking the ama-metrics replica pod(s)", "kube-system", "rsName", "ama-metrics", "prometheus-collector",
 		[]string{
@@ -58,8 +60,10 @@ var _ = DescribeTable("otelcollector is running",
  */
 var _ = DescribeTable("otelcollector is running",
 	func(namespace, labelName, labelValue, containerName string, processes []string) {
-		err := utils.CheckAllWindowsProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
-		Expect(err).NotTo(HaveOccurred())
+		// The harness's win-node rollout can finish before Windows has launched otelcollector.
+		Eventually(func() error {
+			return utils.CheckAllWindowsProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
+		}, 5*time.Minute, 15*time.Second).Should(Succeed())
 	},
 	Entry("when checking the ama-metrics-win-node daemonset pods", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector",
 		[]string{
@@ -95,8 +99,10 @@ var _ = DescribeTable("The container logs should not contain errors",
 */
 var _ = DescribeTable("The container logs should contain errors",
 	func(namespace string, controllerLabelName string, controllerLabelValue string) {
-		err := utils.CheckContainerLogsForErrors(K8sClient, namespace, controllerLabelName, controllerLabelValue)
-		Expect(err).To(HaveOccurred())
+		// Windows can log the config error seconds after this check first reads its logs.
+		Eventually(func() error {
+			return utils.CheckContainerLogsForErrors(K8sClient, namespace, controllerLabelName, controllerLabelValue)
+		}, 5*time.Minute, 15*time.Second).Should(HaveOccurred())
 	},
 	Entry("when checking the ama-metrics replica pods", "kube-system", "rsName", "ama-metrics", Label(utils.ConfigProcessingCommonWithErrorConfigMap)),
 	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", Label(utils.ConfigProcessingCommonWithErrorConfigMap)),
@@ -131,8 +137,10 @@ var _ = DescribeTable("The container logs should not contain errors",
  */
 var _ = DescribeTable("MINIMAL_INGESTION_PROFILE should be true in logs",
 	func(namespace string, controllerLabelName string, controllerLabelValue string) {
-		err := utils.CheckMinimalIngestionProfileTrue(K8sClient, namespace, controllerLabelName, controllerLabelValue)
-		Expect(err).NotTo(HaveOccurred())
+		// Settle polling can return before the restarted Windows collector logs its settings.
+		Eventually(func() error {
+			return utils.CheckMinimalIngestionProfileTrue(K8sClient, namespace, controllerLabelName, controllerLabelValue)
+		}, 5*time.Minute, 15*time.Second).Should(Succeed())
 	},
 	// No configmaps scenario
 	Entry("rs pod (no configmaps)", "kube-system", "rsName", "ama-metrics", Label(utils.ConfigProcessingCommonNoConfigMaps)),
@@ -154,8 +162,9 @@ var _ = DescribeTable("MINIMAL_INGESTION_PROFILE should be true in logs",
  */
 var _ = DescribeTable("MINIMAL_INGESTION_PROFILE should be false in logs",
 	func(namespace string, controllerLabelName string, controllerLabelValue string) {
-		err := utils.CheckMinimalIngestionProfileFalse(K8sClient, namespace, controllerLabelName, controllerLabelValue)
-		Expect(err).NotTo(HaveOccurred())
+		Eventually(func() error {
+			return utils.CheckMinimalIngestionProfileFalse(K8sClient, namespace, controllerLabelName, controllerLabelValue)
+		}, 5*time.Minute, 15*time.Second).Should(Succeed())
 	},
 	Entry("rs pod (mip false)", "kube-system", "rsName", "ama-metrics", Label(utils.ConfigProcessingMipFalse)),
 	Entry("linux ds pod (mip false)", "kube-system", "dsName", "ama-metrics-node", Label(utils.ConfigProcessingMipFalse)),

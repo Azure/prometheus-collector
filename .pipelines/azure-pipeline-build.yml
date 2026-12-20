@@ -2,7 +2,9 @@ trigger:
   branches:
     include:
     - main
+    - sre-agent/*
     - bot/otelcollector-upgrade-*
+    - 'sre/*'
     - dependabot*
     
 pr:
@@ -21,19 +23,32 @@ variables:
   MCR_REPOSITORY: '/azuremonitor/containerinsights/cidev/prometheus-collector/images'
   MCR_REPOSITORY_HELM: '/azuremonitor/containerinsights/cidev/prometheus-collector'
   MCR_REPOSITORY_HELM_DEPENDENCIES: '/azuremonitor/containerinsights/cidev'
-  KUBE_STATE_METRICS_IMAGE: 'mcr.microsoft.com/oss/v2/kubernetes/kube-state-metrics:v2.20.0-4'
+  KUBE_STATE_METRICS_IMAGE: 'mcr.microsoft.com/oss/v2/kubernetes/kube-state-metrics:v2.20.0-14'
   NODE_EXPORTER_IMAGE: 'mcr.microsoft.com/oss/v2/prometheus/node-exporter:v1.9.1'
   IS_PR: $[eq(variables['Build.Reason'], 'PullRequest')]
-  IS_MAIN_BRANCH: $[eq(variables['Build.SourceBranchName'], 'main')]
-  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranchName'], 'otelcollector-upgrade-')]
+  IS_MAIN_BRANCH: $[eq(variables['Build.SourceBranch'], 'refs/heads/main')]
+  # GitHub PR builds report the bare head branch; forks are excluded so they can't start cluster scenarios.
+  IS_SRE_BRANCH: $[or(startsWith(variables['Build.SourceBranch'], 'refs/heads/sre/'), and(startsWith(variables['System.PullRequest.SourceBranch'], 'sre/'), ne(variables['System.PullRequest.IsFork'], 'True')))]
+  IS_SRE_AGENT_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/sre-agent/')]
+  IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]
   BUILD_WINDOWS: true
   Codeql.Enabled: true
-  GOLANG_VERSION: '1.26.10'
-  FLUENTBIT_GOLANG_VERSION: '1.26.10'
-  TESTKUBE_GOLANG_VERSION: '1.26.10'
+  GOLANG_VERSION: '1.26.11'
+  FLUENTBIT_GOLANG_VERSION: '1.26.11'
+  TESTKUBE_GOLANG_VERSION: '1.26.11'
   FLUENT_BIT_VERSION: '4.2.2'
   PROMETHEUS_VERSION: '3.2.1'
   HELM_VERSION: '3.12.3'
+parameters:
+- name: runScenarios
+  displayName: Run E2E cluster scenarios
+  type: boolean
+  default: false
+- name: scenarios
+  displayName: Scenarios to run
+  type: stringList
+  default: [default, otlp, proxy-custom-ca, ampls-proxy, ampls, proxy]
+  values: [default, otlp, proxy-custom-ca, ampls-proxy, ampls, proxy]
 resources:
   repositories:
   - repository: 1ESPipelineTemplates
@@ -2423,7 +2438,7 @@ extends:
       - deployment: Deploy_AKS_Chart
         displayName: "Deploy/Validate: AKS dev cluster"
         environment: Prometheus-Collector
-        condition: or(eq(variables.IS_PR, true), and(eq(variables.IS_MAIN_BRANCH, true), or(not(succeeded('Deploy_AKS_Chart')), eq(variables['System.StageAttempt'], 1))))
+        condition: or(eq(variables.IS_PR, true), and(or(eq(variables.IS_MAIN_BRANCH, true), eq(variables.IS_SRE_AGENT_BRANCH, true)), or(not(succeeded('Deploy_AKS_Chart')), eq(variables['System.StageAttempt'], 1))))
         variables:
           HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
           HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
@@ -2483,7 +2498,7 @@ extends:
                     echo "PR mode: Will validate charts with --dry-run (no actual deployment)"
                   else
                     echo "##vso[task.setvariable variable=HELM_DRY_RUN_FLAG]"
-                    echo "Main branch: Will perform actual deployment"
+                    echo "CI branch: Will perform actual deployment"
                   fi
                 displayName: "Set dry-run flag based on PR status"
               - task: HelmDeploy@0
@@ -2782,7 +2797,7 @@ extends:
         timeoutInMinutes: 90
         environment: Prometheus-Collector
         dependsOn: Deploy_AKS_Chart
-        condition: and(succeeded(), and(eq(variables.IS_PR, false), eq(variables.IS_MAIN_BRANCH, true)))
+        condition: and(succeeded(), and(eq(variables.IS_PR, false), or(eq(variables.IS_MAIN_BRANCH, true), eq(variables.IS_SRE_AGENT_BRANCH, true))))
         variables:
           HELM_CHART_NAME: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.HELM_CHART_NAME'] ]
           HELM_SEMVER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
@@ -2841,9 +2856,9 @@ extends:
               - bash: |
                   if [ -f "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" ]; then
                     TEST_STATUS=$(cat "$(Build.ArtifactStagingDirectory)/testkube-results-AKS.json" | jq -r '.status')
-                    if [ "$TEST_STATUS" = "failed" ]; then
-                      echo "##vso[task.logissue type=error]TestKube tests failed"
-                      echo "##vso[task.complete result=Failed;]TestKube tests failed"
+                    if [ "$TEST_STATUS" != "passed" ]; then
+                      echo "##vso[task.logissue type=error]TestKube tests did not pass (status: $TEST_STATUS)"
+                      echo "##vso[task.complete result=Failed;]TestKube tests did not pass"
                       exit 1
                     fi
                   else
@@ -3230,3 +3245,7 @@ extends:
           displayName: "Send TestKube Summary Notification"
           env:
             TEAMS_WEBHOOK_URL: $(TEAMS_WEBHOOK_URL)
+    - template: /.pipelines/pr-e2e/templates/azure-template-e2e-stages.yml@self
+      parameters:
+        runScenarios: ${{ parameters.runScenarios }}
+        scenarios: ${{ parameters.scenarios }}

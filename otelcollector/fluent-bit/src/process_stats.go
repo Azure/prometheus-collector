@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"math"
@@ -119,26 +120,22 @@ func InitProcessAggregations(processName []string, os string) *ProcessAggregatio
 	}
 }
 
-func (pa *ProcessAggregations) Run() {
-	go pa.CollectStats()
-	go pa.SendToAppInsights()
-}
-
-func (pa *ProcessAggregations) CollectStats() {
+func (pa *ProcessAggregations) CollectStats(ctx context.Context) {
 	ticker := time.NewTicker(time.Second * time.Duration(5))
-	for ; true; <-ticker.C {
+	defer ticker.Stop()
+	for running := ctx.Err() == nil; running; running = waitForTelemetryTick(ctx, ticker.C) {
 		pa.mu.Lock()
 
 		for _, p := range pa.processMap {
 
 			// 0 means to use the delta with the previous CPU seconds reading
-			cpu, err := p.process.Percent(0)
+			cpu, err := p.process.PercentWithContext(ctx, 0)
 			if err == nil {
 				p.cpuValues = append(p.cpuValues, cpu)
 				p.cpuValues.Sort()
 			}
 
-			mem, err := p.process.MemoryInfo()
+			mem, err := p.process.MemoryInfoWithContext(ctx)
 			if err == nil {
 				p.memValues = append(p.memValues, float64(mem.RSS))
 				p.memValues.Sort()
@@ -151,9 +148,10 @@ func (pa *ProcessAggregations) CollectStats() {
 	}
 }
 
-func (pa *ProcessAggregations) SendToAppInsights() {
+func (pa *ProcessAggregations) SendToAppInsights(ctx context.Context) {
 	ticker := time.NewTicker(time.Second * time.Duration(300))
-	for ; true; <-ticker.C {
+	defer ticker.Stop()
+	for running := ctx.Err() == nil; running; running = waitForTelemetryTick(ctx, ticker.C) {
 		pa.mu.Lock()
 
 		// For each process, send 50th and 95th percentile CPU and Memory usage

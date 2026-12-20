@@ -1,0 +1,73 @@
+# Windows scrape load for backdoor scale tests. Needs a Windows node pool. Replace ${REF_APP_TAG} the same way as
+# in perf-load.yaml. One pod with METRIC_COUNT 2500 exposes about 20k series. The ama-metrics-win-node pod scrapes
+# targets on its own node; $NODE_NAME is replaced by the collector.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: perf-refapp-win
+  namespace: perf-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: perf-refapp-win
+  template:
+    metadata:
+      labels:
+        app: perf-refapp-win
+    spec:
+      nodeSelector:
+        kubernetes.io/os: windows
+      containers:
+        - name: refapp
+          image: mcr.microsoft.com/azuremonitor/containerinsights/cidev/prometheus-collector/images:${REF_APP_TAG}-win-ref-app-golang
+          env:
+            - name: RUN_PERF_TEST
+              value: "true"
+            - name: SCRAPE_INTERVAL
+              value: "30"
+            - name: METRIC_COUNT
+              value: "2500"
+          ports:
+            - containerPort: 2112
+              name: metrics
+              protocol: TCP
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+---
+kind: ConfigMap
+apiVersion: v1
+metadata:
+  name: ama-metrics-prometheus-config-node-windows
+  namespace: kube-system
+data:
+  prometheus-config: |-
+    global:
+      scrape_interval: 30s
+    scrape_configs:
+    - job_name: perf-refapp-win
+      scrape_interval: 30s
+      scrape_timeout: 20s
+      kubernetes_sd_configs:
+      - role: pod
+        namespaces:
+          names: [perf-test]
+      relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app]
+        action: keep
+        regex: perf-refapp-win
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        action: keep
+        regex: $NODE_NAME
+      - source_labels: [__meta_kubernetes_pod_container_port_number]
+        action: keep
+        regex: "2112"
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+      - source_labels: [__meta_kubernetes_pod_node_name]
+        target_label: node

@@ -11,6 +11,8 @@ spec:
   labelValueLengthLimit: 1023
   podMetricsEndpoints:
   - relabelings:
+    - targetLabel: crd_test_run_id
+      replacement: ${CRD_TEST_RUN_ID}
     - sourceLabels: [__meta_kubernetes_pod_label_app]
       action: replace
       regex: (.*)
@@ -23,7 +25,7 @@ spec:
       targetLabel: single_dollar_sign
     metricRelabelings:
       - action: keep
-        regex: up
+        regex: up|myapp_temperature
         sourceLabels:
           - __name__
     port: weather-app
@@ -45,6 +47,8 @@ spec:
   # rest of the service monitor
   endpoints:
   - relabelings:
+    - targetLabel: crd_test_run_id
+      replacement: ${CRD_TEST_RUN_ID}
     - sourceLabels: [__meta_kubernetes_pod_label_app]
       action: replace
       regex: (.*)
@@ -57,7 +61,7 @@ spec:
       targetLabel: single_dollar_sign
     metricRelabelings:
       - action: keep
-        regex: up
+        regex: up|myapp_temperature
         sourceLabels:
           - __name__
     port: weather-app

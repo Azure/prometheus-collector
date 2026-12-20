@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "id": "default",
+      "location": "centralus",
+      "cluster": "clusters/default.bicepparam",
+      "clusterFeatures": ["aks", "windows", "windows2025", "azure-linux", "arm64", "fips", "workload-identity", "operator"],
+      "settingsVariants": ["*"],
+      "platforms": ["linux", "windows"],
+      "ginkgoLabels": ["windows", "operator", "mdsd", "fips", "arm64"],
+      "tier": "pr"
+    },
+    {
+      "id": "ampls",
+      "location": "centralus",
+      "cluster": "clusters/ampls.bicepparam",
+      "clusterFeatures": ["aks", "windows", "ampls", "private-query", "workload-identity", "operator"],
+      "settingsVariants": ["default"],
+      "platforms": ["linux", "windows"],
+      "ginkgoLabels": ["windows", "operator", "mdsd"],
+      "tier": "weekly"
+    },
+    {
+      "id": "proxy",
+      "location": "westcentralus",
+      "cluster": "clusters/proxy.bicepparam",
+      "clusterFeatures": ["aks", "private-api", "http-proxy", "workload-identity", "operator"],
+      "settingsVariants": [],
+      "platforms": ["linux"],
+      "ginkgoLabels": ["operator", "mdsd"],
+      "tier": "weekly"
+    },
+    {
+      "id": "proxy-custom-ca",
+      "location": "westcentralus",
+      "cluster": "clusters/proxy-custom-ca.bicepparam",
+      "clusterFeatures": ["aks", "private-api", "http-proxy", "custom-ca", "workload-identity", "operator"],
+      "settingsVariants": [],
+      "platforms": ["linux"],
+      "ginkgoLabels": ["operator", "mdsd"],
+      "tier": "weekly"
+    },
+    {
+      "id": "ampls-proxy",
+      "location": "westcentralus",
+      "cluster": "clusters/ampls-proxy.bicepparam",
+      "clusterFeatures": ["aks", "private-api", "http-proxy", "ampls", "private-query", "workload-identity", "operator"],
+      "settingsVariants": [],
+      "platforms": ["linux"],
+      "ginkgoLabels": ["operator"],
+      "tier": "weekly"
+    },
+    {
+      "id": "otlp",
+      "location": "centralus",
+      "cluster": "clusters/otlp.bicepparam",
+      "clusterFeatures": ["aks", "workload-identity", "operator", "otlp"],
+      "settingsVariants": ["*"],
+      "platforms": ["linux"],
+      "ginkgoLabels": ["operator"],
+      "tier": "weekly"
+    }
+  ]
+}
