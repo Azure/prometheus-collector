@@ -100,7 +100,7 @@ Terminal phases:
 | `SUPERSEDED` | A release made outside the train shipped this version or a newer one |
 | `MISSED` | The next cycle's prep started before this cycle's version bump |
 
-`/release restart` revives a `SKIPPED` or `SUPERSEDED` cycle.
+`/release restart` revives a `SKIPPED` or `SUPERSEDED` cycle. A restarted cycle releases even when nothing was merged after the last version bump: its bump request sets `allowNoCommits`.
 
 **Approval waits are tracked separately from phases.** Every tick reads the timelines of the runs the train queued or adopted. A wait is either:
 - a pending `Checkpoint.Approval` record (an ADO environment approval)
@@ -362,7 +362,7 @@ The skills' `## Release-train worker mode` sections define the inputs and output
 
 | Kind | Skill | Inputs | Verdict must echo |
 |---|---|---|---|
-| `bump` | [`create-release-version-pr`](../../.github/skills/create-release-version-pr/SKILL.md) | `version`, `previousVersion`, `baseSha`, `releaseDate` | `candidateTag` (= `version`) |
+| `bump` | [`create-release-version-pr`](../../.github/skills/create-release-version-pr/SKILL.md) | `version`, `previousVersion`, `baseSha`, `releaseDate`, and `allowNoCommits` (`true`) for a restarted cycle | `candidateTag` (= `version`) |
 | `devValidation` | [`validate-release-ready-image-cidev`](../../.github/skills/validate-release-ready-image-ci-dev/SKILL.md) | `candidateTag`, `buildRunId`, `buildSha`, `configTestsRunId`, `configTestsOverride`, `deployWindows`, `avoidWindowUtc` | `candidateTag` |
 | `prodValidation` | [`validate-release-ready-image-ciprod`](../../.github/skills/validate-release-ready-image-ci-prod/SKILL.md) | `candidateTag`, `releaseRunId`, `deployedAt`, `soakHours`, `configTestsRunId`, `configTestsOverride` | `candidateTag` |
 | `memdsd` | [`upgrade-me-mdsd`](../../.github/skills/upgrade-me-mdsd/SKILL.md) | `baseSha`, `current`, `targets`, `rehosted` (per Windows package: `tag`, `asset`, `sha256`, `url`, and `feed` with the feed package's `package`, `version` and `url`) | `baseSha` |
@@ -445,11 +445,12 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, mer
 - The train reopens tracking and control issues that a human closed. Use `/release skip` to drop a cycle.
 - `/release retry` of 978 or 1196 on a weekend or holiday waits for the next business day 06:00 UTC, like the first run. A 1205 retry is queued at once.
 - `/release restart` stops following the cycle's runs, so they get no more approval reminders.
+- `/release restart` before the cutoff runs the ME/mdsd/MA upgrade step again if its skill request expired while the cycle was closed.
 - 979 `partiallySucceeded` counts as passed.
 - If a tick dies between queueing a run and saving state, the next tick can queue a duplicate.
 - A release-notes PR still open at `DONE` is left for humans.
 - Going live mid-cycle needs `--force-step PREP`.
-- A cycle that starts right after a release can be `SKIPPED` as a no-op.
+- A cycle that starts right after a release can be `SKIPPED` as a no-op. `/release restart` releases it anyway, with release notes that list only the image tags.
 - Issue events are read up to 10 pages per issue.
 - A pause record for a run queued outside the train is pruned after 30 days. After that, it no longer supersedes cycles. A held run's record is kept while its cycle is open, so the cycle can still follow the run.
 - The train forgets a run 30 days after it last saw the run in progress, or after the run's cycle closed if that's later. A stage rerun of a forgotten 978 run counts as a run queued outside the train, so it pauses the train.

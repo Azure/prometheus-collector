@@ -66,6 +66,7 @@ $releaseDate = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId(
   | `previousVersion` | `7.6.0` | Must equal `otelcollector/VERSION` at `baseSha`. |
   | `baseSha` | full SHA | Replaces `origin/main` everywhere: the worktree base, the end of the commit range and the patch base. |
   | `releaseDate` | `01-08-2027` | `MM-DD-YYYY` (Pacific Time) for the `## Release` heading and the four image tags. |
+  | `allowNoCommits` | `true` | Optional; set only for a cycle restarted with `/release restart`. A range with no commits after the boundary then passes `commit-inventory`, and the new section has only the four image tags. |
 
 - Echo: `candidateTag` = `version`.
 - Outputs in `$RELEASE_TRAIN_OUTPUT_DIR`: `verdict.json`, `changes.patch` (changes only `otelcollector/VERSION` and `RELEASENOTES.md`), `pr-title.txt` and `pr-body.md`. Nothing else goes there.
@@ -100,7 +101,7 @@ unblock(){ touch "$WORK/unblock.jsonl"; jq -e --arg s "$1" 'select(. == $s)' "$W
 inp(){ jq -r --arg k "$1" '.[$k] // empty' "$IN"; }
 # ghget PATH: read-only GET under the repository's REST API, for example ghget "pulls/1859".
 ghget(){ curl -fsSL --retry 3 --max-time 120 -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/Azure/prometheus-collector/$1"; }
-VERSION=$(inp version); PREV_VERSION=$(inp previousVersion); BASE_SHA=$(inp baseSha); RELEASE_DATE=$(inp releaseDate)
+VERSION=$(inp version); PREV_VERSION=$(inp previousVersion); BASE_SHA=$(inp baseSha); RELEASE_DATE=$(inp releaseDate); ALLOW_NO_COMMITS=$(inp allowNoCommits)
 EOF
 az login --identity --client-id "$RELEASE_TRAIN_UAMI_CLIENT_ID" --allow-no-subscriptions --output none && echo "signed in" || echo "az login failed (this skill needs no token, continue)"
 ```
@@ -113,16 +114,17 @@ BAD=""; SEMVER='^[0-9]+[.][0-9]+[.][0-9]+$'; HEX40='^[0-9a-f]{40}$'
 [[ $VERSION =~ $SEMVER && $PREV_VERSION =~ $SEMVER ]] || BAD="$BAD version and previousVersion must be MAJOR.MINOR.PATCH;"
 [ "$VERSION" != "$PREV_VERSION" ] && [ "$(printf '%s\n' "$PREV_VERSION" "$VERSION" | sort -V | tail -n 1)" = "$VERSION" ] || BAD="$BAD version $VERSION is not greater than $PREV_VERSION;"
 [[ $BASE_SHA =~ $HEX40 ]] || BAD="$BAD baseSha must be a full commit SHA;"
+[ -z "$ALLOW_NO_COMMITS" ] || [ "$ALLOW_NO_COMMITS" = true ] || BAD="$BAD allowNoCommits must be true or absent;"
 [ "$(date -u -d "${RELEASE_DATE:6:4}-${RELEASE_DATE:0:2}-${RELEASE_DATE:3:2}" +%m-%d-%Y 2> /dev/null)" = "$RELEASE_DATE" ] || BAD="$BAD releaseDate must be a real MM-DD-YYYY date;"
 [ "$(git -C "$REPO" rev-parse HEAD)" = "$BASE_SHA" ] || BAD="$BAD the repository is not at baseSha;"
 git -C "$REPO" merge-base --is-ancestor "$BASE_SHA" origin/main || BAD="$BAD baseSha is not on main;"
 [ "$(git -C "$REPO" show "$BASE_SHA:otelcollector/VERSION" | tr -d '[:space:]')" = "$PREV_VERSION" ] || BAD="$BAD otelcollector/VERSION at baseSha is not $PREV_VERSION;"
 if [ -z "$BAD" ] && [ ! -d "$WT" ]; then git -C "$REPO" worktree add --detach "$WT" "$BASE_SHA" > /dev/null || BAD="$BAD git worktree add failed;"; fi
-if [ -n "$BAD" ]; then chk inputs fail "$BAD" "$GH/commit/$BASE_SHA"; unblock "Check the bump request's inputs against main (the inputs check names the problem), then comment /release retry on the tracking issue, or open the bump PR by hand; the train continues once it merges"; else chk inputs pass "$PREV_VERSION -> $VERSION at ${BASE_SHA:0:8}, release date $RELEASE_DATE" "$GH/commit/$BASE_SHA"; fi
+if [ -n "$BAD" ]; then chk inputs fail "$BAD" "$GH/commit/$BASE_SHA"; unblock "Check the bump request's inputs against main (the inputs check names the problem), then comment /release retry on the tracking issue, or open the bump PR by hand; the train continues once it merges"; else chk inputs pass "$PREV_VERSION -> $VERSION at ${BASE_SHA:0:8}, release date $RELEASE_DATE${ALLOW_NO_COMMITS:+, no commits needed (restarted cycle)}" "$GH/commit/$BASE_SHA"; fi
 echo "inputs: ${BAD:-pass}"
 ```
 
-**3. Previous release boundary (Phase 2).** The boundary is the newest first-parent commit before `baseSha` that changes both `otelcollector/VERSION` and `RELEASENOTES.md`, confirmed as the merge commit of a PR merged into `main`. If its `otelcollector/VERSION` differs from `previousVersion`, the boundary stands and the check is `warn`. If the check is `fail` or `skipped`, go to step 8.
+**3. Previous release boundary (Phase 2).** The boundary is the newest first-parent commit at or before `baseSha` that changes both `otelcollector/VERSION` and `RELEASENOTES.md`, confirmed as the merge commit of a PR merged into `main`. If its `otelcollector/VERSION` differs from `previousVersion`, the boundary stands and the check is `warn`. If the check is `fail` or `skipped`, go to step 8.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh"
@@ -132,7 +134,7 @@ while read -r c; do
   if [ ! -s "$WORK/boundary.txt" ] && git -C "$REPO" diff --no-renames --name-only "$c^1" "$c" | grep -qx RELEASENOTES.md; then echo "$c" > "$WORK/boundary.txt"; fi
 done < "$WORK/version-commits.txt"
 PREV_SHA=""; PR=""; ST=pass; WHY=""; read -r PREV_SHA < "$WORK/boundary.txt"
-[ -n "$PREV_SHA" ] || { ST=fail; WHY="no first-parent commit before baseSha changes both otelcollector/VERSION and RELEASENOTES.md"; }
+[ -n "$PREV_SHA" ] || { ST=fail; WHY="no first-parent commit at or before baseSha changes both otelcollector/VERSION and RELEASENOTES.md"; }
 [ "$ST" != pass ] || PR=$(git -C "$REPO" show -s --format=%s "$PREV_SHA" | sed -nE 's/.*[(]#([0-9]+)[)][[:space:]]*$/\1/p')
 if [ "$ST" = pass ] && [ -z "$PR" ]; then
   if ghget "commits/$PREV_SHA/pulls" > "$WORK/boundary-pulls.json" 2>> "$WORK/boundary.err"; then PR=$(jq -r --arg s "$PREV_SHA" '[.[] | select(.merged_at != null and .base.ref == "main" and .merge_commit_sha == $s)][0].number // empty' "$WORK/boundary-pulls.json"); else ST=skipped; fi
@@ -166,7 +168,7 @@ echo "previous-release-boundary: $ST: ${WHY:-#$PR ${PREV_SHA:0:8} $BV $BD}"
 - fails `commit-inventory` for a commit whose PR can't be confirmed, and makes it `skipped` when GitHub can't be reached;
 - suggests a category from the title and the changed paths, and prints one row per entry. A dependency update is `images`; an entry that changes only pipelines, tests, docs, tools, templates or skills is `pipeline`; everything else is `images`. `review` marks an entry where the title and the paths may disagree: a `pipeline` suggestion whose title mentions a bump, upgrade, update, image or security fix, an `images` suggestion whose title says `docs`, `test`, `ci` or `chore`, and an entry with no changed paths.
 
-If `commit-inventory` isn't `pass`, go to step 8.
+With no commits after the boundary, `commit-inventory` fails, unless `allowNoCommits` is `true`: then it passes, and the release rebuilds the images from the same source. If `commit-inventory` isn't `pass`, go to step 8.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh"
@@ -186,6 +188,7 @@ cat > "$WORK/inventory.py" <<'PY'
 import glob, json, os, re, sys
 
 mode, work, since = sys.argv[1:4]
+allow_none = sys.argv[4:5] == ["true"]
 GH = "https://github.com/Azure/prometheus-collector"
 NOT_SHIPPED = (".github/", ".pipelines/", ".devcontainer/", ".config/", ".claude/", "internal/", "tools/", "testartifacts/",
                "mixins/", "otelcollector/test/", "otelcollector/otlp-samples/", "GeneratedMonitoringArtifacts/",
@@ -237,7 +240,7 @@ for line in read("notes-base.md").splitlines():
 entries, excluded, problems, unreachable = [], [], [], []
 if state == "failed":
     unreachable.append("the GitHub PR listing failed: " + clean(read("pulls.err"))[:200])
-if not commits:
+if not commits and not allow_none:
     problems.append("no first-parent commits between the boundary and baseSha")
 for c in ([] if state == "failed" else commits):
     p, num, e = prs.get(c["sha"]), re.search(r"\(#([0-9]+)\)\s*$", c["subject"]), None
@@ -284,9 +287,14 @@ for c in ([] if state == "failed" else commits):
                              or (e["why"] != "dependency update" and e["suggested"] == "images" and NOT_SHIPPED_TYPE.search(title))) else ""
     entries.append(e)
 status = "fail" if problems else "skipped" if unreachable else "pass"
-details = "; ".join(problems + unreachable) if status != "pass" else (
-    f"{len(commits)} commits after #{boundary.get('pr')} ({boundary.get('sha', '')[:8]}): {len(entries)} to list, "
-    f"{len(excluded)} excluded with a reason")
+if status != "pass":
+    details = "; ".join(problems + unreachable)
+elif not commits:
+    details = (f"no commits after #{boundary.get('pr')} ({boundary.get('sha', '')[:8]}); allowed because the cycle was "
+               "restarted with /release restart (allowNoCommits), so the release rebuilds the images from the same source")
+else:
+    details = (f"{len(commits)} commits after #{boundary.get('pr')} ({boundary.get('sha', '')[:8]}): {len(entries)} to list, "
+               f"{len(excluded)} excluded with a reason")
 with open(os.path.join(work, "inventory.json"), "w", encoding="utf-8") as f:
     json.dump({"status": status, "details": details[:500], "since": since, "commits": len(commits), "entries": entries,
                "excluded": excluded, "problems": problems + unreachable}, f, indent=1)
@@ -298,9 +306,9 @@ for e in entries:
 for x in excluded:
     print(f"excluded {x['sha'][:8]}: {x['reason']}")
 PY
-python3 -B "$WORK/inventory.py" match "$WORK" "$SINCE"
+python3 -B "$WORK/inventory.py" match "$WORK" "$SINCE" "$ALLOW_NO_COMMITS"
 while read -r s; do ghget "commits/$s/pulls" > "$WORK/lookup-$s.json" 2>> "$WORK/pulls.err" || rm -f "$WORK/lookup-$s.json"; done < "$WORK/lookup.txt"
-if python3 -B "$WORK/inventory.py" finish "$WORK" "$SINCE"; then chk commit-inventory "$(jq -r .status "$WORK/inventory.json")" "$(jq -r .details "$WORK/inventory.json")" "$GH/compare/$PREV_SHA...$BASE_SHA"; else chk commit-inventory fail "the inventory script failed; see its output" "$GH/compare/$PREV_SHA...$BASE_SHA"; fi
+if python3 -B "$WORK/inventory.py" finish "$WORK" "$SINCE" "$ALLOW_NO_COMMITS"; then chk commit-inventory "$(jq -r .status "$WORK/inventory.json")" "$(jq -r .details "$WORK/inventory.json")" "$GH/compare/$PREV_SHA...$BASE_SHA"; else chk commit-inventory fail "the inventory script failed; see its output" "$GH/compare/$PREV_SHA...$BASE_SHA"; fi
 [ "$(jq -r .status "$WORK/inventory.json")" != skipped ] || unblock "GitHub was unreachable from the agent: comment /release retry on the tracking issue once it is reachable again"
 [ "$(jq -r .status "$WORK/inventory.json")" != fail ] || unblock "Resolve the commits named in the commit-inventory check (confirm each one's PR on GitHub), then comment /release retry on the tracking issue, or open the bump PR by hand"
 ```
@@ -435,6 +443,8 @@ compare = f"{GH}/compare/{boundary.get('sha')}...{base}"
 counts = f"{len(groups['images'])} {NAMES['images']}, {len(groups['pipeline'])} {NAMES['pipeline']}"
 rows = [
     ("commit-inventory", "fail" if cov else "pass", "; ".join(cov) if cov else
+     (f"no commits after #{boundary.get('pr')}, re-checked against the first-parent log; allowed because the cycle "
+      "was restarted with /release restart (allowNoCommits)") if not inv["commits"] else
      f"{inv['commits']} commits after #{boundary.get('pr')} re-checked against the first-parent log: {len(entries)} listed, "
      f"{len(excluded)} excluded with a reason", [compare]),
     ("classification", "warn" if ambiguous else "pass",
@@ -463,6 +473,9 @@ write(os.path.join(work, "audit.md"), "\n".join(audit + [audit_rows[sha] for sha
 summary = (f"Version {prev} -> {version} (release {date}) at {base[:8]}: previous bump #{boundary.get('pr')} "
            f"({str(boundary.get('sha'))[:8]}); {inv['commits']} commits reviewed, {len(entries)} listed ({counts}), "
            f"{len(excluded)} excluded with a reason" + (f", {len(ambiguous)} placed by the ambiguity default" if ambiguous else "") + ".")
+if not inv["commits"]:
+    summary = (f"Version {prev} -> {version} (release {date}) at {base[:8]}: previous bump #{boundary.get('pr')} "
+               f"({str(boundary.get('sha'))[:8]}); no commits after it, released because the cycle was restarted with /release restart.")
 write(os.path.join(work, "summary.txt"), flat(summary) + "\n")
 
 
@@ -471,10 +484,13 @@ def ref(e):
 
 
 def body(limit):
+    covered = ([f"Adds `## Release {date}` and covers every commit merged to `main`",
+                f"after #{boundary.get('pr')} (`{str(boundary.get('sha'))[:7]}`) through `{base[:7]}`."] if inv["commits"] else
+               [f"Adds `## Release {date}` with only the four image tags: no commits were merged to `main` after",
+                f"#{boundary.get('pr')} (`{str(boundary.get('sha'))[:7]}`). The release rebuilds the images from the same code,",
+                "as requested with `/release restart`."])
     out = [f"Version bump and release notes for the **{version}** release.", "", "## Version",
-           f"`otelcollector/VERSION`: `{prev}` -> `{version}`.", "", "## Release notes",
-           f"Adds `## Release {date}` and covers every commit merged to `main`",
-           f"after #{boundary.get('pr')} (`{str(boundary.get('sha'))[:7]}`) through `{base[:7]}`.", ""]
+           f"`otelcollector/VERSION`: `{prev}` -> `{version}`.", "", "## Release notes"] + covered + [""]
     for k in NAMES:
         if groups[k]:
             items = [f"- {e['title']} ({ref(e)})" for e in groups[k]]
@@ -522,7 +538,7 @@ jq -r 'select(.name | IN("guardrail-paths", "patch-written")) | "\(.name): \(.st
 |--------|-------------|--------------------------|
 | `inputs` | An input is malformed, the repository isn't at `baseSha`, `baseSha` isn't on `main`, `otelcollector/VERSION` there isn't `previousVersion`, or the worktree can't be created | — |
 | `previous-release-boundary` | No boundary commit, no PR merged into `main` with it as merge commit, or it isn't an ancestor of `baseSha` | `skipped`: GitHub unreachable. `warn`: the boundary's VERSION ≠ `previousVersion` |
-| `commit-inventory` | Zero commits, a commit whose PR can't be confirmed, or a commit missing, duplicated or listed with the wrong text after Phase 6 | `skipped`: the PR listing or a commit lookup failed |
+| `commit-inventory` | Zero commits (unless `allowNoCommits` is `true`), a commit whose PR can't be confirmed, or a commit missing, duplicated or listed with the wrong text after Phase 6 | `skipped`: the PR listing or a commit lookup failed |
 | `classification` | — | `warn`: an entry was placed by the ambiguity default |
 | `release-notes-format` | The new section isn't first, an image tag is wrong, the engine's parser can't read the tags, or `git diff --check` reports problems | — |
 | `guardrail-paths` | The changed paths aren't exactly `RELEASENOTES.md` and `otelcollector/VERSION` | — |

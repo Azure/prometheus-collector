@@ -1026,6 +1026,9 @@ class CycleRunner:
             base = self.main_sha()
             inputs = {"version": self.version, "previousVersion": main_v, "baseSha": base,
                       "releaseDate": pacific_date(self.now).strftime("%m-%d-%Y")}
+            if self.st.get("restarts"):
+                # `/release restart` releases even when nothing was merged after the last version bump.
+                inputs["allowNoCommits"] = True
             request_id = self.train.agentwork.request(self.st, "bump", inputs, base)
             if request_id:
                 bump.update(requestId=request_id, baseSha=base, previousVersion=main_v, requestedAt=iso(self.now))
@@ -2059,6 +2062,12 @@ class CycleRunner:
             reply += self._close_pr(bump["pr"], f"Closing: release cycle {self.cyc.id} was restarted by @{cmd.author} "
                                                 f"as v{new_version} ({self.issue_ref()}).")
         reply += self._notes_pr_note()
+        md = self.st.get("memdsd") or {}
+        if (target == "PREGATE" and md.get("status") == "pending"
+                and not self.train.agentwork.still_open(self.st, md.get("requestId"))):
+            # Its skill request expired while the cycle was closed; that isn't a failure of the step.
+            self._reset("memdsd", retries=int(md.get("retries") or 0) + 1)
+            reply += " The ME/mdsd/MA upgrade step runs again on the next tick."
         for key in ("bump", "candidate", "configTests", "devValidation", "release", "prodValidation", "aks", "arc",
                     "releaseNotes", "canaryReadyAt", "closedAt", "closedFrom", "phaseNote"):
             self.st.pop(key, None)

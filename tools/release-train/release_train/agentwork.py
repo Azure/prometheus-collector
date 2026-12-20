@@ -212,6 +212,15 @@ class AgentWork:
             return self._expire(st, rid, rec)
         return None
 
+    def still_open(self, st: dict, rid) -> bool:
+        """True while request ``rid`` is pending or claimed and before its deadline: its call site can still get
+        the skill's outputs."""
+        rec = (st.get("requests") or {}).get(rid) if rid else None
+        if not isinstance(rec, dict) or rec.get("status") not in OPEN:
+            return False
+        deadline = _ts(rec.get("deadline"))
+        return deadline is not None and self.now < deadline
+
     def _expiry_reason(self, rec: dict) -> str:
         deadline = _ts(rec.get("deadline"))
         if deadline is None or self.now >= deadline:

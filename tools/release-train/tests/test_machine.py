@@ -19,7 +19,8 @@ from release_train.guard import Guard
 from release_train.net import HttpError
 from release_train.safefly import SafeFly
 from release_train.tz import fmt_pt, iso, parse_iso
-from tests.fakes import NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World
+from tests.fakes import (NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World, release_section,
+                         unified_patch)
 from tests.test_core import FakeClock, load_cfg, utc
 from tests.test_memdsd import CURRENT, pin_files
 
@@ -1611,6 +1612,38 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(w.requests(), [])
         self.assertEqual(w.cycle_issue(CY)["state"], "closed")
 
+    def test_a_restarted_no_op_cycle_lets_the_bump_skill_release_without_new_commits(self):
+        d = Drive(self)
+        w = d.w
+        bump = w.gh.push_main({VERSION_PATH: "7.6.1\n"}, "chore: release 7.6.1 (#1900)")
+        d.go_live()
+        d.at(2027, 1, 5, 14, 0)
+        d.tick()
+        d.at(2027, 1, 8, 21, 0)
+        self.assertEqual(d.tick().get("phase"), "SKIPPED")
+        d.comment("/release restart", n=int(w.cycle_issue(CY)["number"]))
+        d.later(minutes=15)
+        self.assertEqual(d.tick().get("phase"), "BUMP_SKILL")
+        [req] = w.requests("bump")
+        self.assertEqual((req["inputs"]["previousVersion"], req["inputs"]["baseSha"]), ("7.6.1", bump))
+        self.assertIs(req["inputs"]["allowNoCommits"], True)
+
+        def no_commits(inputs):
+            # What the skill writes for an empty range: the heading and the four image tags, no entries.
+            notes = w.gh.read(bump, NOTES_PATH)
+            at = notes.index("## Release ")
+            section = "\n".join(release_section(inputs["version"], inputs["releaseDate"]).splitlines()[:5])
+            patch = (unified_patch(VERSION_PATH, w.gh.read(bump, VERSION_PATH), f"{inputs['version']}\n")
+                     + unified_patch(NOTES_PATH, notes, notes[:at] + section + "\n\n" + notes[at:]))
+            return dict(w.skills.outputs("bump", req["skill"], inputs), **{"changes.patch": patch})
+        w.skills.verdicts["bump"] = no_commits
+        self.assertEqual(w.skills.run_pending(), 1)
+        d.later(minutes=15)
+        self.assertEqual(d.tick().get("phase"), "BUMP_PR")
+        section = releasenotes.section(w.gh.read("bot/release-7.7.0", NOTES_PATH), "7.7.0")
+        self.assertEqual(section.splitlines()[0], "## Release 01-08-2027")
+        self.assertEqual(len(section.splitlines()), 5)
+
     def test_a_change_merged_before_the_cutoff_is_released(self):
         d = Drive(self)
         w = d.w
@@ -1621,7 +1654,8 @@ class CycleTest(unittest.TestCase):
         w.gh.push_main(message="fix: a bug (#1902)")
         d.at(2027, 1, 8, 21, 0)
         self.assertEqual(d.tick().get("phase"), "BUMP_SKILL")
-        self.assertEqual(len(w.requests("bump")), 1)
+        [req] = w.requests("bump")
+        self.assertNotIn("allowNoCommits", req["inputs"])
 
     def test_prs_merged_after_the_bump_skill_read_main_are_in_the_release_notes(self):
         d = Drive(self).go_live().prep().cutoff()
@@ -2053,6 +2087,34 @@ class WindowsRehostTest(unittest.TestCase):
         d.later(minutes=15)
         d.tick()
         self.assertEqual(w.subjects("Windows ME/MA"), deferred)
+
+    def test_a_restart_after_its_skill_request_expired_runs_the_upgrade_step_again(self):
+        d = self.drive({"mdsd": "1.47.0", "meWindows": self.ME})
+        w = d.w
+        tag, asset, data = self.feed_package(w, "meWindows", self.ME)
+        d.go_live().prep()
+        w.gh.upload_asset(tag, asset, data)
+        w.gh.publish_release(tag)
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(d.st()["memdsd"]["status"], "pending")
+        n = int(w.cycle_issue(CY)["number"])
+        d.comment("/release skip", n=n)
+        d.later(minutes=15)
+        self.assertEqual(d.tick().get("phase"), "SKIPPED")
+        self.assertEqual([r["status"] for r in w.requests("memdsd")], ["expired"])
+        d.comment("/release restart", n=n)
+        d.later(minutes=15)
+        self.assertEqual(d.tick().get("phase"), "PREGATE")
+        self.assertEqual(w.subjects("ME/mdsd/MA upgrade step"), [], "the expired request isn't a failure")
+        old, new = w.requests("memdsd")
+        md = d.st()["memdsd"]
+        self.assertEqual((old["status"], new["status"], md["status"], md["requestId"], md["retries"]),
+                         ("expired", "pending", "pending", new["id"], 1))
+        self.assertEqual(new["inputs"]["targets"], {"mdsd": "1.47.0", "meWindows": self.ME})
+        self.assertEqual(len(w.subjects(tag)), 1, "the published release is reused")
+        [reply] = [c for c in w.bot_comments(n) if c.startswith("> /release restart")]
+        self.assertTrue(reply.endswith(" The ME/mdsd/MA upgrade step runs again on the next tick."), reply)
 
 
 class EmailRetryTest(unittest.TestCase):
