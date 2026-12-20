@@ -524,6 +524,12 @@ class PrNeedsTests(unittest.TestCase):
             ({"reviewDecision": None, "mergeByTrain": True}, ["approval"]),
             ({"reviewDecision": "STALE_APPROVAL", "mergeByTrain": True},
              ["re-approval (new commits since the last approval)"]),
+            ({"checks": "CHECKS_UNREAD", "mergeByTrain": True},
+             ["merge by hand once checks pass (too many check runs for the train to read)"]),
+            ({"reviewDecision": "REVIEWS_UNREAD", "mergeByTrain": True},
+             ["merge by hand once approved (too many reviews for the train to read)"]),
+            ({"checks": "CHECKS_UNREAD", "reviewDecision": "REVIEW_REQUIRED"},
+             ["merge by hand once checks pass (too many check runs for the train to read)", "approval"]),
             ({"mergeable": "UNKNOWN"}, ["merge (approved, checks green)"]),
         ]
         for overrides, expected in cases:

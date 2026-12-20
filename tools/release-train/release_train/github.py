@@ -15,6 +15,9 @@ MAX_COMMENT_REQUESTS = 100  # requests per comments_since() call, 100 comments e
 _PASSING = ("success", "neutral", "skipped")
 _DECIDING_REVIEWS = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
 STALE_APPROVAL = "STALE_APPROVAL"  # pr_status review: approved, but only at commits before the current head
+# pr_status review/checks: the listing didn't end within 10 pages, so the train can't tell and never merges
+REVIEWS_UNREAD = "REVIEWS_UNREAD"
+CHECKS_UNREAD = "CHECKS_UNREAD"
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -28,8 +31,7 @@ class StaleBase(Exception):
 
 
 class IncompleteListing(Exception):
-    """A listing stopped before its end. `items` holds what was read: the start of the listing, oldest update
-    first."""
+    """A listing stopped before its end. `items` holds what was read: the start of the listing, in its order."""
 
     def __init__(self, message: str, items: list):
         super().__init__(message)
@@ -91,7 +93,12 @@ class GitHub:
     def get(self, path: str, params: dict | None = None):
         return self._request("GET", self._url(path, params), self._headers())
 
-    def paginate(self, path: str, params: dict | None = None, max_pages: int = 20) -> list:
+    def paginate(self, path: str, params: dict | None = None, max_pages: int = 20, complete: bool = False) -> list:
+        """A listing, read up to `max_pages` pages. It ends at a page shorter than `per_page`, or once `total_count`
+        items are read when the reply carries one (check runs). A listing that hasn't ended by then is cut: with
+        `complete` that raises IncompleteListing with the items read, else they're returned as they are. Without a
+        total_count, a listing of exactly `max_pages` full pages can't be told from a longer one, so it counts as
+        cut."""
         params = dict(params or {})
         params.setdefault("per_page", 100)
         out = []
@@ -104,7 +111,9 @@ class GitHub:
                 data = data.get("check_runs") or []
             out.extend(data)
             if len(data) < params["per_page"] or (total is not None and len(out) >= total):
-                break
+                return out
+        if complete:
+            raise IncompleteListing(f"{path} didn't end within {max_pages} pages ({len(out)} items read)", out)
         return out
 
     def mutate(self, method: str, path: str, body=None, desc: str = "", needs_result: bool = False,
@@ -262,9 +271,10 @@ class GitHub:
 
     # --- pulls --------------------------------------------------------------
     def open_pulls(self, base: str) -> list:
-        """Open PRs to `base`, oldest first (no mergeable fields: the list endpoint doesn't compute them)."""
+        """Open PRs to `base`, oldest first (no mergeable fields: the list endpoint doesn't compute them). Raises
+        IncompleteListing at 1,000 or more (10 pages): a cut list could leave out PRs that gate the release."""
         return self.paginate(self.rp("/pulls"), {"state": "open", "base": base, "sort": "created", "direction": "asc"},
-                             max_pages=10)
+                             max_pages=10, complete=True)
 
     def pulls_for_head(self, branch: str, state: str = "open") -> list:
         return self.get(self.rp("/pulls"), {"head": f"{self.owner}:{branch}", "state": state, "per_page": 20}) or []
@@ -283,12 +293,13 @@ class GitHub:
         return self.get(self.rp(f"/commits/{sha}/pulls")) or []
 
     def reviews(self, number: int) -> list:
-        """Reviews of a PR, oldest first."""
-        return self.paginate(self.rp(f"/pulls/{number}/reviews"), max_pages=10)
+        """Reviews of a PR, oldest first. Raises IncompleteListing at 1,000 or more (10 pages)."""
+        return self.paginate(self.rp(f"/pulls/{number}/reviews"), max_pages=10, complete=True)
 
     def check_runs(self, sha: str) -> list:
-        """The latest check run of each check on a commit (GitHub's default filter=latest drops re-run attempts)."""
-        return self.paginate(self.rp(f"/commits/{sha}/check-runs"), max_pages=10)
+        """The latest check run of each check on a commit (GitHub's default filter=latest drops re-run attempts).
+        Raises IncompleteListing when GitHub counts more than 1,000 (10 pages)."""
+        return self.paginate(self.rp(f"/commits/{sha}/check-runs"), max_pages=10, complete=True)
 
     def combined_status(self, sha: str) -> dict:
         return self.get(self.rp(f"/commits/{sha}/status")) or {}
@@ -303,7 +314,10 @@ class GitHub:
         one of those approvals was made on the head commit, else STALE_APPROVAL if one was made on an earlier
         commit (the main ruleset keeps such approvals when commits are pushed), else REVIEW_REQUIRED. A reviewer
         GitHub doesn't know (404) has no access; any other error reading a permission raises, so nothing merges.
-        checks: FAILURE, PENDING, SUCCESS, or None when no check run or status exists yet.
+        REVIEWS_UNREAD when the PR has more reviews than reviews() reads: a later one could request changes.
+        checks: FAILURE, PENDING, SUCCESS, or None when no check run or status exists yet. CHECKS_UNREAD when the
+        head commit has more check runs than check_runs() reads: an unread one could fail.
+        The train merges only on APPROVED and SUCCESS, so it never merges a PR it can't read in full.
         """
         pull = pull or self.get_pull(number)
         sha = (pull.get("head") or {}).get("sha")
@@ -325,8 +339,13 @@ class GitHub:
         }
 
     def _review(self, number: int, head_sha: str | None) -> str:
+        try:
+            reviews = self.reviews(number)
+        except IncompleteListing as exc:
+            self.log(f"WARN: {exc}: the review of #{number} counts as {REVIEWS_UNREAD}")
+            return REVIEWS_UNREAD
         last: dict = {}
-        for review in self.reviews(number):
+        for review in reviews:
             user = review.get("user") or {}
             if not user.get("login") or user.get("type") == "Bot" or review.get("state") not in _DECIDING_REVIEWS:
                 continue
@@ -344,7 +363,11 @@ class GitHub:
         return "REVIEW_REQUIRED"
 
     def _checks(self, sha: str) -> str | None:
-        runs = self.check_runs(sha)
+        try:
+            runs = self.check_runs(sha)
+        except IncompleteListing as exc:
+            self.log(f"WARN: {exc}: the checks of {sha[:8]} count as {CHECKS_UNREAD}")
+            return CHECKS_UNREAD
         combined = self.combined_status(sha)
         state, statuses = combined.get("state"), combined.get("total_count") or 0
         if state in ("failure", "error") or any(

@@ -453,5 +453,6 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, mer
 - Going live mid-cycle needs `--force-step PREP`.
 - A cycle that starts right after a release can be `SKIPPED` as a no-op. `/release restart` releases it anyway, with release notes that list only the image tags.
 - Issue events are read up to 10 pages per issue.
+- The train never merges a PR with 1,000 or more reviews, or with more than 1,000 check runs on its head commit: it reads 10 pages of each and can't tell what lies past them. A person merges such a PR; a gating PR's checklist says so. 1,000 or more open PRs to `main` stop the gating scan, and the train emails a conductor error.
 - A pause record for a run queued outside the train is pruned after 30 days. After that, it no longer supersedes cycles. A held run's record is kept while its cycle is open, so the cycle can still follow the run.
 - The train forgets a run 30 days after it last saw the run in progress, or after the run's cycle closed if that's later. A stage rerun of a forgotten 978 run counts as a run queued outside the train, so it pauses the train.

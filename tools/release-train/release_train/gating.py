@@ -392,11 +392,15 @@ def pr_needs(pr: dict, gcfg: dict | None = None) -> list[str]:
         needs.append("fix failing checks")
     elif checks in ("PENDING", "EXPECTED"):
         needs.append("wait for checks")
+    elif checks == "CHECKS_UNREAD":
+        needs.append("merge by hand once checks pass (too many check runs for the train to read)")
     review = pr.get("reviewDecision") or None
     if review == "CHANGES_REQUESTED":
         needs.append("address requested changes")
     elif review == "STALE_APPROVAL":
         needs.append("re-approval (new commits since the last approval)")
+    elif review == "REVIEWS_UNREAD":
+        needs.append("merge by hand once approved (too many reviews for the train to read)")
     elif review != "APPROVED":
         needs.append("approval")
     if not needs:

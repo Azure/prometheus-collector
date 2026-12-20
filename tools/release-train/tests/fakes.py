@@ -506,6 +506,8 @@ class FakeGitHub(_Recorder):
 
     def _reviews(self, n: int) -> list:
         pr = self.pulls[n]
+        if pr.get("reviews") is not None:  # a test's own review history for the PR, oldest first
+            return pr["reviews"]
         state = pr["review"]
         if state not in ("APPROVED", "CHANGES_REQUESTED"):
             return []

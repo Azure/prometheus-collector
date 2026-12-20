@@ -1948,6 +1948,26 @@ class MergeTest(unittest.TestCase):
         d.tick()
         self.assertEqual(w.skills.run_pending(), 1, "nothing gates the release, so the version bump starts")
 
+    def test_a_pr_with_more_reviews_than_the_train_reads_is_never_merged(self):
+        d = Drive(self).go_live().prep().cutoff()
+        w = d.w
+        w.gh.approve(d.dep)
+        head = w.gh.head_sha(d.dep)
+
+        def review(i, login, state):
+            return {"id": i, "user": {"login": login, "type": "User"}, "state": state, "commit_id": head}
+
+        # The head's approval and 999 comments fill the 10 pages the train reads; the request for changes is 1,001st.
+        w.gh.pulls[d.dep]["reviews"] = ([review(1, "bob", "APPROVED")]
+                                        + [review(i, "bob", "COMMENTED") for i in range(2, 1001)]
+                                        + [review(1001, "alice", "CHANGES_REQUESTED")])
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertFalse(w.gh.pulls[d.dep]["merged"])
+        self.assertEqual(w.gh.called("PUT", r"/merge$"), [])
+        self.assertEqual([p["needs"] for p in st["gating"]["prs"] if p["number"] == d.dep],
+                         [["merge by hand once approved (too many reviews for the train to read)"]])
+
     def test_human_prs_are_never_merged(self):
         d = Drive(self).go_live().prep()
         w = d.w

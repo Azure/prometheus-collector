@@ -582,9 +582,13 @@ class GitHubClientTests(unittest.TestCase):
     SHA = "b" * 40
 
     def client(self, routes=None) -> GitHub:
-        """A client whose replies come from `routes` (URL path -> reply, or an exception to raise)."""
+        """A client whose replies come from `routes` (URL path -> reply, an exception to raise, or a function of the
+        query parameters that returns either)."""
         def request(method, url, headers=None, body=None, **_kwargs):
-            reply = (routes or {})[urllib.parse.urlsplit(url).path]
+            parts = urllib.parse.urlsplit(url)
+            reply = (routes or {})[parts.path]
+            if callable(reply):
+                reply = reply(dict(urllib.parse.parse_qsl(parts.query)))
             if isinstance(reply, Exception):
                 raise reply
             return json.loads(json.dumps(reply))
@@ -592,12 +596,23 @@ class GitHubClientTests(unittest.TestCase):
         return GitHub(None, "Azure", "prometheus-collector", Guard(False, lambda _m: None), lambda _m: None,
                       request=request)
 
+    @staticmethod
+    def paged(items, wrap=None):
+        """A listing GitHub serves a page at a time; `wrap` turns a page into the reply."""
+        def reply(query):
+            size, page = int(query["per_page"]), int(query["page"])
+            rows = list(items[(page - 1) * size:page * size])
+            return wrap(rows) if wrap else rows
+        return reply
+
     def status(self, reviews=(), runs=(), combined=None, roles=None) -> dict:
         """PR 7's status. `roles` maps a reviewer to its role, or to the HTTP status its permission read fails with;
         everyone else has write access."""
+        reviews, runs = list(reviews), list(runs)
         routes = {
-            f"{self.ROOT}/pulls/7/reviews": list(reviews),
-            f"{self.ROOT}/commits/{self.SHA}/check-runs": {"total_count": len(runs), "check_runs": list(runs)},
+            f"{self.ROOT}/pulls/7/reviews": self.paged(reviews),
+            f"{self.ROOT}/commits/{self.SHA}/check-runs":
+                self.paged(runs, lambda rows: {"total_count": len(runs), "check_runs": rows}),
             f"{self.ROOT}/commits/{self.SHA}/status": combined or {"state": "pending", "total_count": 0},
         }
         for login in {r["user"]["login"] for r in reviews}:
@@ -702,6 +717,36 @@ class GitHubClientTests(unittest.TestCase):
                 ([ok], {"state": "error", "total_count": 1}, "FAILURE")):
             with self.subTest(runs=runs, combined=combined):
                 self.assertEqual(self.status(runs=runs, combined=combined)["checks"], want)
+
+    def test_reviews_past_the_listing_limit_never_approve(self):
+        def review(login, state):
+            return {"user": {"login": login, "type": "User"}, "state": state, "commit_id": self.SHA}
+
+        approvals, block = [review("alice", "APPROVED")] * 1000, review("bob", "CHANGES_REQUESTED")
+        for reviews, want in (
+                (approvals[:949] + [block], "CHANGES_REQUESTED"),
+                (approvals + [block], "REVIEWS_UNREAD"),
+                (approvals, "REVIEWS_UNREAD")):  # exactly 10 full pages: whether more follow is unknown
+            with self.subTest(reviews=len(reviews), last=reviews[-1]["state"]):
+                self.assertEqual(self.status(reviews=reviews)["review"], want)
+
+    def test_check_runs_past_the_listing_limit_are_never_green(self):
+        ok, failed = {"status": "completed", "conclusion": "success"}, {"status": "completed", "conclusion": "failure"}
+        for runs, want in (([ok] * 1000, "SUCCESS"), ([ok] * 1000 + [failed], "CHECKS_UNREAD")):
+            with self.subTest(runs=len(runs)):
+                self.assertEqual(self.status(runs=runs)["checks"], want)
+
+    def test_open_prs_past_the_listing_limit_raise(self):
+        pulls = [{"number": n} for n in range(1, 1002)]
+        for count in (999, 1000, 1001):
+            with self.subTest(count=count):
+                gh = self.client({f"{self.ROOT}/pulls": self.paged(pulls[:count])})
+                if count < 1000:
+                    self.assertEqual(len(gh.open_pulls("main")), count)
+                    continue
+                with self.assertRaises(IncompleteListing) as raised:
+                    gh.open_pulls("main")
+                self.assertEqual(raised.exception.items, pulls[:1000])
 
     def test_branch_writes_only_fast_forward(self):
         from tests.fakes import OWNER, REPO, VERSION_PATH, FakeGitHub
