@@ -62,8 +62,8 @@ This section applies only when `RELEASE_TRAIN_NONINTERACTIVE=1`; interactive run
 | `container-logs` | 8 | Step 3: ContainerLogV2 error and fatal signatures (numbers, hex, GUIDs and IPs masked) in C against B. Any fatal fails; a new signature still seen in the last hour fails; new only at container start, or stopped, warns; no rows in C is skipped. The signature query keeps at most 3,000 rows: fatal first, then B, then C newest first. If it hits that limit, a fatal or new-in-the-last-hour signature still fails, and otherwise the check is skipped. |
 | `probes` | 8 | Step 4: liveness and readiness probe counts in the chart templates at the candidate's commit (the tag's trailing sha8) are not lower than at B's commit; a template unreadable at either commit is skipped, and when B's commit is unknown the counts are compared with the skill's reference counts and warn. `Unhealthy` probe failures in C and B come from KubeEvents `Count` increases: each update of an event (a new `LastSeen`) adds its increase over the event's previous update, looked up over 28 days; an update with no earlier one adds its full `Count` if the event started in the last 27 days, otherwise 1. None in C pass; all within 10 minutes after a container start, or an hourly rate no higher than B's, warn; otherwise fail. The check is skipped if the event query hits its 50,000-row limit. |
 | `config-sources` | 9 | Step 5a: every scrape job at `tB` (5 minutes before the first candidate sample) still exists at `tC = evalAt − 5m`; no `up` series has an unresolved `$`, `NODE_NAME` or `NODE_IP` in `instance`. |
-| `replicaset-config` | 9 | Step 5b: every non-node job at `tC`, including jobs new since `tB`: no target newly down (every `up` sample 0 for 30 minutes), compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB` (any down target in a new job), fails; the same targets still down warn, such as the reference-app jobs that are down on ci-prod. Jobs present at both times: no unexplained scrape interval change; target count changes are noted. |
-| `daemonset-config` | 9 | Step 5c: node jobs (every instance is a node name or IP, including `custom-kubelet-win` and `custom-cadvisor`): the down rule for every node job at `tC`; for jobs present at both times, the interval rule and node coverage, compared within each node class (Linux, Windows) the job's targets were on at `tB`: a job with one target on every node of a class must still have one on every node of that class, and otherwise its target count on that class must not change. Env substitution is checked on `node-configmap`/`windows-node-configmap` targets when they exist; ci-prod has none, so the details say there is no evidence for it. |
+| `replicaset-config` | 9 | Step 5b: every non-node job at `tC`, including jobs new since `tB`: no target newly down (every `up` sample 0 for 30 minutes), compared by `(job, instance)`: a target up at `tB` and down at `tC`, or a job with more down targets than at `tB` (any down target in a new job), fails; the same targets still down warn, such as the reference-app jobs that are down on ci-prod. Jobs present at both times: target count changes are noted, and the sample-rate rule applies: a job whose samples per 5 minutes (the most of any of its targets) are outside 0.75–1.34 times those at `tB` fails. That includes an intended interval change, because the repository doesn't hold the jobs' real scrape intervals (the cluster's `ama-metrics-settings-configmap` or custom scrape config does); a maintainer who confirms one comments `/release override-validation`. |
+| `daemonset-config` | 9 | Step 5c: node jobs (every instance is a node name or IP, including `custom-kubelet-win` and `custom-cadvisor`): the down rule for every node job at `tC`; for jobs present at both times, the sample-rate rule and node coverage, compared within each node class (Linux, Windows) the job's targets were on at `tB`: a job with one target on every node of a class must still have one on every node of that class, and otherwise its target count on that class must not change. Env substitution is checked on `node-configmap`/`windows-node-configmap` targets when they exist; ci-prod has none, so the details say there is no evidence for it. |
 | `metrics-ingestion` | 10 | Step 6: `count(up)`, `count(kube_pod_info)` and `count(scrape_samples_scraped)` are above 0 at `evalAt`. |
 | `amw-platform-metrics` | 11 | Step 6b, ARM metrics API (Maximum): fail when `EventsPerMinuteIngested` or `ActiveTimeSeries` averages −15% or worse after the deployment, or `EventsDropped` or `TimeSeriesSamplesDropped` stays above its baseline maximum for 3 or more consecutive points; warn when a volume metric rises more than 15% or a dropped metric exceeds its baseline maximum for 1–2 points; skipped when a volume metric has no points in either range. A dropped metric without points counts as 0. |
 | `grafana-data` | 10 | Step 7a: each key dashboard metric has series at `evalAt`, and `count(up)` has no gap over 10 minutes in C. |
@@ -1038,7 +1038,7 @@ else:
 PY
 ```
 
-### 9. Scrape configuration (AMW and the repository)
+### 9. Scrape configuration (AMW)
 
 Compares scrape jobs at `tB` (5 minutes before the first candidate sample) and `tC = evalAt − 5m`.
 
@@ -1052,11 +1052,12 @@ test -n "$START" && amw query --data-urlencode 'query=max by (job) (count_over_t
 test -n "$START" && amw query --data-urlencode 'query=max by (job) (count_over_time(up{cluster="ci-prod-aks-mac-weu"}[5m]))' --data-urlencode "time=$T_C" > iv-c.json 2> iv-c.err
 test -n "$START" && amw query --data-urlencode 'query=kube_node_info{cluster="ci-prod-aks-mac-weu"}' --data-urlencode "time=$T_B" > nd-b.json 2> nd-b.err
 test -n "$START" && amw query --data-urlencode 'query=kube_node_info{cluster="ci-prod-aks-mac-weu"}' --data-urlencode "time=$T_C" > nd-c.json 2> nd-c.err
-test -n "$B_SHA" && test -n "$C_SHA" && git -C "$REPO" diff -U0 "$B_SHA" "$C_SHA" -- otelcollector/configmapparser otelcollector/deploy/addon-chart > cfg-diff.txt 2> cfg-diff.err
 python3 - <<'PY'
 from rt import *
 NS = ['config-sources', 'replicaset-config', 'daemonset-config']
 FIX = 'Fix the scrape configuration change (see details), then comment /release retry'
+IVFIX = (FIX + ". If every listed job's scrape interval was changed on purpose (ama-metrics-settings-configmap or a custom scrape config) "
+         'and explains its new samples per 5m, comment /release override-validation with the reason')
 
 
 def host(i): return re.sub(r':\d+$', '', str(i or '')).strip('[]')
@@ -1085,8 +1086,6 @@ def a_config():
         for m, v in q['dn-' + w]: down[w].setdefault(m.get('job'), set()).add(str(m.get('instance')))
     upb = {(m.get('job'), str(m.get('instance'))) for m, v in q['up-b']}
     iv = {w: {m.get('job'): v[-1][1] for m, v in q['iv-' + w] if v} for w in 'bc'}
-    diff = '\n'.join(x for x in text('cfg-diff.txt').splitlines() if x[:1] in '+-' and not x.startswith(('+++', '---')))
-    expl = bool(re.search(r'(?i)interval', diff))
     gone, new = sorted(set(jobs['b']) - set(jobs['c'])), sorted(set(jobs['c']) - set(jobs['b']))
     unres = sorted({f"{m.get('job')} {m.get('instance')}" for m, v in q['up-c'] if re.search(r'\$|NODE_(NAME|IP)', str(m.get('instance')))})
     issues = ([f"jobs missing at tC: {', '.join(gone)[:200]}"] if gone else []) + ([f"unresolved instance: {', '.join(unres)[:200]}"] if unres else [])
@@ -1106,7 +1105,8 @@ def a_config():
         if nd: fails.append(f"newly down: {'; '.join(nd)[:200]}")
         if both: warns.append(f"same targets still down: {', '.join(both)[:150]}")
         ch = [f"{j} {iv['b'][j]:g}->{iv['c'][j]:g}" for j in js if iv['b'].get(j) and iv['c'].get(j) and not 0.75 <= iv['c'][j] / iv['b'][j] <= 1.34]
-        if ch: (warns if expl else fails).append(f"samples per 5m changed: {', '.join(ch)[:150]}" + (' (the config diff changes an interval)' if expl else ''))
+        # Fails even for an intended interval change: the jobs' real intervals are set on the cluster, not in the repository.
+        if ch: fails.append(f"samples per 5m changed: {', '.join(ch)[:150]}")
         if n == NS[1]:
             tc = {j: (len(jobs['b'][j]), len(jobs['c'][j])) for j in js}
             notes += [f"target counts changed: {', '.join(f'{j} {a}->{b}' for j, (a, b) in tc.items() if a != b)[:150]}"] if any(a != b for a, b in tc.values()) else []
@@ -1136,7 +1136,7 @@ def a_config():
             notes.append(f"nodes linux {cls['c']['linux']}, windows {cls['c']['windows']}")
         d = f"{len(cj)} {'node' if n == NS[2] else 'non-node'} jobs at tC checked for down targets, {len(js)} also at tB compared"
         st = 'fail' if fails else 'warn' if warns else 'pass'
-        rec(n, st, '; '.join(fails + warns + notes + [d]), fix=FIX)
+        rec(n, st, '; '.join(fails + warns + notes + [d]), fix=IVFIX if ch else FIX)
 
 
 if not EVAL: nowin(NS)
