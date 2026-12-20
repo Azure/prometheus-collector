@@ -41,6 +41,7 @@ ACTIVE_REFRESH = timedelta(days=1)  # how often a known run still in progress ha
 CLOSED_WINDOW = timedelta(days=30)
 COMMENT_OVERLAP = timedelta(minutes=10)
 COMMAND_RETRY = timedelta(days=1)
+COMMAND_MAX_AGE = timedelta(days=7)  # comments posted this long before the comment cursor aren't commands, even edited
 CURSOR_SAVE_STEP = timedelta(hours=1)
 QUIET_SAVE = timedelta(hours=1)
 ERROR_RETENTION = timedelta(days=1)
@@ -76,6 +77,12 @@ def _int(value) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def _too_old(comment: dict, oldest: datetime) -> bool:
+    """A comment posted before `oldest`, or whose post time can't be read: it isn't a command, even once edited."""
+    created = _ts(comment.get("created_at"))
+    return created is None or created < oldest
 
 
 def _http_what(exc: HttpError) -> str:
@@ -823,6 +830,11 @@ class Train:
         base = _ts(self.gstate.get("lastCommentAt")) or _ts(self.gstate.get("since")) or self.now
         return iso(base - COMMENT_OVERLAP)
 
+    def _oldest_command(self) -> datetime:
+        """Comments posted before this aren't commands, for process_commands and the stop check alike. An edit bumps
+        updated_at, so the listing returns an old comment again once it's edited: that doesn't make it a new command."""
+        return (_ts(self._cursor_base()) or self.now) - COMMAND_MAX_AGE
+
     def _processed(self) -> set:
         return {int(c) for c in self.gstate.get("processedComments") or [] if str(c).isdigit()}
 
@@ -860,6 +872,8 @@ class Train:
 
     def _stop_check(self) -> str | None:
         """Guard hook run before mutations (throttled): the reason the train must stop right now, else None.
+        It reads the comments the way process_commands does: an old comment edited into a command isn't one (see
+        _oldest_command), while a pending command counts whatever its age.
         Raises StopUnknown when the stop label or commands can't be read, or only in part (a comment listing that
         didn't end, or a pending command whose comment can't be read): an unreadable stop never permits a write."""
         try:
@@ -871,11 +885,12 @@ class Train:
             if hits:
                 return f"the `{stop_label}` label is on #{hits[0]['number']}"
             processed, latest = self._processed(), None
+            pending, oldest = self._pending_ids(), self._oldest_command()
             comments = list(self.gh.comments_since(self._comment_cursor or self._cursor_base()))
             listed = {_int(c.get("id")) for c in comments}
+            comments = [c for c in comments if _int(c.get("id")) in pending or not _too_old(c, oldest)]
             # The cursor moves on past the commands waiting to be retried: read those by ID.
-            comments += [self._pending_comment(cid) for cid in self._pending_ids()
-                         if cid not in processed and cid not in listed]
+            comments += [self._pending_comment(cid) for cid in pending if cid not in processed and cid not in listed]
             for comment in comments:
                 cmd = self._command_from(comment, processed) if comment is not None else None
                 if cmd is None or cmd.name not in commands_mod.CONTROL_COMMANDS:
@@ -951,6 +966,9 @@ class Train:
     def process_commands(self):
         """Handle new `/release` comments on the train's issues, oldest first. Every command gets a reply.
 
+        An edit brings a comment back into the listing, but a comment posted more than a week before the comment
+        cursor isn't a command, even once edited into one: it's ignored here and by the guard's stop check alike.
+
         A command that can't be handled yet (its author's permission or the stop state can't be read, or an API call
         fails) stays unprocessed: its comment ID is kept in `pendingCommands`, and later ticks read the comment again by
         ID and retry it, while the comment cursor moves on past it. The guard's stop check reads the pending commands by
@@ -978,21 +996,19 @@ class Train:
         self._cursor_behind = not complete
         prev = _ts(self.gstate.get("lastCommentAt"))
         top = max(top, prev) if prev else top
-        # An edit bumps updated_at: an old command comment edited later is not a new command.
-        oldest = (_ts(base) or self.now) - timedelta(days=7)
+        oldest = self._oldest_command()
         processed, found = self._processed(), {}
         pending = [cid for cid in self._pending_ids() if cid not in processed]
         for comment in comments:
             if _int(comment.get("id")) in pending:
                 self._pending_read[_int(comment.get("id"))] = comment  # retried below, in this latest version
                 continue
-            created = _ts(comment.get("created_at"))
-            if created is None or created < oldest:
+            if _too_old(comment, oldest):
                 continue
             cmd = self._command_from(comment, processed)
             if cmd is not None:
                 # `since` keeps a comment updated at that very second; one second earlier is safe either way.
-                at = (_ts(comment.get("updated_at")) or created) - timedelta(seconds=1)
+                at = (_ts(comment.get("updated_at")) or _ts(comment.get("created_at"))) - timedelta(seconds=1)
                 found[_int(cmd.comment_id)] = (cmd, at, False)
         unread = []
         for cid in pending:

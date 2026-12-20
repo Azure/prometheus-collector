@@ -441,6 +441,7 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, mer
 - KSM upgrade PRs don't gate. MCR tags are checked anonymously.
 - A Dependabot PR has no human owner to mention, so it gets no reminder comments; the emails list it.
 - Command text on issues is public. Users with triage access can stop the train with the label.
+- Post each command as a new comment. Once the train has read a comment posted more than a week after an older one, editing that older comment into a command does nothing: the train ignores it, and so does the stop check. A command already waiting to be retried still counts.
 - `--cancel-pending` can cancel a 1196 run that is waiting for sovereign-cloud approvals after its PROD stage finished.
 - The train reopens tracking and control issues that a human closed. Use `/release skip` to drop a cycle.
 - `/release retry` of 978 or 1196 on a weekend or holiday waits for the next business day 06:00 UTC, like the first run. A 1205 retry is queued at once.

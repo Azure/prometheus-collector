@@ -754,6 +754,54 @@ class StopResumeTest(unittest.TestCase):
         self.assertEqual(w.control_state()["stopped"]["by"], "@alice")
         self.assertIsNone(w.ado.last(978))
 
+    def test_an_old_comment_edited_into_a_stop_neither_stops_the_train_nor_blocks_it(self):
+        """An edit lists a comment again, but one posted more than a week before the comment cursor isn't a command.
+        The stop check ignores it like the command processing does, instead of blocking every write unanswered."""
+        d = Drive(self, start=utc(2026, 12, 28, 18, 0)).go_live()
+        w = d.w
+        note = d.comment("Thanks, the control issue looks good.")
+        d.later(minutes=15)
+        d.tick()
+        d.at(2027, 1, 5, 13, 30)
+        d.comment("Unrelated: the dashboards look fine.", login="carol")  # moves the comment cursor a week on
+        d.later(minutes=15)
+        d.tick()
+        w.gh.comments[note["id"]].update(body="/release stop hold the first cycle", updated_at=w.gh.now())
+        d.prep()
+        d.later(minutes=15)
+        d.tick()
+        self.assertNotIn("stopped", w.control_state())
+        self.assertEqual(w.bot_comments(d.control_n()), [], "the edited comment isn't answered as a command")
+        self.assertEqual([r for r in w.gh.reactions if r[0] == note["id"]], [])
+        self.assertEqual([s for s in d.new_subjects() if "STOPPED" in s or "ERROR" in s], [])
+
+    def test_a_pending_stop_edited_more_than_a_week_after_it_was_posted_still_blocks_every_change(self):
+        """The edit lists the stop again, and the stop check skips comments that old: a pending command must still
+        count, or the prep would run while a stop can't be authorized."""
+        d = Drive(self, start=utc(2026, 12, 28, 18, 0)).go_live()
+        w = d.w
+        stop = d.comment("/release stop hold the first cycle")
+        w.gh.fail("GET", r"/collaborators/alice/permission$", 502, times=1000)
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertEqual(w.control_state()["pendingCommands"], [stop["id"]])
+        d.at(2027, 1, 5, 13, 30)
+        d.comment("Unrelated: the dashboards look fine.", login="carol")  # moves the comment cursor a week on
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)
+        w.gh.comments[stop["id"]].update(body="/release stop hold the first cycle until the hotfix ships",
+                                        updated_at=w.gh.now())
+        d.at(2027, 1, 5, 14, 0)  # the first cycle's prep
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertIsNone(w.cycle_issue(CY), "the prep ran while a stop couldn't be authorized")
+        self.assertNotIn("stopped", w.control_state())
+        w.gh._faults.clear()
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual((w.control_state()["stopped"]["by"], w.control_state()["stopped"]["reason"]),
+                         ("@alice", "hold the first cycle until the hotfix ships"))
+        self.assertIn(f"{PREFIX}] STOPPED: release train stopped by @alice", d.new_subjects())
+
     def test_commands_need_write_access_and_bot_comments_are_ignored(self):
         d = Drive(self).go_live()
         w = d.w

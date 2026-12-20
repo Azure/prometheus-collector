@@ -142,7 +142,7 @@ The train emails each approval as soon as it starts waiting, at any hour, with a
 
 ### Commands
 
-Comment a command on one of the train's issues (the control issue or a tracking issue), at the start of a line. The train ignores commands on other issues, even ones labelled `release-train`. Only users with write access or above can use them, and the train replies to each. If the train can't handle a command yet, for example because it can't read your permission, it retries on later ticks. A pending `/release stop` blocks every automated change until it's handled; any other command is dropped with a reply after a day.
+Comment a command on one of the train's issues (the control issue or a tracking issue), at the start of a line. The train ignores commands on other issues, even ones labelled `release-train`. Only users with write access or above can use them, and the train replies to each. If the train can't handle a command yet, for example because it can't read your permission, it retries on later ticks. A pending `/release stop` blocks every automated change until it's handled; any other command is dropped with a reply after a day. Post each command as a new comment: once the train has read a comment posted more than a week after an older one, editing that older comment into a command neither runs it nor stops the train.
 
 | Command | Where | What it does |
 |---|---|---|
