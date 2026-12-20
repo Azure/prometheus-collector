@@ -162,7 +162,7 @@ Stop the train at any time, for example to ship an emergency release. Either of 
 
 A stop halts everything the train does, including approval emails and reminders. One email lists the runs in flight, their pending approvals and the open bot PRs, and says how to cancel an EV2 rollout.
 
-A stop doesn't cancel runs, unless you add `--cancel-pending`. Then the train's 978, 1196 and 1205 runs that are only waiting for an approval are cancelled. Runs that are deploying are never cancelled.
+A stop doesn't cancel runs, unless you add `--cancel-pending`. Then the train's 978, 1196 and 1205 runs that are only waiting for an approval are cancelled. Runs that are deploying aren't cancelled: each run is read again right before its cancel is sent, and a run that has started deploying, finished or can't be read by then is left alone.
 
 For a hard stop, where nothing runs at all, comment `/release stop <reason>` first, then pause both scheduled tasks, `release-train-driver` and `release-train-worker`, in the agent portal. Stopping first makes the watchdog email once a day instead of every 6 hours.
 

@@ -13,6 +13,7 @@ identities.
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -23,6 +24,7 @@ from . import agentwork as agentwork_mod
 from . import commands as commands_mod
 from . import net
 from . import state as state_mod
+from .ado import NotCancelled
 from .cycle import _CONTROL, _OK, DAILY, SLOTS, CycleRunner, issue_title, new_state, version_key
 from .github import IncompleteListing
 from .guard import DryRunStop, Stopped, StopUnknown
@@ -33,6 +35,11 @@ from .schedule import Calendar
 from .tz import UTC, fmt_pt, iso, parse_iso
 
 ROLLOUT_SLOTS = ("release", "aksRollout", "arcRollout")
+# Why --cancel-pending leaves a run alone, as found when the run is first read (a finished run is left out of the
+# report), and as found when it is read again right before the cancel would be sent.
+CANCEL_SKIPS = {"deploying": "already deploying", "not waiting": "isn't waiting for an approval"}
+CANCEL_VETOES = {"finished": "finished", "deploying": "started deploying",
+                 "not waiting": "stopped waiting for an approval"}
 FORCE_STEPS = ("PREP", "GATE", "RELEASE_HOLD", "SOAK", "CANARY_HOLD")
 FOREIGN_WINDOW = timedelta(days=21)
 FOREIGN_PAGE, FOREIGN_PAGES = 100, 5  # runs per page and pages per pipeline when listing runs queued outside the train
@@ -927,7 +934,12 @@ class Train:
 
     def cancel_pending(self) -> dict:
         """Cancel the train's release and rollout runs that are only waiting for an approval. A run with any job
-        running other than an EV2 approval job (it is deploying) is never cancelled."""
+        running other than an EV2 approval job (it is deploying) isn't cancelled.
+
+        Each run is read to decide, then read again right before its cancel is sent, after the token and the guard's
+        checks, which can be slow. A run that started deploying, stopped waiting or finished in between, or that
+        can't be read again, isn't cancelled. ADO can't make a cancel conditional on the run's state, so a job that
+        starts while the cancel request itself is on its way is still cancelled with the run."""
         out = {"cancelled": [], "skipped": []}
         wanted = {self.pid(name) for name in ROLLOUT_SLOTS}
         for runner in self.open_runners():
@@ -938,24 +950,23 @@ class Train:
                 label = r.get("label") or self.ado.pipeline_name(pid)
                 item = {"cycle": runner.cyc.id, "label": label, "runId": rid, "url": self.ado.results_url(rid)}
                 try:
-                    if self.ado.build(rid).get("status") == "completed":
-                        continue
-                    tl = self.ado.timeline(pid, rid, cache=False)
+                    blocker = self._cancel_blocker(pid, rid)
                 except HttpError as exc:
                     self.log(f"WARN: can't read {label} run {rid}: {exc}")
                     out["skipped"].append(dict(item, why="couldn't be read"))
                     continue
-                busy = [x for x in tl.records if (x.get("type") or "").lower() == "job"
-                        and x.get("state") == "inProgress"
-                        and not (x.get("identifier") or "").endswith(".approval.__default")]
-                if busy:
-                    out["skipped"].append(dict(item, why="already deploying"))
+                if blocker == "finished":
                     continue
-                if not tl.waits():
-                    out["skipped"].append(dict(item, why="isn't waiting for an approval"))
+                if blocker:
+                    out["skipped"].append(dict(item, why=CANCEL_SKIPS[blocker]))
                     continue
                 try:
-                    self.ado.cancel(rid, f"cancel {label} run {rid} (/release stop --cancel-pending)", bypass=True)
+                    self.ado.cancel(rid, f"cancel {label} run {rid} (/release stop --cancel-pending)", bypass=True,
+                                    recheck=functools.partial(self._cancel_recheck, label, pid, rid))
+                except NotCancelled as exc:
+                    self.log(f"WARN: not cancelling {label} run {rid}: it {exc}")
+                    out["skipped"].append(dict(item, why=str(exc)))
+                    continue
                 except HttpError as exc:
                     self.log(f"WARN: can't cancel {label} run {rid}: {exc}")
                     out["skipped"].append(dict(item, why=f"the cancel failed (HTTP {exc.status})"))
@@ -963,6 +974,28 @@ class Train:
                 out["cancelled"].append(item)
                 runner.event(f"cancelled {label} run {rid}: the train was stopped with --cancel-pending")
         return out
+
+    def _cancel_blocker(self, pid: int, rid: int, retries: int | None = None) -> str | None:
+        """Why --cancel-pending must leave the run alone now ("finished", "deploying" or "not waiting"), or None.
+        Reads the run and its timeline afresh; raises HttpError when either can't be read."""
+        if self.ado.build(rid, retries=retries).get("status") == "completed":
+            return "finished"
+        tl = self.ado.timeline(pid, rid, cache=False, retries=retries)
+        if any((x.get("type") or "").lower() == "job" and x.get("state") == "inProgress"
+               and not (x.get("identifier") or "").endswith(".approval.__default") for x in tl.records):
+            return "deploying"
+        return None if tl.waits() else "not waiting"
+
+    def _cancel_recheck(self, label: str, pid: int, rid: int) -> str | None:
+        """Ado.cancel's last check, after the token and the guard's checks: why the run mustn't be cancelled after all,
+        or None. The reads aren't retried, so they stay well within the lease time the guard has just confirmed.
+        A run that can't be read again isn't cancelled."""
+        try:
+            blocker = self._cancel_blocker(pid, rid, retries=0)
+        except HttpError as exc:
+            self.log(f"WARN: can't read {label} run {rid} again right before cancelling it: {exc}")
+            return "couldn't be read again right before the cancel"
+        return f"{CANCEL_VETOES[blocker]} before the cancel could be sent" if blocker else None
 
     @staticmethod
     def _cancel_text(cancel: dict) -> str:

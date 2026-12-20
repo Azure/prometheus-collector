@@ -1016,6 +1016,59 @@ class StopResumeTest(unittest.TestCase):
         self.assertIn(f"Not cancelled: [Release (978) run {rid}]", notice)
         self.assertIn("already deploying", notice)
 
+    def test_cancel_pending_reads_each_run_again_right_before_cancelling_it(self):
+        def deploying(w, rid):
+            tl = Timeline()
+            prod = tl.stage("Deploy_to_Prod_Clusters", state="inProgress", result=None, start=w.now)
+            tl.env_approval(prod, approved=True, at=w.now - timedelta(minutes=30), approved_at=w.now)
+            tl.job("Deploy_to_Prod_Clusters.Deploy.Deploy", prod, state="inProgress", result=None, start=w.now)
+            push = tl.stage("Push_Images", state="inProgress", result=None, start=w.now)
+            tl.ev2_approval(push, approved=False, at=w.now)
+            w.ado.set_timeline(rid, tl)
+
+        for name, change, reads, why in (
+                ("deploying", deploying, ["", "/timeline"], "started deploying before the cancel could be sent"),
+                ("finished", lambda w, rid: w.ado.complete(rid, "canceled"), [""],
+                 "finished before the cancel could be sent"),
+                ("unreadable", lambda w, rid: w.ado.fail("GET", rf"/build/builds/{rid}$", 503), [""],
+                 "couldn't be read again right before the cancel")):
+            with self.subTest(name):
+                self._cancel_after_change(change, reads, why)
+
+    def _cancel_after_change(self, change, reads: list, why: str):
+        """Stops with --cancel-pending while 978 waits for its approvals, and applies `change` to the run once the
+        guard is asked to permit its cancel. The run must then be read again (single attempts, `reads` after
+        build/builds/<id>) and left alone, with `why` in the stop notice."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release()
+        w = d.w
+        rid = d.rel["id"]
+        sent, marks = [], []
+        real_request, real_permit = w.ado.request, Guard.permit
+
+        def request(method, url, headers=None, body=None, **kw):
+            sent.append((method, url.split("?")[0].split("/_apis/", 1)[1], kw.get("retries")))
+            return real_request(method, url, headers, body, **kw)
+
+        def permit(guard, desc, *args, **kw):
+            if desc.startswith(f"cancel Release (978) run {rid} "):
+                change(w, rid)
+                marks.append(len(sent))
+            return real_permit(guard, desc, *args, **kw)
+
+        d.comment("/release stop --cancel-pending hotfix first")
+        d.later(minutes=15)
+        with mock.patch.object(w.ado, "request", request), mock.patch.object(Guard, "permit", permit):
+            d.tick()
+        self.assertEqual(len(marks), 1)
+        self.assertEqual(sent[marks[0]:marks[0] + len(reads)],
+                         [("GET", f"build/builds/{rid}{tail}", 0) for tail in reads])
+        self.assertEqual(w.ado.called("PATCH", rf"/build/builds/{rid}$"), [])
+        self.assertEqual(w.ado.cancelled, [])
+        self.assertEqual(w.control_state()["stopped"]["reason"], "hotfix first")
+        notice = w.bot_comments(d.control_n())[-1]
+        self.assertIn(f"Not cancelled: [Release (978) run {rid}]", notice)
+        self.assertIn(why, notice)
+
 
 class ForeignRunTest(unittest.TestCase):
     def test_release_run_queued_outside_the_train_pauses_it_and_supersedes_the_cycle(self):

@@ -12,6 +12,10 @@ API = "7.1"
 ACTIVE = "inProgress,notStarted,cancelling,postponed"  # every BuildStatus but completed; statusFilter ORs a list
 
 
+class NotCancelled(Exception):
+    """cancel()'s last check found that the run mustn't be cancelled after all; the message says why."""
+
+
 class Ado:
     def __init__(self, cfg: dict, token, guard, log, request=None):
         """`token` is the bearer token, or a function that returns it (called for every request). A write gets its
@@ -41,12 +45,14 @@ class Ado:
     def pipeline_name(self, pipeline_id) -> str:
         return self.names.get(str(pipeline_id), f"pipeline {pipeline_id}")
 
-    def get(self, path: str, **params):
-        return self._request("GET", self.url(path, **params), self._headers())
+    def get(self, path: str, retries: int | None = None, **params):
+        """`retries` replaces net.request's retry count for this read; None keeps its default."""
+        extra = {} if retries is None else {"retries": retries}
+        return self._request("GET", self.url(path, **params), self._headers(), **extra)
 
     # --- reads ---------------------------------------------------------------
-    def build(self, build_id: int) -> dict:
-        return self.get(f"build/builds/{int(build_id)}")
+    def build(self, build_id: int, retries: int | None = None) -> dict:
+        return self.get(f"build/builds/{int(build_id)}", retries=retries)
 
     def run(self, pipeline_id: int, run_id: int) -> dict:
         return self.get(f"pipelines/{int(pipeline_id)}/runs/{int(run_id)}")
@@ -61,10 +67,10 @@ class Ado:
         pid = (res.get("pipeline") or {}).get("id")
         return (int(pid) if pid else None), res.get("version")
 
-    def timeline(self, pipeline_id: int, build_id: int, cache: bool = True) -> Timeline:
+    def timeline(self, pipeline_id: int, build_id: int, cache: bool = True, retries: int | None = None) -> Timeline:
         key = int(build_id)
         if not cache or key not in self._timelines:
-            data = self.get(f"build/builds/{key}/timeline")
+            data = self.get(f"build/builds/{key}/timeline", retries=retries)
             self._timelines[key] = Timeline.from_response(data, pipeline_id, key, self.base)
         return self._timelines[key]
 
@@ -120,8 +126,15 @@ class Ado:
             return None
         return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), headers, body)
 
-    def cancel(self, build_id: int, desc: str, bypass: bool = False):
+    def cancel(self, build_id: int, desc: str, bypass: bool = False, recheck=None):
+        """Asks ADO to cancel the run. `recheck`, if given, is called after the token and the guard's checks, right
+        before the request; when it returns a reason, nothing is sent and NotCancelled carries the reason. ADO's
+        update-build call takes no precondition, so the run can still change during the request itself. A dry run
+        rechecks nothing, since it sends nothing."""
         headers = self._headers()
         if not self.guard.permit(desc, bypass=bypass):
             return None
+        why = recheck() if recheck else None
+        if why:
+            raise NotCancelled(why)
         return self._request("PATCH", self.url(f"build/builds/{int(build_id)}"), headers, {"status": "cancelling"})
