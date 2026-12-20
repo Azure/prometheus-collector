@@ -84,14 +84,16 @@ class Ado:
                         minTime=min_time, maxTime=max_time, statusFilter=status, queryOrder=order) or {}
         return data.get("value") or []
 
-    def builds_since(self, definition: int, min_time: str, page: int = 100, pages: int = 5) -> tuple:
-        """(runs, complete): the runs of `definition` queued at or after `min_time`, newest first, read `page` at a
-        time back through queue time. Each page ends at the end of the second of the previous page's oldest run, so
-        runs that share a second aren't missed. `complete` is False when `pages` pages weren't enough, or when a
-        page added no new run (`page` or more runs queued within one second)."""
+    def builds_since(self, definition: int, min_time: str, page: int = 100, pages: int = 5,
+                     branch: str | None = None) -> tuple:
+        """(runs, complete): the runs of `definition` (on `branch`, if given) queued at or after `min_time`, newest
+        first, read `page` at a time back through queue time. Each page ends at the end of the second of the previous
+        page's oldest run, so runs that share a second aren't missed. `complete` is False when a run has no queue
+        time, or when `pages` pages weren't enough or a page added no new run (`page` or more runs queued within one
+        second); in those two cases every run it didn't read was queued no later than the oldest run it read."""
         runs, seen, max_time = [], set(), None
         for _ in range(max(1, pages)):
-            rows = self.builds(definition, top=page, min_time=min_time, max_time=max_time)
+            rows = self.builds(definition, branch=branch, top=page, min_time=min_time, max_time=max_time)
             new = [b for b in rows if b.get("id") not in seen]
             seen.update(b.get("id") for b in new)
             runs.extend(new)
@@ -108,9 +110,6 @@ class Ado:
         `complete` is False when a full page came back, so some may be missing."""
         rows = self.builds(definition, top=page, status=ACTIVE)
         return rows, len(rows) < page
-
-    def builds_for_commit(self, definition: int, sha: str, branch: str = "refs/heads/main", top: int = 50) -> list:
-        return [b for b in self.builds(definition, branch=branch, top=top) if b.get("sourceVersion") == sha]
 
     # --- writes ----------------------------------------------------------------
     @staticmethod

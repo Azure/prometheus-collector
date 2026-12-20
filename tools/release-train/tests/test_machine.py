@@ -12,7 +12,7 @@ import unittest
 from datetime import timedelta
 from unittest import mock
 
-from release_train import machine, memdsd, releasenotes
+from release_train import cycle, machine, memdsd, releasenotes
 from release_train import github as github_mod
 from release_train import state as state_mod
 from release_train.ado import Ado
@@ -2310,6 +2310,60 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(w.ado.runs(978), [])
         body = next(e["htmlBody"] for e in w.emails if "] ACTION REQUIRED: dev validation NOT_READY" in e["subject"])
         self.assertIn("READY verdict lacks required check(s): testkube-arc", body)
+
+
+class CandidateSearchTest(unittest.TestCase):
+    """CANDIDATE looks for the bump merge commit's 440 run among the runs on main queued since an hour before the
+    merge, a page at a time."""
+
+    def test_the_candidate_is_the_commits_newest_main_run_even_behind_a_page_of_newer_runs(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump()
+        w = d.w
+        merged = parse_iso(d.st()["bump"]["mergedAt"])
+        # ADO's clock runs behind GitHub's: the commit's CI run and a later manual run of it look queued before it
+        # merged. Then 150 runs of other commits, and a newer run of the same commit on another branch.
+        w.ado.add_build(440, number=d.tag, sha=d.sha, queued=merged - timedelta(minutes=10))
+        newest = w.ado.add_build(440, number=d.tag, sha=d.sha, reason="manual", queued=merged - timedelta(minutes=5))
+        for i in range(150):
+            w.ado.add_build(440, queued=merged + timedelta(seconds=i))
+        w.ado.add_build(440, number=d.tag, branch="refs/heads/sre-agent/fix", sha=d.sha,
+                        queued=merged + timedelta(minutes=5))
+        d.new_subjects()
+        d.later(hours=2)
+        st = d.tick()
+        self.assertEqual((st["candidate"].get("buildId"), st["candidate"].get("tag")), (newest["id"], d.tag))
+        self.assertEqual([s for s in d.new_subjects() if "ACTION REQUIRED" in s], [])
+
+    def test_a_search_that_cant_read_every_run_says_so_and_never_reports_no_build(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump()
+        w = d.w
+        self.assertEqual(d.st()["phaseNote"], f"waiting for the 440 build of {d.sha[:8]}")
+        self.assertEqual([s for s in d.new_subjects() if "version bump commit" in s], [])
+        merged = parse_iso(d.st()["bump"]["mergedAt"])
+        w.ado.add_build(440, number=d.tag, sha=d.sha, queued=merged + timedelta(minutes=1))
+        for i in range(25):
+            w.ado.add_build(440, queued=merged + timedelta(minutes=2, seconds=i))
+        with mock.patch.multiple(cycle, CANDIDATE_PAGE=10, CANDIDATE_PAGES=2):
+            d.later(minutes=15)
+            st = d.tick()
+            self.assertEqual(d.new_subjects(),
+                             [f"{PREFIX} v7.7.0] ACTION REQUIRED: couldn't find the build of the version bump commit"])
+            # Two pages of 10 overlap where runs share a second, so it reads more than one page and at most two.
+            since = fmt_pt(merged - timedelta(hours=1))
+            self.assertRegex(html.unescape(w.emails[-1]["htmlBody"]),
+                             rf"among the runs on main queued since {re.escape(since)}\. It read only the newest "
+                             r"(1[1-9]|20) of them, and none of those is a run of that commit; an older one may exist\.")
+            self.assertRegex(st["phaseNote"], rf"^couldn't read every Build \(440\) run on main queued since "
+                                              rf"{re.escape(since)}, only the newest (1[1-9]|20), and none of them is "
+                                              rf"a run of {d.sha[:8]}$")
+            d.later(hours=2)
+            d.tick()
+            self.assertEqual(d.new_subjects(), [])
+            # A new run of the commit is the newest, so the next tick finds it.
+            new = w.ado.add_build(440, number=d.tag, sha=d.sha, reason="manual")
+            d.later(minutes=30)
+            self.assertEqual(d.tick()["candidate"].get("buildId"), new["id"])
+            self.assertEqual(d.new_subjects(), [])
 
 
 class DeployWindowTest(unittest.TestCase):

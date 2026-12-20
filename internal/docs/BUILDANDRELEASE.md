@@ -186,6 +186,7 @@ Subjects look like `[prometheus-collector release v7.7.0] FAILED: ...`. Each ema
 | ACTION REQUIRED: version bump PR closed | Reopen it, `/release retry` for a new one, or `/release skip` |
 | ACTION REQUIRED: `otelcollector/VERSION` changed under the bump PR | `/release restart` |
 | ACTION REQUIRED: no build for the version bump commit | Queue build 440 on `main` for the commit, or `/release retarget <440 runId>` |
+| ACTION REQUIRED: couldn't find the build of the version bump commit | More runs were queued on `main` since the merge than the train reads. `/release retarget <440 runId>` with the commit's run or a later main build, or queue build 440 on `main` for the commit |
 | ACTION REQUIRED: validation NOT_READY or UNVERIFIED | Follow the steps in the email, then `/release retry`, `/release override-validation <reason>` or `/release retarget <440 runId>` |
 | ACTION REQUIRED: release-notes PR closed, or can't fill the image tags | Fill the `<TBD>` image tags in `RELEASENOTES.md` by hand. The release isn't affected |
 | ACTION REQUIRED: upload `<asset>` to draft release `<tag>` | Follow the email's steps. The train checks the file's SHA-256 and continues |

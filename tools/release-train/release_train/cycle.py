@@ -41,6 +41,8 @@ DAILY = timedelta(days=1)
 RESUME = "The train retries on its next tick (every 30 minutes) once this is resolved."
 _CONTROL = (Stopped, DryRunStop)
 _OK = ("succeeded", "partiallySucceeded")
+CANDIDATE_PAGE, CANDIDATE_PAGES = 100, 5  # runs per page and pages read when looking for the bump commit's build
+CANDIDATE_LOOKBACK = timedelta(hours=1)  # that search starts this long before the merge: ADO's clock isn't GitHub's
 _PHASES = state_mod.PHASES
 PRE_RELEASE = tuple(_PHASES[_PHASES.index("BUMP_SKILL"):_PHASES.index("RELEASE_HOLD") + 1])
 RESTARTABLE = ("SKIPPED", "SUPERSEDED")
@@ -1189,11 +1191,29 @@ class CycleRunner:
         bump = self.st["bump"]
         cand = self.st.setdefault("candidate", {})
         if not cand.get("buildId"):
-            builds = [b for b in self.ado.builds_for_commit(self.pid("build"), bump["mergedSha"],
-                                                            branch=f"refs/heads/{self.base_branch}")
-                      if b.get("reason") != "pullRequest"]
+            pid, sha, base = self.pid("build"), bump["mergedSha"], self.base_branch
+            merged = parse_iso(bump.get("mergedAt")) or self.now
+            # Every run of the merge commit was queued after it merged. Runs not read are older than those read, so
+            # the newest run of the commit that was read is its newest run.
+            since = merged - CANDIDATE_LOOKBACK
+            runs, complete = self.ado.builds_since(pid, iso(since), CANDIDATE_PAGE, CANDIDATE_PAGES,
+                                                   branch=f"refs/heads/{base}")
+            builds = [b for b in runs if b.get("sourceVersion") == sha and b.get("reason") != "pullRequest"]
+            if not builds and not complete:
+                # More runs only add to the ones it can't read, so waiting won't help.
+                name = self.ado.pipeline_name(pid)
+                self.email("ACTION REQUIRED", "couldn't find the build of the version bump commit",
+                           key="candidate:search",
+                           what=(f"The train looks for the {name} run of merge commit {sha} among the runs on {base} "
+                                 f"queued since {fmt_pt(since)}. It read only the newest {len(runs)} of them, and "
+                                 "none of those is a run of that commit; an older one may exist."),
+                           steps=[f"Find the {name} run of commit {sha} on {base}, and comment "
+                                  "`/release retarget <440 runId>` with it, or with a later main build.",
+                                  f"Or queue the build pipeline on {base} for commit {sha}: the train finds the new "
+                                  "run on its next tick."])
+                return self.note(f"couldn't read every {name} run on {base} queued since {fmt_pt(since)}, only the "
+                                 f"newest {len(runs)}, and none of them is a run of {sha[:8]}")
             if not builds:
-                merged = parse_iso(bump.get("mergedAt")) or self.now
                 if self.now - merged > timedelta(hours=2):
                     self.email("ACTION REQUIRED", "no build for the version bump commit", key="candidate:nobuild",
                                what=(f"No {self.ado.pipeline_name(self.pid('build'))} run exists for merge commit "
