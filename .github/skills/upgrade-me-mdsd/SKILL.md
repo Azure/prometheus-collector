@@ -221,7 +221,7 @@ chk inputs "$st" "${BAD:+${BAD# } }$(msgs "$WORK/inputs.txt")" "https://github.c
 echo "inputs: $st $BAD"; cat "$WORK/inputs.txt"
 ```
 
-**3. Linux packages and shared libraries (Phase 5).** For each Linux target and architecture, this downloads the old and new RPMs from PMC, checks their SHA-256 against the repository metadata, and extracts them. `mm dt` compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images, and adds a missing library's builder path to the component's `COPY --from=builder` line in both Dockerfiles. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries it needs are checked and added the same way. Phase 5 explains each `dt.txt` result.
+**3. Linux packages and shared libraries (Phase 5).** For each Linux target and architecture, this downloads the old and new RPMs from PMC, checks their SHA-256 against the repository metadata, and extracts them. `mm dt` compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images, and adds a missing library's builder path to the component's `COPY --from=builder` line in both Dockerfiles. It finds what reaches the images by resolving each `COPY` source as BuildKit does in the builder stage, where rpm installs the package over the Azure Linux base's directory symlinks (`/lib`, `/lib64` and `/usr/lib64` lead to `/usr/lib`, and `/bin` and `/sbin` to `/usr/bin` and `/usr/sbin`): it follows every symlink on the source's path, matches a wildcard within one path component, and copies a directory's contents. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries it needs are checked and added the same way. Phase 5 explains each `dt.txt` result.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && cd "$WT"
@@ -625,7 +625,7 @@ git diff --stat
 
 ## Phase 5: Check New Shared Libraries (DT_NEEDED)
 
-For each Linux target and architecture, download the old and new RPMs from PMC, check their SHA-256 against the repository metadata, and extract them. `mm dt` then compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries and symbol versions it needs are checked and added the same way, until nothing new is needed:
+For each Linux target and architecture, download the old and new RPMs from PMC, check their SHA-256 against the repository metadata, and extract them. `mm dt` then compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images. It finds them by resolving each `COPY` source as BuildKit does in the builder stage, where rpm installs the package over the Azure Linux base's directory symlinks (`/lib`, `/lib64` and `/usr/lib64` lead to `/usr/lib`, and `/bin` and `/sbin` to `/usr/bin` and `/usr/sbin`; the distroless image has the same links): it follows every symlink on the source's path, matches a wildcard within one path component, and copies a directory's contents. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries and symbol versions it needs are checked and added the same way, until nothing new is needed:
 
 ```bash
 . "$(git rev-parse --path-format=absolute --git-common-dir)/.rt-memdsd.sh" && cd "$WT"
@@ -1206,6 +1206,11 @@ def cmd_elf(args):
 # Component -> (marker of the final-stage COPY line that receives new libraries, source directory in the builder)
 DT = {"metricsext2": ("libcpprest", "/usr/lib/"), "mdsd": ("/usr/sbin/../lib/", "/usr/sbin/../lib/")}
 FROM_BASE = re.compile(r"^(ld-linux.*|libssl\.so\.3|libcrypto\.so\.3)$")  # distroless provides these (copying breaks FIPS)
+# Directory symlinks of Azure Linux 3.0's `filesystem` package (1.1-21.azl3), which the builder and the distroless image
+# both have: rpm installs a package's /lib/x as /usr/lib/x, and COPY and the loader follow them.
+BASE_LINKS = {"/bin": "usr/bin", "/sbin": "usr/sbin", "/lib": "usr/lib", "/lib64": "usr/lib", "/usr/lib64": "lib",
+              "/usr/local/lib64": "lib", "/var/run": "../run", "/var/lock": "../run/lock"}
+WILD = re.compile(r"[*?[]")
 
 
 def final_copies(lines):
@@ -1222,47 +1227,111 @@ def copy_sources(dockerfiles):
     return out
 
 
+def resolve(tree, path, follow=True, links=None, hops=40):
+    """Where PATH ends in a builder_tree, following each symlink on the way as the kernel does, and a symlink that is
+    the last component too if FOLLOW; None if the links loop. LINKS, if given, gets each package symlink followed."""
+    parts, done = [p for p in path.split("/") if p not in ("", ".")], []
+    while parts:
+        part = parts.pop(0)
+        node = tree.get("/" + "/".join(done + [part]), ("",))
+        if part == "..":
+            done = done[:-1]
+        elif node[0] in ("link", "base") and (parts or follow):
+            hops -= 1
+            if hops < 0:
+                return None
+            if links is not None and node[0] == "link":
+                links.append("/" + "/".join(done + [part]))
+            parts = [p for p in node[1].split("/") if p not in ("", ".")] + parts
+            done = [] if node[1].startswith("/") else done
+        else:
+            done.append(part)
+    return "/" + "/".join(done)
+
+
+def builder_tree(root):
+    """An extracted package as rpm installs it in the builder stage, over BASE_LINKS: {path: node}, where a node is
+    ("dir",), ("file", host path), ("link", target, host path) or ("base", target). A package directory that lands on a
+    symlink is installed through it (the package's /lib/x is /usr/lib/x), so no path in the tree goes through one."""
+    tree = {"/": ("dir",)}
+
+    def add(path, node):
+        parts = path.strip("/").split("/")
+        for i in range(1, len(parts)):
+            tree.setdefault("/" + "/".join(parts[:i]), ("dir",))
+        tree.setdefault(path, node)
+
+    for link, target in BASE_LINKS.items():
+        add(link, ("base", target))
+    for link in BASE_LINKS:
+        add(resolve(tree, link), ("dir",))
+    for r, ds, fs in os.walk(root):
+        ds.sort()
+        here = resolve(tree, "/" + os.path.relpath(r, root).replace(os.sep, "/"))
+        if tree.get(here) != ("dir",):
+            ds[:] = []
+            continue
+        for name in sorted(ds + fs):
+            p = os.path.join(r, name)
+            tree.setdefault(here.rstrip("/") + "/" + name, ("link", os.readlink(p), p) if os.path.islink(p)
+                            else ("dir",) if os.path.isdir(p) else ("file", p))
+    return tree
+
+
 def ext_needs(root, srcs):
     """DT_NEEDED / versioned-symbol needs of the package's ELF files that reach the final image, which no other
-    shipped file of the package satisfies. A shipped symlink counts only if the image gets what it points to: COPY
-    follows a link it names (so that file is parsed too, under the link's name), and keeps a link inside a copied
-    directory as a link, which works only if every link on the way is inside a copied directory and the file it ends
-    at is shipped. Also returns where the package itself has each file name, and the names of the files it ships."""
-    files, libs, vers, errors = {}, {}, {}, []
+    shipped file of the package satisfies. Each COPY source is resolved in builder_tree as BuildKit does: every symlink
+    on its path is followed, a wildcard matches within one path component, and a source that ends at a directory
+    copies its contents. COPY follows a symlink a source names, so that file is parsed too, under the link's name. A
+    symlink kept inside a copied directory works only if every package symlink on its way is inside a copied directory
+    and the file it ends at is shipped. Also returns where the package itself has each file name, and the names of the
+    files it ships. Paths in the results are package paths."""
+    tree, named, dirs, libs, vers, errors = builder_tree(root), {}, set(), {}, {}, []
 
     def rel_of(path):
         return "/" + os.path.relpath(path, root).replace(os.sep, "/")
 
-    def top(rel):  # a COPY source names it
-        return any(fnmatch.fnmatchcase(rel, s) for s in srcs)
+    for src in srcs:
+        parts = src.split("/")
+        i = next((i for i, part in enumerate(parts) if WILD.search(part)), None)
+        if i is None:
+            locs = [resolve(tree, src, follow=False)]
+        else:  # the paths under the resolved part before the wildcard that match the rest, component by component
+            base, locs = resolve(tree, "/".join(parts[:i]) or "/"), []
+            pre = (base or "").rstrip("/") + "/"
+            for k in tree:
+                rest = k[len(pre):].split("/")
+                if base and k.startswith(pre) and k != pre and len(rest) == len(parts) - i \
+                        and all(map(fnmatch.fnmatchcase, rest, parts[i:])):
+                    locs.append(k)
+        for loc in filter(None, locs):
+            end = resolve(tree, loc)
+            if tree.get(end) == ("dir",):
+                dirs.add(end)
+            elif tree.get(end, ("",))[0] == "file":
+                named[loc] = end
 
-    def inside(rel):  # inside a copied directory
-        return any(rel.startswith(s.rstrip("/") + "/") for s in srcs)
+    def inside(path):  # inside a copied directory
+        return any(path.startswith(d.rstrip("/") + "/") for d in dirs)
 
-    def reaches(rel):  # the image gets a file under this name
-        if not os.path.islink(files[rel]):
+    def reaches(k):  # the image gets a file under this name
+        if tree[k][0] == "file":
             return True
         hops = []
-        real = in_root(root, rel, links=hops)
-        if real is None:
-            return False
-        real = rel_of(real)
-        return top(rel) or (all(inside(h) for h in hops) and (top(real) or inside(real)))
+        end = resolve(tree, k, links=hops)
+        return tree.get(end, ("",))[0] == "file" and (
+            k in named or (all(map(inside, hops)) and (end in named or inside(end))))
 
-    for r, _, fs in os.walk(root):
-        for f in fs:
-            files[rel_of(os.path.join(r, f))] = os.path.join(r, f)
-    shipped = [rel for rel in files if top(rel) or inside(rel)]
-    names, where = {os.path.basename(rel) for rel in shipped if reaches(rel)}, {}
-    for rel in sorted(files):
-        where.setdefault(os.path.basename(rel), rel)
-    todo = [(rel, files[rel]) for rel in sorted(shipped) if not os.path.islink(files[rel])]
-    parsed = {rel for rel, _ in todo}
-    for rel in sorted(shipped):  # what COPY copies for a link it names, unless that file is parsed already
-        real = in_root(root, rel) if os.path.islink(files[rel]) and top(rel) else None
-        if real and rel_of(real) not in parsed:
-            parsed.add(rel_of(real))
-            todo.append((rel, real))
+    shipped = sorted(k for k, node in tree.items() if node[0] in ("file", "link") and (k in named or inside(k)))
+    names, where = {posixpath.basename(k) for k in shipped if reaches(k)}, {}
+    for rel in sorted(rel_of(os.path.join(r, f)) for r, _, fs in os.walk(root) for f in fs):
+        where.setdefault(posixpath.basename(rel), rel)
+    todo = [(rel_of(tree[k][1]), tree[k][1]) for k in shipped if tree[k][0] == "file"]
+    parsed = {k for k in shipped if tree[k][0] == "file"}
+    for k in shipped:  # what COPY copies for a link it names, unless that file is parsed already
+        if k in named and named[k] not in parsed:
+            parsed.add(named[k])
+            todo.append((rel_of(tree[k][2]), tree[named[k]][1]))
     for rel, p in todo:
         if not os.path.isfile(p):
             continue
@@ -1301,10 +1370,9 @@ def add_copy(path, marker, src):
     return False
 
 
-def in_root(root, rel, hops=40, links=None):
+def in_root(root, rel, hops=40):
     """Host path of REL in an extracted package, following symlinks as if ROOT were `/` (rpmx keeps link targets as
-    they are, so they can be absolute); None if REL isn't a regular file there, or its links loop. LINKS, if given,
-    gets the path of each link followed, directory links included."""
+    they are, so they can be absolute); None if REL isn't a regular file there, or its links loop."""
     parts, done = [p for p in rel.split("/") if p not in ("", ".")], []
     while parts:
         part = parts.pop(0)
@@ -1315,8 +1383,6 @@ def in_root(root, rel, hops=40, links=None):
             target = os.readlink(os.path.join(root, *done, part))
             if hops < 0:
                 return None
-            if links is not None:
-                links.append("/" + "/".join(done + [part]))
             parts = [p for p in target.split("/") if p not in ("", ".")] + parts
             done = [] if target.startswith("/") else done
         else:
