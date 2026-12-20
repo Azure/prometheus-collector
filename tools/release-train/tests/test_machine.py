@@ -2015,6 +2015,61 @@ class CycleTest(unittest.TestCase):
         self.assertEqual(d.tick().get("phase"), "ROLLOUT_AKS")
         self.assertEqual(len(w.ado.runs(1196)), 2)
 
+    def test_a_release_hold_is_checked_again_with_the_current_time_right_before_queueing(self):
+        """A tick's checks use the time it started. One that starts on a business day and reaches 978's queue request
+        after midnight PT, on a weekend or holiday, doesn't queue it, and the refused queue isn't counted."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release()
+        w = d.w
+        w.ado.complete(d.rel["id"], result="failed")
+        d.at(2027, 1, 16, 7, 58)  # Fri Jan 15 23:58 PST; the queue request is reached at Sat 00:01. Mon is MLK Day.
+        d.comment("/release retry", n=w.cycle_issue(CY)["number"])
+        w.lag = timedelta(minutes=3)
+        st = d.tick()
+        self.assertEqual((st.get("phase"), len(w.ado.runs(978))), ("RELEASE_HOLD", 1))
+        self.assertEqual(st["phaseNote"], "not queueing Release (978): the PT business day ended while this tick ran; "
+                                          "it waits until Mon Jan 18 2027 22:00 PST (06:00 UTC)")
+        self.assertEqual([a for a in w.last_train.guard.actions if a.startswith("queue ")], [])
+        w.lag = timedelta(0)
+        d.at(2027, 1, 18, 18, 0)
+        self.assertEqual(d.tick()["phaseNote"], "the release pipeline is queued at Mon Jan 18 2027 22:00 PST (06:00 UTC)")
+        d.at(2027, 1, 19, 6, 0)
+        self.assertEqual((d.tick().get("phase"), len(w.ado.runs(978))), ("RELEASE", 2))
+
+    def test_a_canary_hold_is_checked_again_with_the_current_time_right_before_queueing(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
+        d.images_published().finish_release()
+        w = d.w
+        w.ado.complete(d.aks["id"], result="failed")
+        d.at(2027, 1, 16, 7, 58)  # Fri Jan 15 23:58 PST; the queue request is reached at Sat 00:01. Mon is MLK Day.
+        d.comment("/release retry", n=w.cycle_issue(CY)["number"])
+        w.lag = timedelta(minutes=3)
+        st = d.tick()
+        self.assertEqual((st.get("phase"), len(w.ado.runs(1196))), ("CANARY_HOLD", 1))
+        self.assertEqual(st["phaseNote"], "not queueing AKS extension rollout (1196): the PT business day ended while "
+                                          "this tick ran; it waits until Mon Jan 18 2027 22:00 PST (06:00 UTC)")
+        w.lag = timedelta(0)
+        d.at(2027, 1, 19, 6, 0)
+        self.assertEqual((d.tick().get("phase"), len(w.ado.runs(1196))), ("ROLLOUT_AKS", 2))
+
+    def test_force_step_skips_a_hold_at_its_last_check_too(self):
+        """--force-step RELEASE_HOLD skips the hold at both checks; the history says the time gate was skipped only
+        when it was."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release()
+        w = d.w
+        n, skipped = w.cycle_issue(CY)["number"], "time gate skipped (--force-step RELEASE_HOLD)"
+        w.ado.complete(d.rel["id"], result="failed")
+        d.at(2027, 1, 16, 7, 58)  # Fri Jan 15 23:58 PST; the queue request is reached at Sat 00:01
+        d.comment("/release retry", n=n)
+        w.lag = timedelta(minutes=3)
+        st = d.tick(force_step="RELEASE_HOLD")
+        self.assertEqual((st.get("phase"), len(w.ado.runs(978)), history(st).count(skipped)), ("RELEASE", 2, 1))
+        w.lag = timedelta(0)
+        w.ado.complete(w.ado.last(978)["id"], result="failed")
+        d.at(2027, 1, 19, 18, 0)  # Tue 10:00 PST: neither check holds the queue
+        d.comment("/release retry", n=n)
+        st = d.tick(force_step="RELEASE_HOLD")
+        self.assertEqual((st.get("phase"), len(w.ado.runs(978)), history(st).count(skipped)), ("RELEASE", 3, 1))
+
     def test_a_cycle_ready_before_its_canary_day_queues_1196_that_morning(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
         d.images_published().prod_validated(at=(2027, 1, 12, 7, 0))  # Mon 23:00 PST, just after the soak

@@ -20,6 +20,7 @@ from . import gating, memdsd, releasenotes
 from . import skills as skills_mod
 from . import state as state_mod
 from . import verdict as verdict_mod
+from .ado import NotQueued
 from .config import safefly_ready
 from .github import StaleBase
 from .guard import DryRunStop, Stopped, StopUnknown
@@ -1403,14 +1404,30 @@ class CycleRunner:
     def queued_when(self, at: datetime) -> str:
         return "on the next tick" if at <= self.now else f"at {fmt_pt(at)}"
 
-    def release_queue_at(self) -> datetime:
-        """When 978 may be queued. Held from this tick too, so a retry or resume on a weekend still waits."""
-        ready = parse_iso((self.st.get("devValidation") or {}).get("readyAt")) or self.now
-        return self.cal.release_queue_at(self.cyc, max(ready, self.now))
+    def release_queue_at(self, at: datetime | None = None) -> datetime:
+        """When 978 may be queued. Held from `at` (default: this tick's time) too, so a retry or resume on a weekend
+        still waits."""
+        at = at or self.now
+        ready = parse_iso((self.st.get("devValidation") or {}).get("readyAt")) or at
+        return self.cal.release_queue_at(self.cyc, max(ready, at))
 
-    def canary_queue_at(self) -> datetime:
-        """When 1196 may be queued: not before the cycle's canary start, and held from this tick like 978."""
-        return self.cal.canary_queue_at(self.cyc, max(parse_iso(self.st.get("canaryReadyAt")) or self.now, self.now))
+    def canary_queue_at(self, at: datetime | None = None) -> datetime:
+        """When 1196 may be queued: not before the cycle's canary start, and held from `at` (default: this tick's
+        time) like 978."""
+        at = at or self.now
+        return self.cal.canary_queue_at(self.cyc, max(parse_iso(self.st.get("canaryReadyAt")) or at, at))
+
+    def queue_recheck(self, phase: str, queue_at):
+        """Ado.queue's last check for 978 or 1196 (`queue_at` is its hold, `phase` the phase that queues it): the hold
+        again, at the current time, since this tick's checks used the time the tick started. The check returns why
+        the run mustn't be queued yet, or None."""
+        def recheck():
+            now = self.train.clock()
+            at = queue_at(now)
+            if now >= at or self.forced(phase):
+                return None
+            return f"the PT business day ended while this tick ran; it waits until {fmt_pt(at)}"
+        return recheck
 
     def h_release_hold(self) -> bool:
         rel = self.st.get("release") or {}
@@ -1427,8 +1444,13 @@ class CycleRunner:
         hold = self.foreign_hold()
         if hold:
             return self.note(f"not queueing {name} yet: {hold}")
-        run = self.ado.queue(pid, f"queue {name} pinned to build {cand['buildId']} ({cand['tag']})",
-                             pin_run=cand["buildId"])
+        try:
+            run = self.ado.queue(pid, f"queue {name} pinned to build {cand['buildId']} ({cand['tag']})",
+                                 pin_run=cand["buildId"],
+                                 recheck=self.queue_recheck("RELEASE_HOLD", self.release_queue_at))
+        except NotQueued as exc:
+            self.log(f"WARN: not queueing {name}: {exc}")
+            return self.note(f"not queueing {name}: {exc}")
         if not run:
             return False
         self.st["release"] = {"runId": int(run["id"]), "queuedAt": iso(self.now),
@@ -1507,7 +1529,9 @@ class CycleRunner:
         return ("the train couldn't check every release and rollout run queued outside it ("
                 + ("; ".join(gaps) if gaps else "the check didn't finish") + "); it checks again on the next tick")
 
-    def _queue_rollout(self, slot_name: str, pipeline: str) -> dict | None:
+    def _queue_rollout(self, slot_name: str, pipeline: str, recheck=None) -> dict | None:
+        """Queue the cycle's 1196 or 1205 run (or follow one queued outside the train). `recheck` is Ado.queue's last
+        check (queue_recheck) for a run that has a hold."""
         held = self.follow_held(pipeline)
         if held:
             return held
@@ -1518,8 +1542,14 @@ class CycleRunner:
             self.note(f"not queueing {name} yet: {hold}")
             return None
         old = self.st.get(slot_name) or {}
-        run = self.ado.queue(pid, f"queue {name} pinned to build {cand['buildId']} ({cand['tag']})",
-                             pin_run=cand["buildId"], params=dict(self.cfg["ado"].get("rolloutParameters") or {}))
+        try:
+            run = self.ado.queue(pid, f"queue {name} pinned to build {cand['buildId']} ({cand['tag']})",
+                                 pin_run=cand["buildId"], params=dict(self.cfg["ado"].get("rolloutParameters") or {}),
+                                 recheck=recheck)
+        except NotQueued as exc:
+            self.log(f"WARN: not queueing {name}: {exc}")
+            self.note(f"not queueing {name}: {exc}")
+            return None
         if not run:
             return None
         self.st[slot_name] = slot = {"runId": int(run["id"]), "queuedAt": iso(self.now),
@@ -1541,7 +1571,8 @@ class CycleRunner:
         if self.now < at and not self.forced("CANARY_HOLD"):
             why = "the cycle's canary day" if at == self.cal.canary_start(self.cyc) else "next business day"
             return self.note(f"the AKS rollout is queued at {fmt_pt(at)} ({why})")
-        slot = self._queue_rollout("aks", "aksRollout")
+        slot = self._queue_rollout("aks", "aksRollout",
+                                   recheck=self.queue_recheck("CANARY_HOLD", self.canary_queue_at))
         if not slot:
             return False
         self.safefly_step()

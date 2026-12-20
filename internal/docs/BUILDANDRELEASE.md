@@ -103,7 +103,7 @@ Times are Pacific unless marked UTC. `python3 tools/release-train/conductor.py c
 | After 1196 | Queues Arc rollout 1205 |
 
 - The times are the earliest each step runs. A late step delays the steps after it, and the canary moves a day at a time.
-- 978 and 1196 aren't queued on weekends or holidays. They wait for the next business day, 06:00 UTC.
+- 978 and 1196 aren't queued on weekends or holidays. They wait for the next business day, 06:00 UTC. The train checks this again, at the current time, right before it queues either one.
 - A cutoff on a holiday moves to the previous business day, and prep and the final reminder move with it.
 - If nothing was merged since the last release, the cycle is skipped.
 - If the previous cycle hasn't queued 978 by the cutoff, the bump PR waits for it.

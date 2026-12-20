@@ -16,6 +16,10 @@ class NotCancelled(Exception):
     """cancel()'s last check found that the run mustn't be cancelled after all; the message says why."""
 
 
+class NotQueued(Exception):
+    """queue()'s last check found that the run mustn't be queued after all; the message says why."""
+
+
 class Ado:
     def __init__(self, cfg: dict, token, guard, log, request=None):
         """`token` is the bearer token, or a function that returns it (called for every request). A write gets its
@@ -109,9 +113,25 @@ class Ado:
         return [b for b in self.builds(definition, branch=branch, top=top) if b.get("sourceVersion") == sha]
 
     # --- writes ----------------------------------------------------------------
+    @staticmethod
+    def _veto(recheck, refusal):
+        """Guard.permit's recheck for a write's `recheck` (a function that returns why the write mustn't be sent after
+        all, or None): it raises `refusal` with that reason."""
+        if recheck is None:
+            return None
+
+        def check():
+            why = recheck()
+            if why:
+                raise refusal(why)
+        return check
+
     def queue(self, pipeline_id: int, desc: str, pin_run: int | None = None, ref: str = "refs/heads/main",
               version: str | None = None, params: dict | None = None, preview: bool = False,
-              bypass: bool = False) -> dict | None:
+              bypass: bool = False, recheck=None) -> dict | None:
+        """Queues a run, or only previews it (`preview`, unguarded). `recheck`, if given, is called after the token and
+        the guard's checks: when it returns a reason, nothing is sent or recorded and NotQueued carries the reason;
+        otherwise the guard's checks run once more before the request (Guard.permit). A dry run rechecks nothing."""
         self_repo = {"refName": ref}
         if version:
             self_repo["version"] = version
@@ -122,19 +142,18 @@ class Ado:
         if preview:
             body["previewRun"] = True
             return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), headers, body)
-        if not self.guard.permit(desc, needs_result=True, bypass=bypass):
+        if not self.guard.permit(desc, needs_result=True, bypass=bypass, recheck=self._veto(recheck, NotQueued)):
             return None
         return self._request("POST", self.url(f"pipelines/{int(pipeline_id)}/runs"), headers, body)
 
     def cancel(self, build_id: int, desc: str, bypass: bool = False, recheck=None):
-        """Asks ADO to cancel the run. `recheck`, if given, is called after the token and the guard's checks, right
-        before the request; when it returns a reason, nothing is sent and NotCancelled carries the reason. ADO's
+        """Asks ADO to cancel the run. `recheck`, if given, is called after the token and the guard's checks; when it
+        returns a reason, nothing is sent or recorded and NotCancelled carries the reason. It reads ADO, which takes
+        time, so the guard's checks then run once more, with the same bypass, before the request (Guard.permit): a
+        lease lost meanwhile, or a stop that arrived (unless bypass), still keeps it from being sent. ADO's
         update-build call takes no precondition, so the run can still change during the request itself. A dry run
         rechecks nothing, since it sends nothing."""
         headers = self._headers()
-        if not self.guard.permit(desc, bypass=bypass):
+        if not self.guard.permit(desc, bypass=bypass, recheck=self._veto(recheck, NotCancelled)):
             return None
-        why = recheck() if recheck else None
-        if why:
-            raise NotCancelled(why)
         return self._request("PATCH", self.url(f"build/builds/{int(build_id)}"), headers, {"status": "cancelling"})

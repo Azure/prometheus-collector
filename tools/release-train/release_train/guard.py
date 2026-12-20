@@ -89,12 +89,16 @@ class Guard:
             "or more old (slow GitHub reads); no automated change is made until both can be confirmed"), True
         raise StopUnknown(self._stopped_reason)
 
-    def permit(self, desc: str, needs_result: bool = False, bypass: bool = False) -> bool:
+    def permit(self, desc: str, needs_result: bool = False, bypass: bool = False, recheck=None) -> bool:
         """True when the caller may perform the mutation now.
 
         Raises Stopped when the train is stopped (unless bypass) or, in a live run, when the lease check fails
         (even with bypass), and DryRunStop for dry-run creations whose result is needed. Other dry-run mutations
         return False.
+
+        `recheck`, in a live run, is the caller's own last check, made after the guard's: it raises to refuse the
+        write. It may read something slow, so the guard's checks then run once more, and only then is the write
+        logged and recorded. A dry run makes no recheck, since it sends nothing.
         """
         self.confirm(bypass)
         if self.dry_run:
@@ -103,6 +107,9 @@ class Guard:
             if needs_result:
                 raise DryRunStop(desc)
             return False
+        if recheck is not None:
+            recheck()
+            self.confirm(bypass)
         self.log(f"ACTION: {desc}")
         self.actions.append(desc)
         return True

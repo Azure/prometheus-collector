@@ -1245,6 +1245,7 @@ class World:
         self.cfg = copy.deepcopy(cfg) if cfg is not None else load_cfg()
         self.cfg.setdefault("memdsd", {})["enabled"] = False
         self.now = as_utc(start)
+        self.lag = timedelta(0)  # how far the clock has moved on from the tick's start when a write is checked
         self.gh = FakeGitHub(lambda: self.now)
         self.ado = FakeAdo(lambda: self.now, git=self.gh, alias=self.cfg["ado"]["pipelineResourceAlias"])
         self.skills = SkillBot(self)
@@ -1293,7 +1294,7 @@ class World:
         train = Train(self.cfg, gh, ado, guard, self.now, self.log,
                       safefly=self.safefly_factory(guard) if self.safefly_factory else None,
                       post=self.post, feed_headers=None, force_step=force_step,
-                      injected=None if dry_run else dict(self.injected))
+                      injected=None if dry_run else dict(self.injected), clock=lambda: self.now + self.lag)
         train.fetch = self.fetch
         self.last_train = train
         return train

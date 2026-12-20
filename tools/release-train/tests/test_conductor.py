@@ -579,6 +579,34 @@ class LiveTickTest(unittest.TestCase):
         self.assertEqual({e["to"] for e in h.w.emails}, {"alice@example.com;bob@example.com"})
         self.assertIn("emails go to alice@example.com, bob@example.com (--email-to)", r.err)
 
+    def test_the_last_check_before_queueing_reads_the_current_time(self):
+        """The tick's checks use the time it started; the hold's last check, right before the queue request, reads
+        the clock again. This tick starts Friday 23:58 PST and gets there at Saturday 00:01 (Monday is MLK Day)."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release()
+        w = d.w
+        w.ado.complete(d.rel["id"], result="failed")
+        d.at(2027, 1, 16, 7, 58)
+        d.comment("/release retry", n=w.cycle_issue(CY)["number"])
+        h = Harness(self, world=w)
+        services, reads = h.services, []
+
+        def lagging() -> conductor.Services:
+            s = services()
+
+            def now():
+                reads.append(w.now)
+                return w.now + (timedelta(minutes=3) if len(reads) > 1 else timedelta(0))
+            s.now = now
+            return s
+
+        h.services = lagging
+        r = h.run("tick", "--json")
+        self.assertEqual((r.code, r.doc["status"], r.doc["now"]), (0, "ok", iso(w.now)))
+        st = w.cycle_state(CY)
+        self.assertEqual((st["phase"], len(w.ado.runs(978))), ("RELEASE_HOLD", 1))
+        self.assertEqual(st["phaseNote"], "not queueing Release (978): the PT business day ended while this tick ran; "
+                                          "it waits until Mon Jan 18 2027 22:00 PST (06:00 UTC)")
+
 
 class LeaseStatusTest(unittest.TestCase):
     def test_lease_status_reads_the_lease_and_the_heartbeat(self):

@@ -77,11 +77,11 @@ Each cycle targets an AKS canary on Tuesday T. Targets are 14 days apart, anchor
 | `CANDIDATE` | Finds the 440 run of the bump merge commit and waits for its dev-cluster deploys | The candidate is deployed |
 | `CONFIG_TESTS` | Queues 979 | 979 succeeded or partially succeeded, or `/release override-validation`. The waiver reaches both validation skills, which record only `config-processing-979` as a warning naming who waived it and why |
 | `VALIDATE_DEV` | Waits for the candidate's TestKube run and for the nightly test window (09:00–10:30 UTC) to pass. Then requests the dev validation skill with each dev cluster's deploy window, taken from the ADO deploy jobs; the skill checks them against AMW | READY, or override |
-| `RELEASE_HOLD` | Holds a READY result from a weekend or holiday until the next business day 06:00 UTC | 978 is queued, pinned to the candidate |
+| `RELEASE_HOLD` | Holds a READY result from a weekend or holiday until the next business day 06:00 UTC. The hold is checked again, at the current time, right before the queue request, so a tick that reaches the request after a weekend or holiday has begun (midnight PT) queues nothing | 978 is queued, pinned to the candidate |
 | `RELEASE` | • Pushes the release-notes branch<br>• Approval emails for `Deploy_to_Prod_Clusters` and `Push_Images` | `Deploy_to_Prod_Clusters` succeeded |
 | `SOAK` | Waits 24 hours | The soak ends |
 | `VALIDATE_PROD` | Waits for 978 to finish pushing all images, then requests the prod validation skill | READY, or override. The cycle is now canary-ready |
-| `CANARY_HOLD` | • Holds until the cycle's canary day at `calendar.canary.timePT` (06:00 PT), and holds weekends and holidays until the next business day 06:00 UTC<br>• Queues 1196 pinned to the candidate<br>• Drafts the SafeFly request, and submits it when `safefly.submit` is true<br>• Sends the rollout email | 1196 is queued |
+| `CANARY_HOLD` | • Holds until the cycle's canary day at `calendar.canary.timePT` (06:00 PT), and holds weekends and holidays until the next business day 06:00 UTC. The holds are checked again, at the current time, right before the queue request<br>• Queues 1196 pinned to the candidate<br>• Drafts the SafeFly request, and submits it when `safefly.submit` is true<br>• Sends the rollout email | 1196 is queued |
 | `ROLLOUT_AKS` | Approval emails and reminders for `PROD_Managed_SDP`, then for the six sovereign-cloud stages | 1196 succeeded |
 | `ROLLOUT_ARC` | Queues 1205 pinned to the candidate; approval emails and reminders | 1205 succeeded. The train posts a summary → `DONE` |
 
@@ -221,7 +221,7 @@ Runtimes:
   - `none`: `claim-skill` found nothing to claim
   - `claimed`: `claim-skill` claimed a request
   - `stale`: `skill-result` found the request unknown, done, expired or past its deadline, or the tick didn't consume the result (for example, the cycle had moved on)
-- `actions` counts the guarded writes by their first word; in a dry run, the writes it would make.
+- `actions` counts the guarded writes by their first word; in a dry run, the writes it would make. A write that its last check refuses isn't sent or counted: a 978 or 1196 queue whose hold began while the tick ran, or a cancel of a run that started deploying.
 - `errors[]`: `where` is a fixed engine location (a cycle and step, or a module), and `class` the exception's class. Never a message.
 - `run` is 12 random hex characters, new for every command. It names the run in the lease, claims, the heartbeat and the log file.
 - `heartbeat` is `written`, `failed` or `skipped` (a dry run, or a tick that couldn't save the control state).
@@ -443,9 +443,9 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, mer
 - Command text on issues is public. Users with triage access can stop the train with the label.
 - Post each command as a new comment. Once the train has read a comment posted more than a week after an older one, editing that older comment into a command does nothing: the train ignores it, and so does the stop check. A command already waiting to be retried still counts.
 - `--cancel-pending` can cancel a 1196 run that is waiting for sovereign-cloud approvals after its PROD stage finished.
-- `--cancel-pending` reads each run again, without retries, right before sending its cancel. ADO can't make a cancel conditional on the run's state, so a job that starts while the cancel request is on its way is still cancelled.
+- `--cancel-pending` reads each run again, without retries, and then checks the lease once more, right before sending its cancel. ADO can't make a cancel conditional on the run's state, so a job that starts while the cancel request is on its way is still cancelled.
 - The train reopens tracking and control issues that a human closed. Use `/release skip` to drop a cycle.
-- `/release retry` of 978 or 1196 on a weekend or holiday waits for the next business day 06:00 UTC, like the first run. A 1205 retry is queued at once.
+- `/release retry` of 978 or 1196 on a weekend or holiday waits for the next business day 06:00 UTC, like the first run. A 1205 retry is queued at once. The retry's reply goes by the time the tick started: if the tick reaches the queue request after midnight PT and the new day is a weekend or holiday, the run waits too, and the tracking issue's phase says until when.
 - `/release restart` stops following the cycle's runs, so they get no more approval reminders.
 - `/release restart` before the cutoff runs the ME/mdsd/MA upgrade step again if its skill request expired while the cycle was closed.
 - 979 `partiallySucceeded` counts as passed.

@@ -389,6 +389,11 @@ class Run:
             self.doc["now"] = iso(when)
         return when
 
+    def clock(self) -> datetime:
+        """The current time (--now's, in a simulation) for the checks made right before a write; now() is the time
+        the command's checks start from."""
+        return self._sim_now or self.services.now()
+
     def _load_config(self) -> dict:
         path = os.path.expanduser(self.args.config) if self.args.config else None
         try:
@@ -506,7 +511,7 @@ class Run:
         feed = (cfg.get("memdsd") or {}).get("feedTokenResource") or azcli.ADO_RESOURCE
         train = Train(cfg, self.gh, ado, self.guard, now, self.log, safefly=safefly, post=self.services.post,
                       feed_headers=lambda: {"Authorization": f"Bearer {self._token(feed)}"}, force_step=force_step,
-                      token_fn=self._email_token, injected=injected, lease=self.lease)
+                      token_fn=self._email_token, injected=injected, lease=self.lease, clock=self.clock)
         if self.services.fetch is not None:
             train.fetch = self.services.fetch
         return train

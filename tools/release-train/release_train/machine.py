@@ -162,14 +162,16 @@ def state_runs(st: dict, pipelines: dict) -> set:
 
 class Train:
     def __init__(self, cfg: dict, gh, ado, guard, now: datetime, log, safefly=None, post=None, feed_headers=None,
-                 force_step: str | None = None, token_fn=None, injected: dict | None = None, lease=None):
+                 force_step: str | None = None, token_fn=None, injected: dict | None = None, lease=None, clock=None):
         """`injected` maps a skill request id to its request directory (skill-result); `lease` is the run's Lease
-        (None in tests), checked before each cycle advances; `token_fn` gives the email relay's bearer token."""
+        (None in tests), checked before each cycle advances; `token_fn` gives the email relay's bearer token; `clock`
+        gives the current time for the checks made right before a write (default: the tick's time, `now`)."""
         self.cfg = cfg
         self.gh = gh
         self.ado = ado
         self.guard = guard
         self.now = now
+        self.clock = clock or (lambda: self.now)
         self._log = log
         self.safefly = safefly
         self.post = post
@@ -936,10 +938,11 @@ class Train:
         """Cancel the train's release and rollout runs that are only waiting for an approval. A run with any job
         running other than an EV2 approval job (it is deploying) isn't cancelled.
 
-        Each run is read to decide, then read again right before its cancel is sent, after the token and the guard's
-        checks, which can be slow. A run that started deploying, stopped waiting or finished in between, or that
-        can't be read again, isn't cancelled. ADO can't make a cancel conditional on the run's state, so a job that
-        starts while the cancel request itself is on its way is still cancelled with the run."""
+        Each run is read to decide, then read again after the token and the guard's checks, which can be slow; the
+        guard's lease check then runs once more, right before the cancel is sent. A run that started deploying,
+        stopped waiting or finished in between, or that can't be read again, isn't cancelled. ADO can't make a cancel
+        conditional on the run's state, so a job that starts while the cancel request itself is on its way is still
+        cancelled with the run."""
         out = {"cancelled": [], "skipped": []}
         wanted = {self.pid(name) for name in ROLLOUT_SLOTS}
         for runner in self.open_runners():
@@ -987,9 +990,9 @@ class Train:
         return None if tl.waits() else "not waiting"
 
     def _cancel_recheck(self, label: str, pid: int, rid: int) -> str | None:
-        """Ado.cancel's last check, after the token and the guard's checks: why the run mustn't be cancelled after all,
-        or None. The reads aren't retried, so they stay well within the lease time the guard has just confirmed.
-        A run that can't be read again isn't cancelled."""
+        """Ado.cancel's last read, after the token and the guard's checks: why the run mustn't be cancelled after all,
+        or None. The reads aren't retried, so they stay short, and the guard checks the lease again after them
+        (Guard.permit). A run that can't be read again isn't cancelled."""
         try:
             blocker = self._cancel_blocker(pid, rid, retries=0)
         except HttpError as exc:

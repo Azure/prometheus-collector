@@ -11,7 +11,7 @@ from unittest import mock
 
 from release_train import commands, net, state, tz
 from release_train import github as github_mod
-from release_train.ado import Ado
+from release_train.ado import Ado, NotCancelled, NotQueued
 from release_train.cycle import fill_template
 from release_train.github import ActorMismatch, GitHub, IncompleteListing, StaleBase
 from release_train.guard import CONFIRM_ROUNDS, DryRunStop, Guard, Stopped, StopUnknown
@@ -987,6 +987,63 @@ class AdoClientTests(unittest.TestCase):
                 self.assertEqual(write(call, "stop"), ("Stopped", [], []))
                 self.assertEqual(write(call, "lease"), ("LeaseLost", [], []))
                 self.assertEqual(write(call), (None, [(method, {"Authorization": "Bearer ado-token"})], [desc]))
+
+    def test_a_write_checks_the_guard_again_after_its_last_check(self):
+        """A queue's or a cancel's `recheck` runs after the token and the guard's checks. It can be slow (a cancel's
+        reads the run again), so the guard's checks run once more after it, with the same bypass: a lease lost, or a
+        stop issued (unless bypass), meanwhile sends nothing. A write the recheck refuses is neither sent nor logged
+        nor counted as an action, and a dry run, which sends nothing, makes no recheck."""
+        writes = {"queue": (NotQueued, "POST", "queue Release (978)"),
+                  "cancel": (NotCancelled, "PATCH", "cancel run 135001")}
+
+        def write(call, during=None, bypass=False, why=None, dry_run=False):
+            clock, lost, sent, logs, order = FakeClock(), set(), [], [], []
+
+            def recheck():
+                order.append("recheck")
+                clock.t += 25.0  # past the guard's stop-read interval
+                if during:
+                    lost.add(during)
+                return why
+
+            def stop_check():
+                order.append("stop")
+                return "stopped by @bob" if "stop" in lost else None
+
+            def lease_check():
+                order.append("lease")
+                if "lease" in lost:
+                    raise LeaseLost("another run holds the lease")
+
+            guard = Guard(dry_run, logs.append, stop_check=stop_check, clock=clock, lease_check=lease_check)
+            ado = Ado(load_cfg(), "ado-token", guard, lambda _m: None,
+                      request=lambda method, _url, _headers, _body=None: sent.append(method) or {"id": 1})
+            desc = writes[call][2]
+            try:
+                if call == "queue":
+                    ado.queue(978, desc, pin_run=135000, bypass=bypass, recheck=recheck)
+                else:
+                    ado.cancel(135001, desc, bypass=bypass, recheck=recheck)
+                outcome = None
+            except (Stopped, NotQueued, NotCancelled, DryRunStop) as exc:
+                outcome = type(exc).__name__
+            return outcome, sent, guard.actions, logs, order
+
+        checks, bypassed = ["stop", "lease"], ["lease"]
+        for call, (refusal, method, desc) in writes.items():
+            with self.subTest(call=call):
+                allowed = (None, [method], [desc], [f"ACTION: {desc}"])
+                self.assertEqual(write(call), allowed + (checks + ["recheck"] + checks,))
+                self.assertEqual(write(call, why="the run started deploying"),
+                                 (refusal.__name__, [], [], [], checks + ["recheck"]))
+                self.assertEqual(write(call, "lease"), ("LeaseLost", [], [], [], checks + ["recheck"] + checks))
+                self.assertEqual(write(call, "lease", bypass=True),
+                                 ("LeaseLost", [], [], [], bypassed + ["recheck"] + bypassed))
+                self.assertEqual(write(call, "stop"), ("Stopped", [], [], [], checks + ["recheck", "stop"]))
+                self.assertEqual(write(call, "stop", bypass=True), allowed + (bypassed + ["recheck"] + bypassed,))
+                self.assertEqual(write(call, dry_run=True, why="never asked"),
+                                 ("DryRunStop" if call == "queue" else None, [], [desc], [f"DRY-RUN: would {desc}"],
+                                  ["stop"]))
 
 
 class ConfigTests(unittest.TestCase):
