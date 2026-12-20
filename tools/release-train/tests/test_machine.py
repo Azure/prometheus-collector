@@ -1247,6 +1247,7 @@ class ForeignRunTest(unittest.TestCase):
         self.assertIn(f"{PREFIX} v7.7.0] SUPERSEDED: cycle {CY} superseded by v7.7.0 (Release (978) run {rid}, "
                       f"`{HOTFIX_TAG}`)", w.subjects())
         self.assertEqual(d.phase(), "SUPERSEDED")
+        self.assertEqual(next(e for e in w.emails if "] SUPERSEDED: " in e["subject"])["importance"], "Normal")
         issue = w.cycle_issue(CY)
         self.assertEqual((issue["state"], issue["state_reason"]), ("closed", "not_planned"))
         self.assertTrue(w.bot_comments(issue["number"])[-1].startswith("**Superseded** by v7.7.0"))
@@ -1260,12 +1261,115 @@ class ForeignRunTest(unittest.TestCase):
         d.later(minutes=15)
         d.tick()
         self.assertEqual(w.control_state()["stopped"]["source"], "auto")
+        stop = next(e for e in reversed(w.emails) if "] STOPPED: " in e["subject"])
+        self.assertIn("it closes the open cycles at v7.6.1 or older as superseded, even one whose rollout is already "
+                      "queued (unless its release candidate is a build of the same commit as this run's); the cycle's "
+                      f"SUPERSEDED email lists the rollout runs to cancel. Open cycles at a newer version (cycle {CY}, "
+                      f"v7.7.0, #{w.cycle_issue(CY)['number']}) continue and ship their own release candidate after it.",
+                      html.unescape(stop["htmlBody"]))
         d.comment("/release resume")
         d.later(minutes=15)
         d.tick()
         self.assertNotIn("stopped", w.control_state())
         self.assertEqual(w.subjects("SUPERSEDED"), [])
         self.assertEqual(d.phase(), "PREGATE")
+
+    NEWER_TAG = "7.7.1-main-01-12-2027-0badc0de"
+
+    def _release_outside_the_train(self, d: Drive, tag: str, **build):
+        """A release run pinned to a 440 build `tag` is queued outside the train and pauses it; the train is resumed
+        while the run is still in progress."""
+        w = d.w
+        pinned = w.ado.add_build(440, number=tag, status="completed", **build)
+        w.ado.add_build(978, pin=pinned["id"])
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.control_state()["stopped"]["source"], "auto")
+        d.comment("/release resume")
+        d.later(minutes=15)
+        d.tick()
+        self.assertNotIn("stopped", w.control_state())
+
+    def _assert_rollout_to_cancel(self, w: World, run_id: int):
+        """The SUPERSEDED email (high importance) and the tracking issue's comment list exactly this rollout run."""
+        mail = next(e for e in w.emails if "] SUPERSEDED: " in e["subject"])
+        self.assertEqual(mail["importance"], "High")
+        table = html.unescape(mail["htmlBody"]).split("<b>Rollout runs to cancel</b>", 1)[1].split("</table>", 1)[0]
+        self.assertEqual(re.findall(r"buildId=(\d+)", table), [str(run_id)])
+        comment = w.bot_comments(w.cycle_issue(CY)["number"])[-1]
+        listed = comment.split("Cancel this cycle's rollout runs in ADO: ", 1)[1].split(". They roll out", 1)[0]
+        self.assertEqual(re.findall(r" (\d+)\]\(", listed), [str(run_id)])
+        self.assertEqual(comment.count(f" {run_id}]("), 1)
+
+    def test_a_newer_release_supersedes_a_cycle_whose_aks_rollout_is_queued(self):
+        """The rollout would put the cycle's candidate back over the release wherever it deploys after it: the cycle
+        is closed as at any earlier step, and the train stops following its runs."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
+        d.images_published().finish_release()
+        w, aks = d.w, d.aks["id"]
+        self._release_outside_the_train(d, self.NEWER_TAG)
+        stop = next(e for e in w.emails if "] STOPPED: " in e["subject"])
+        self.assertIn("any cycle it supersedes is closed, even one whose rollout is already queued (its SUPERSEDED "
+                      "email lists the rollout runs to cancel)", html.unescape(stop["htmlBody"]))
+        self.assertEqual(d.phase(), "SUPERSEDED")
+        self._assert_rollout_to_cancel(w, aks)
+        resumed = next(e for e in w.emails if "] RESUMED: " in e["subject"])
+        self.assertIn("For a superseded cycle whose rollout was already queued, cancel any rollout runs its SUPERSEDED "
+                      "email lists", html.unescape(resumed["htmlBody"]))
+        self.assertTrue(w.bot_comments(d.control_n())[-1].endswith(
+            "Cancel any rollout runs that a superseded cycle's issue lists."))
+        d.new_subjects()
+        tl = Timeline()
+        prod = tl.stage("PROD_Managed_SDP", state="inProgress", result=None, start=w.now)
+        tl.ev2_approval(prod, approved=False, at=w.now)
+        w.ado.set_timeline(aks, tl)
+        d.later(hours=1)
+        d.tick()
+        w.ado.complete(aks)
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual((d.phase(), w.ado.runs(1205), d.new_subjects()), ("SUPERSEDED", [], []))
+
+    def test_a_newer_release_supersedes_a_cycle_whose_arc_rollout_is_queued(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
+        d.images_published().finish_release().aks_rollout()
+        self._release_outside_the_train(d, self.NEWER_TAG)
+        self.assertEqual(d.phase(), "SUPERSEDED")
+        self._assert_rollout_to_cancel(d.w, d.arc["id"])
+
+    def test_a_release_of_the_candidates_commit_supersedes_the_cycle_only_until_its_rollout_is_queued(self):
+        """A rebuild of the candidate's commit ships the same code. Before the cycle's AKS rollout is queued, its
+        release supersedes the cycle as any other does; after that, the cycle goes on rolling the code out."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
+        self._release_outside_the_train(d, f"7.7.0-main-01-11-2027-{d.sha[:8]}", sha=d.sha)
+        self.assertEqual(d.phase(), "SUPERSEDED")
+
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
+        d.images_published().finish_release()
+        w = d.w
+        self._release_outside_the_train(d, f"7.7.0-main-01-12-2027-{d.sha[:8]}", sha=d.sha)
+        self.assertEqual((d.phase(), w.subjects("SUPERSEDED")), ("ROLLOUT_AKS", []))
+        w.ado.complete(d.aks["id"])
+        d.later(minutes=15)
+        self.assertEqual(d.tick().get("phase"), "ROLLOUT_ARC")
+        self.assertEqual(len(w.ado.runs(1205)), 1)
+
+    def test_a_release_run_whose_version_cant_be_read_pauses_the_train_but_supersedes_no_cycle(self):
+        d = Drive(self).go_live().prep()
+        w = d.w
+        build = w.ado.add_build(440, status="completed")  # its build number isn't a release image tag
+        w.ado.add_build(978, pin=build["id"])
+        d.later(minutes=15)
+        d.tick()
+        stop = next(e for e in reversed(w.emails) if "] STOPPED: " in e["subject"])
+        self.assertIn("The train can't tell which version this run ships, so the open cycles continue when the train "
+                      "resumes. If this run is a release that replaces one of them, let it finish and comment "
+                      "`/release skip` on that cycle's tracking issue (this works while the train is stopped)",
+                      html.unescape(stop["htmlBody"]))
+        d.comment("/release resume")
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual((d.phase(), w.subjects("SUPERSEDED")), ("PREGATE", []))
 
     def test_a_failed_release_run_queued_outside_the_train_pauses_it_once_a_stage_of_it_is_rerun(self):
         d = Drive(self).go_live().prep()

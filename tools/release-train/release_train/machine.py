@@ -117,6 +117,14 @@ def _ended_badly(b: dict) -> bool:
     return b.get("status") == "cancelling" or (b.get("status") == "completed" and b.get("result") not in _OK)
 
 
+def _sha8(tag) -> str | None:
+    """The commit prefix in a release image tag, or None if it isn't one."""
+    try:
+        return parse_image_tag(tag)["sha8"]
+    except ValueError:
+        return None
+
+
 def _label_names(issue: dict | None) -> set:
     return {(lb.get("name") if isinstance(lb, dict) else str(lb)) for lb in (issue or {}).get("labels") or []}
 
@@ -752,7 +760,8 @@ class Train:
             sections.append(("--cancel-pending", f"The stop comment on {self._control_ref()} lists the runs that "
                                                  "were cancelled."))
         steps = ["Ship the emergency release by hand as usual (release 978, then the AKS and Arc rollouts). A 978 run "
-                 "queued while the train is stopped is recorded; on resume, any cycle it supersedes is closed.",
+                 "queued while the train is stopped is recorded; on resume, any cycle it supersedes is closed, even one "
+                 "whose rollout is already queued (its SUPERSEDED email lists the rollout runs to cancel).",
                  "To cancel an EV2 rollout that is already deploying: open the run's 'Ev2 RA - Deploy' log for the EV2 "
                  "portal link, cancel the rollout in the portal, then cancel the ADO run."]
         if not rec.get("cancelPending"):
@@ -843,6 +852,10 @@ class Train:
                 [[r.cyc.id, f"v{r.version}" if r.version else "-", r.phase, self._issue_cell(r)]
                  for r in open_runners])))
         steps = []
+        if any((r.st.get("aks") or {}).get("runId") for r, _f in superseded):
+            steps.append("For a superseded cycle whose rollout was already queued, cancel any rollout runs its "
+                         "SUPERSEDED email lists: they roll out the cycle's release candidate after the release that "
+                         "superseded it.")
         if superseded:
             steps.append("To ship a superseded cycle anyway, comment `/release restart` on its tracking issue: it "
                          "re-runs the cycle from the version bump. Otherwise the next cycle starts on schedule.")
@@ -873,7 +886,9 @@ class Train:
         if superseded:
             lines += ["", "Closed as superseded: " + ", ".join(
                 f"{r.issue_ref()} (v{r.version}, superseded by v{f.get('version')})" for r, f in superseded)
-                + ". Comment `/release restart` on a superseded cycle's issue to ship it anyway."]
+                + ". Comment `/release restart` on a superseded cycle's issue to ship it anyway."
+                + (" Cancel any rollout runs that a superseded cycle's issue lists."
+                   if any((r.st.get("aks") or {}).get("runId") for r, _f in superseded) else "")]
         self._control_comment("\n".join(lines))
 
     @staticmethod
@@ -1486,13 +1501,35 @@ class Train:
 
     def _pause_release(self, label: str, rid: int, tag, b: dict, key: str, rerun: bool = False):
         """A release run the train didn't queue: stop the train so it can't race a release made by hand."""
+        try:
+            version = parse_image_tag(tag)["version"]
+        except ValueError:
+            version = None
+        if version:
+            after = (f"If this run is that release, let it finish: when the train resumes, it closes the open cycles "
+                     f"at v{version} or older as superseded, even one whose rollout is already queued (unless its "
+                     "release candidate is a build of the same commit as this run's); the cycle's SUPERSEDED email "
+                     "lists the rollout runs to cancel.")
+            newer = [r for r in self.open_runners() if r.version and version_key(r.version) > version_key(version)]
+            if newer:
+                after += (" Open cycles at a newer version ("
+                          + ", ".join(f"cycle {r.cyc.id}, v{r.version}" + (f", #{r.issue_number}" if r.issue_number
+                                                                           else "") for r in newer)
+                          + ") continue and ship their own release candidate after it. If one of them lacks this "
+                          "release's fixes, merge the fixes to main before its cutoff; once it's past its cutoff, "
+                          "comment `/release restart` on its tracking issue after they're merged, or `/release skip` "
+                          "to close it and then cancel its runs in ADO.")
+        else:
+            after = ("The train can't tell which version this run ships, so the open cycles continue when the train "
+                     "resumes. If this run is a release that replaces one of them, let it finish and comment "
+                     "`/release skip` on that cycle's tracking issue (this works while the train is stopped): the "
+                     "reply lists the cycle's runs still in flight, to cancel in ADO.")
         self._auto_pause(rid, f"{label} run {rid} ({tag or 'unknown build'}) was queued outside the train",
                          f"{self._queued_by(label, rid, b, key)}, pinned to "
                          f"{tag or 'a build the train could not read'}, which isn't the release candidate of an open "
                          "cycle." + (RERUN_NOTE if rerun else "") + " The train paused itself so it doesn't race a "
-                         "release made by hand, such as an emergency release. If this run is that release, let it "
-                         "finish: when the train resumes, the cycles it supersedes are closed. If it was queued by "
-                         "mistake, cancel it. Then resume the train.")
+                         f"release made by hand, such as an emergency release. {after} If it was queued by mistake, "
+                         "cancel it. Then resume the train.")
 
     def _hold(self, runner: CycleRunner, label: str, pid: int, rid: int, tag, b: dict, key: str, rerun: bool = False):
         """A run queued for an open cycle's candidate before the cycle got to the step that would queue it: the cycle
@@ -1548,8 +1585,13 @@ class Train:
         self.foreign_notes = notes
 
     def supersede(self) -> list:
-        """Close open cycles that a release made outside the train shipped past (same or higher version), before
-        their AKS rollout was queued. Returns [(runner, foreign record)]."""
+        """Close open cycles that a release made outside the train shipped past (same or higher version), at any
+        step, including one whose AKS or Arc rollout is queued: that rollout would put the cycle's release candidate
+        back over the release wherever it deploys after it. The exception is a cycle whose AKS rollout was queued
+        when the release ships a build of the same commit as its candidate (a rebuild): it rolls out the same code,
+        so the cycle continues. Once closed, the train stops following the cycle's runs: no approval emails or
+        reminders, and none of its remaining runs is queued (_supersede lists the rollout runs to cancel).
+        Returns [(runner, foreign record)]."""
         out = []
         release_pid = self.pid("release")
         records = sorted(((key, rec) for key, rec in (self.gstate.get("foreign") or {}).items()
@@ -1557,13 +1599,18 @@ class Train:
                           and _int(rec.get("pipelineId")) == release_pid),
                          key=lambda kv: version_key(kv[1]["version"]), reverse=True)
         for runner in self.open_runners():
-            if not runner.version or (runner.st.get("aks") or {}).get("runId"):
+            if not runner.version:
                 continue
+            cand = runner.st.get("candidate") or {}
+            rolling = bool((runner.st.get("aks") or {}).get("runId"))
+            cand_sha8 = _sha8(cand.get("tag")) or str(cand.get("sha") or "")[:8].lower() or None
             restarted = _ts(runner.st.get("restartedAt"))
             for _key, rec in records:
                 if version_key(rec["version"]) < version_key(runner.version):
                     continue
                 if restarted and (_ts(rec.get("at")) or _EPOCH) < restarted:
+                    continue
+                if rolling and cand_sha8 and _sha8(rec.get("tag")) == cand_sha8:
                     continue
                 try:
                     b = runner.build(rec["runId"])
@@ -1577,18 +1624,55 @@ class Train:
                 break
         return out
 
+    def _rollout_runs(self, runner) -> list:
+        """The AKS and Arc rollout runs a cycle queued or adopted that haven't finished, including any the train
+        can't read (status "unknown"). Runs that `/release restart` retired aren't listed: its reply handed them back
+        to people, to cancel if they shouldn't finish."""
+        pids = {self.pid("aksRollout"), self.pid("arcRollout")}
+        out = []
+        for r in runner.st.get("runs") or []:
+            pid, rid = _int(r.get("pipelineId")), _int(r.get("runId"))
+            if pid not in pids or not rid or r.get("retired"):
+                continue
+            try:
+                status = runner.build(rid).get("status")
+            except HttpError as exc:
+                self.log(f"WARN: [{runner.cyc.id}] can't read rollout run {rid}: {exc}")
+                status = "unknown"
+            if status == "completed":
+                continue
+            out.append({"cycle": runner.cyc.id, "pipelineId": pid, "runId": rid,
+                        "label": r.get("label") or self.ado.pipeline_name(pid), "url": self.ado.results_url(rid),
+                        "status": status or "unknown"})
+        return out
+
     def _supersede(self, runner, rec: dict):
         rid, label = _int(rec.get("runId")), self.ado.pipeline_name(self.pid("release"))
         by = f"v{rec['version']} ({label} run {rid}, `{rec.get('tag')}`)"
+        rollouts = self._rollout_runs(runner)
+        tag = (runner.st.get("candidate") or {}).get("tag")
+        cand = f"its release candidate `{tag}`" if tag else "its release candidate"
+        harm = f"which could replace v{rec['version']} wherever they deploy after that release"
+        steps = []
+        if rollouts:
+            steps.append(f"Cancel this cycle's rollout runs listed below: they roll out {cand}, {harm}. For a stage "
+                         "that is already deploying, open the run's 'Ev2 RA - Deploy' log for the EV2 portal link, "
+                         "cancel the rollout in the portal, then cancel the ADO run.")
+        steps += [("Nothing else is needed" if rollouts else "Nothing is needed") + " if that release replaces this "
+                  "cycle: the next cycle starts on schedule and bumps from the version on main.",
+                  f"To ship this cycle anyway, comment `/release restart` on {runner.issue_ref()}: it re-runs the "
+                  "cycle from the version bump with the next version."]
+        sections = [("Rollout runs to cancel", Table(
+            ["Cycle", "Pipeline", "Run", "Status"],
+            [[r["cycle"], r["label"], Link(str(r["runId"]), r["url"]), r["status"]] for r in rollouts]))] \
+            if rollouts else []
         runner.email("SUPERSEDED", f"cycle {runner.cyc.id} superseded by {by}"[:150], key="superseded",
-                     importance="Normal", resume="",
+                     importance="High" if rollouts else "Normal", resume="",
                      what=(f"Release {by} was queued outside the train while this cycle (v{runner.version}) was at "
                            f"{runner.phase}. It ships the same or a newer version, so the train closed this cycle as "
-                           "superseded."),
-                     steps=["Nothing is needed if that release replaces this cycle: the next cycle starts on schedule "
-                            "and bumps from the version on main.",
-                            f"To ship this cycle anyway, comment `/release restart` on {runner.issue_ref()}: it "
-                            "re-runs the cycle from the version bump with the next version."],
+                           "superseded. The train stops working on this cycle: it queues none of its remaining runs "
+                           "and sends no approval emails or reminders for the runs already queued."),
+                     steps=steps, sections=sections,
                      links=[Link(f"{label} run {rid}", self.ado.results_url(rid))])
         bump = runner.st.get("bump") or {}
         reply = ""
@@ -1600,7 +1684,14 @@ class Train:
                 self.log(f"WARN: [{runner.cyc.id}] can't close PR #{bump['pr']}: {exc}")
                 reply += f" Version bump PR #{bump['pr']} couldn't be closed; close it by hand."
         reply += runner._notes_pr_note()
-        reply += runner._runs_note(runner.inflight_runs(), "keep going; cancel them in ADO if they shouldn't finish")
+        if rollouts:
+            reply += (" Cancel this cycle's rollout runs in ADO: "
+                      + ", ".join(f"[{r['label']} {r['runId']}]({r['url']})" for r in rollouts)
+                      + f". They roll out {cand}, {harm}. For a stage that is already deploying, cancel the rollout "
+                      "in the EV2 portal first; the run's 'Ev2 RA - Deploy' log has the link.")
+        cancel = {r["runId"] for r in rollouts}
+        reply += runner._runs_note([r for r in runner.inflight_runs() if r["runId"] not in cancel],
+                                   "keep going; cancel them in ADO if they shouldn't finish")
         runner.goto("SUPERSEDED", f"superseded by {by}")
         try:
             self.checkpoint(runner)

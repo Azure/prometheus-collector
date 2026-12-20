@@ -149,7 +149,7 @@ Comment a command on one of the train's issues (the control issue or a tracking 
 | `/release stop [--cancel-pending] <reason>` | Control issue or any open tracking issue | Stops the train. See [Stop and resume](#stop-and-resume) |
 | `/release resume` | Control issue or any open tracking issue | Resumes it |
 | `/release retry` | Tracking issue | Retries the current step: the ME/mdsd/MA upgrade, the bump skill, the candidate build, 979, a validation, 978 or a rollout |
-| `/release skip` | Tracking issue | Ends the cycle and closes an unmerged bump PR. If GitHub won't close the PR, the cycle still ends and the reply asks you to close it. Runs already queued keep going; cancel them in ADO if needed |
+| `/release skip` | Tracking issue | Ends the cycle and closes an unmerged bump PR. If GitHub won't close the PR, the cycle still ends and the reply asks you to close it. Runs already queued keep going; cancel them in ADO if needed. It also works while the train is stopped; the bump PR then stays open for you to close |
 | `/release restart` | Tracking issue | Starts the cycle again from the cutoff, with the minor version after `otelcollector/VERSION` on `main`. Use it after an emergency release, or to release a skipped cycle. It releases even when nothing was merged after the last version bump: the new release notes section then has only the four image tags |
 | `/release override-validation <reason>` | Tracking issue | Accepts a failed 979 run, or a NOT_READY or UNVERIFIED validation |
 | `/release retarget <440 runId>` | Tracking issue | Until 978 is queued: releases another `main` build of this version that contains the bump commit. Its extra PRs are added to the release notes. Refused while a 978, 1196 or 1205 run queued by hand for the current candidate is in progress or has succeeded |
@@ -170,7 +170,10 @@ A 978 run that the train didn't queue, such as a hotfix, stops the train by itse
 
 Resume with `/release resume`, or by removing the label. After a hard stop, resume both scheduled tasks, then comment `/release resume`.
 
-On resume, the train checks for releases made while it was stopped. A cycle whose version, or a newer one, already shipped is closed as superseded; the next cycle runs on schedule. Any other cycle continues where it stopped.
+On resume, the train checks for releases made while it was stopped:
+- A cycle whose version, or a newer one, already shipped is closed as superseded, at any step; the next cycle runs on schedule. That includes a cycle whose rollout is already queued, unless the release ships a build of the same commit as the cycle's candidate. The train doesn't cancel a superseded cycle's runs: cancel the rollout runs its SUPERSEDED email lists, or they roll the cycle's candidate out after the release.
+- Any other cycle continues where it stopped. A cycle at a newer version than the release ships its own candidate after it.
+- If the train can't tell which version a run ships, it closes no cycle. If the run replaces one, comment `/release skip` on that cycle's tracking issue; this works while the train is stopped.
 
 To skip a time gate once, ask the agent in a chat to run the runbook's live `tick --force-step <STEP>`; see the [engine README](../../tools/release-train/README.md#command-line).
 
@@ -198,7 +201,8 @@ Subjects look like `[prometheus-collector release v7.7.0] FAILED: ...`. Each ema
 | FAILED: a run or stage of 979, 978, 1196 or 1205 | Fix the cause and rerun the failed stage; the train follows the run. Or `/release retry` for a new run, or `/release skip`. For rollouts, look for an EV2 conflict with an earlier rollout, or a change freeze |
 | AT RISK | A milestone was missed; the email gives the projected canary day. Unblock the waiting step |
 | SKIPPED: no changes since the last release | Nothing to do. `/release restart` releases anyway, with release notes that list only the image tags |
-| SUPERSEDED or MISSED | Nothing to do; the next cycle ships the changes |
+| SUPERSEDED | Cancel the rollout runs the email lists, if any: they would roll this cycle's release candidate out after the release that superseded it. Otherwise nothing to do; the next cycle ships the changes |
+| MISSED | Nothing to do; the next cycle ships the changes |
 | STOPPED or RESUMED | Confirmation. STOPPED lists what's in flight |
 | ERROR: conductor error | Open the agent thread linked in the email (only the agent's users can read it), and see [Troubleshooting](../../tools/release-train/agent/README.md#13-troubleshooting) |
 | `[prometheus-collector release] WATCHDOG: no completed tick for <N>h`, or `heartbeat missing` | Check the scheduled tasks, the monthly AAU limit and the GitHub connection; see [Troubleshooting](../../tools/release-train/agent/README.md#13-troubleshooting). Expected once a day while the tasks are paused after a stop |

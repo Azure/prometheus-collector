@@ -41,7 +41,7 @@ A tick:
 5. Evaluates the stop state.
 6. If the train is running, it:
    - closes duplicate issues
-   - supersedes cycles that an emergency release overtook
+   - supersedes cycles that an emergency release overtook, at any step. That includes a cycle whose rollout is queued, unless the release ships a build of the same commit as the cycle's candidate
    - starts the current cycle at its prep time
    - closes missed cycles
    - advances every open cycle, which includes recording skill requests and acting on submitted skill results
@@ -97,7 +97,7 @@ Terminal phases:
 |---|---|
 | `DONE` | The Arc rollout succeeded |
 | `SKIPPED` | Nothing to release, or `/release skip` |
-| `SUPERSEDED` | A release made outside the train shipped this version or a newer one |
+| `SUPERSEDED` | A release made outside the train shipped this version or a newer one. The train stops following the cycle's runs, and the SUPERSEDED email lists the rollout runs to cancel |
 | `MISSED` | The next cycle's prep started before this cycle's version bump |
 
 `/release restart` revives a `SKIPPED` or `SUPERSEDED` cycle. A restarted cycle releases even when nothing was merged after the last version bump: its bump request sets `allowNoCommits`.
@@ -457,6 +457,8 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, mer
 - Issue events are read up to 10 pages per issue.
 - The train never merges a PR with 1,000 or more reviews, or with more than 1,000 check runs on its head commit: it reads 10 pages of each and can't tell what lies past them. A person merges such a PR; a gating PR's checklist says so. 1,000 or more open PRs to `main` stop the gating scan, and the train emails a conductor error.
 - A pause record for a run queued outside the train is pruned after 30 days. After that, it no longer supersedes cycles. A held run's record is kept while its cycle is open, so the cycle can still follow the run.
+- Superseding a cycle doesn't cancel its runs. The SUPERSEDED email (high importance when it lists any) and the tracking issue list the cycle's 1196 and 1205 runs that haven't finished, and a person cancels them. A listed run that isn't cancelled rolls the cycle's release candidate out after the release that superseded it.
+- The train reads a 978 run's version from its pinned 440 build's number, which 440 sets to the build's image tag. A 978 run queued outside the train for a build whose number isn't an image tag (one that failed before setting it, for example) pauses the train but supersedes no cycle; its STOPPED email says to `/release skip` a cycle it replaces.
 - The train forgets a run 30 days after it last saw the run in progress, or after the run's cycle closed if that's later. A stage rerun of a forgotten 978 run counts as a run queued outside the train, so it pauses the train.
 - The control state has to fit in the control issue's body (`limits.issueBodyMaxChars`, 65,000 characters), which hundreds of runs queued outside the train could fill. A state over that is cut to 90% of it before it's saved, the oldest records first within each group, in this order:
   1. records of runs the train no longer acts on: held or adopted runs of closed cycles, runs of no known version that paused the train or were seen while it was stopped, and runs it only noted, except runs it only noted because they had failed or been cancelled
