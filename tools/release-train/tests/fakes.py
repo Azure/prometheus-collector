@@ -358,7 +358,7 @@ class FakeGitHub(_Recorder):
         self.pulls[item["number"]] = {
             "head": head, "base": base, "draft": draft, "merged": False, "merged_at": None,
             "merge_commit_sha": None, "merged_by": None, "review": review, "mergeable": mergeable,
-            "head_sha": self.refs[head],
+            "head_sha": self.refs[head], "reviewed_sha": self.refs[head],
         }
         if checks:
             self.checks[self.refs[head]] = checks
@@ -369,9 +369,11 @@ class FakeGitHub(_Recorder):
         return pr["head_sha"] if pr["merged"] else self.refs.get(pr["head"], pr["head_sha"])
 
     def approve(self, n: int, checks: str = "SUCCESS", by: str = "bob"):
-        """`by` (a maintainer unless set) approves the PR, and CI on its current head commit ends with `checks`."""
+        """`by` (a maintainer unless set) approves the PR's current head commit, and CI on it ends with `checks`.
+        A commit pushed later leaves the approval on the earlier commit, as the main ruleset does."""
         self.pulls[n]["review"] = "APPROVED"
         self.pulls[n]["reviewer"] = by
+        self.pulls[n]["reviewed_sha"] = self.head_sha(n)
         self.checks[self.head_sha(n)] = checks
 
     def merge_pr(self, n: int, by: str = "bob") -> str:
@@ -406,7 +408,9 @@ class FakeGitHub(_Recorder):
         return sorted(set(changes) | set(deletions))
 
     def merge_state(self, n: int) -> str:
-        """GitHub's mergeable_state: what stands between the PR and a merge."""
+        """GitHub's mergeable_state: what stands between the PR and a merge. Like the ruleset's last-push approval,
+        not modeled here: an approval of an earlier commit still makes the PR clean, so the tests show that the
+        train checks the approved commit itself."""
         item, pr = self.items[n], self.pulls[n]
         if item["state"] != "open" or pr["mergeable"] == "UNKNOWN":
             return "unknown"
@@ -501,11 +505,13 @@ class FakeGitHub(_Recorder):
         return {"sha": sha, "merged": True, "message": "Pull Request successfully merged"}
 
     def _reviews(self, n: int) -> list:
-        state = self.pulls[n]["review"]
+        pr = self.pulls[n]
+        state = pr["review"]
         if state not in ("APPROVED", "CHANGES_REQUESTED"):
             return []
-        return [{"id": n * 100 + 1, "user": {"login": self.pulls[n].get("reviewer", "bob"), "type": "User"},
-                 "state": state, "commit_id": self.head_sha(n), "submitted_at": self.items[n]["updated_at"]}]
+        return [{"id": n * 100 + 1, "user": {"login": pr.get("reviewer", "bob"), "type": "User"},
+                 "state": state, "commit_id": pr.get("reviewed_sha") or self.head_sha(n),
+                 "submitted_at": self.items[n]["updated_at"]}]
 
     def _check_runs(self, sha: str) -> list:
         state = self.checks.get(sha)

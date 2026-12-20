@@ -120,7 +120,7 @@ These PRs must be merged, closed or waived before the bump PR opens:
 
 Draft PRs never gate. To waive a PR, remove its `release-gating` label; the train doesn't add it back. While a gating PR is open after the cutoff, the train emails daily.
 
-The train merges its own PRs and the gating PRs that bots opened (Dependabot, and the azure-monitor-assistant app behind the otelcollector upgrade workflow and the SRE Agent's PRs), once a person with write access or above has approved them, none has requested changes, and every check is green. Reviews from people without write access don't count. Authors merge their own PRs.
+The train merges its own PRs and the gating PRs that bots opened (Dependabot, and the azure-monitor-assistant app behind the otelcollector upgrade workflow and the SRE Agent's PRs), once a person with write access or above has approved the PR's current head commit, none has requested changes, and every check is green. An approval of an earlier commit doesn't count, so after Dependabot or the train pushes to a PR, someone approves it again. Reviews from people without write access don't count. Authors merge their own PRs.
 
 Each PR's author and assignees get one comment per cycle with the cutoff time, on open non-draft PRs to `main`. Gating PRs get a final reminder on Thursday instead. Dependabot PRs have no human owner, so they're only listed in the emails.
 
@@ -166,7 +166,7 @@ A stop doesn't cancel runs, unless you add `--cancel-pending`. Then the train's 
 
 For a hard stop, where nothing runs at all, comment `/release stop <reason>` first, then pause both scheduled tasks, `release-train-driver` and `release-train-worker`, in the agent portal. Stopping first makes the watchdog email once a day instead of every 6 hours.
 
-A 978 run that the train didn't queue, such as a hotfix, stops the train by itself, even one queued before the train went live if it's still in progress. Runs pinned to the cycle's candidate are different: once the cycle reaches the step that would queue one (978 after dev validation, 1196 and 1205 after prod validation), the train follows it like its own. One queued before that step stops the train, and after `/release resume` the cycle follows it from that step, unless it was cancelled or failed by then. The train leaves a run alone if it had already failed or been cancelled when the train found it, or, for a held run, before its cycle followed it. If a stage of such a run is rerun, the train handles it again as above.
+A 978 run that the train didn't queue, such as a hotfix, stops the train by itself, even one queued before the train went live if it's still in progress, or one pinned to the candidate of a cycle that's already closed. Runs pinned to an open cycle's candidate are different: once the cycle reaches the step that would queue one (978 after dev validation, 1196 and 1205 after prod validation), the train follows it like its own. One queued before that step stops the train, and after `/release resume` the cycle follows it from that step, unless it was cancelled or failed by then. The train leaves a run alone if it had already failed or been cancelled when the train found it, or, for a held run, before its cycle followed it. If a stage of such a run is rerun, the train handles it again as above.
 
 Resume with `/release resume`, or by removing the label. After a hard stop, resume both scheduled tasks, then comment `/release resume`.
 

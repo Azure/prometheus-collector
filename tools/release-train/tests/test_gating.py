@@ -522,6 +522,8 @@ class PrNeedsTests(unittest.TestCase):
             ({"checks": "PENDING"}, ["wait for checks"]),
             ({"checks": "EXPECTED", "reviewDecision": "CHANGES_REQUESTED"}, ["wait for checks", "address requested changes"]),
             ({"reviewDecision": None, "mergeByTrain": True}, ["approval"]),
+            ({"reviewDecision": "STALE_APPROVAL", "mergeByTrain": True},
+             ["re-approval (new commits since the last approval)"]),
             ({"mergeable": "UNKNOWN"}, ["merge (approved, checks green)"]),
         ]
         for overrides, expected in cases:

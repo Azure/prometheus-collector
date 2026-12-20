@@ -1220,17 +1220,17 @@ class Train:
         1196 and 1205 after prod validation). Found earlier, it's held: the train pauses (unless it's already
         stopped), and the cycle follows the run from that step unless it was cancelled or failed by then
         (CycleRunner.follow_held). One that had already been cancelled or had failed when the scan found it is only
-        noted, at any step. Any other release run pauses the train (unless it failed or the train is already
-        stopped); other rollout runs are only noted. Each pipeline's runs since the scan window opened are read a page
-        at a time, and so is every run still in progress, whenever it was queued: one queued before the train went
-        live, or before the window, counts too. A run the train only noted because it had been cancelled or had failed
-        ("endedBadly", including a held run that was cancelled) is classified again once a stage of it is rerun (it's
-        in progress, or it succeeded since), so a rerun release can't race the cycles unnoticed; such a run queued
-        before the window is read on its own. `activeRuns` keeps each known run known while it's in progress and for
-        about FOREIGN_RETENTION after it was last seen in progress, even once its record is pruned or its cycle's issue
-        is no longer loaded. `foreign_gaps` lists what couldn't be checked, including a list that didn't reach the
-        start of the window: the cycles queue no release or rollout run on a tick whose scan has gaps or didn't
-        finish."""
+        noted, at any step. Any other release run, including one pinned to a closed cycle's candidate, pauses the
+        train (unless it failed or the train is already stopped); other rollout runs are only noted. Each pipeline's
+        runs since the scan window opened are read a page at a time, and so is every run still in progress, whenever
+        it was queued: one queued before the train went live, or before the window, counts too. A run the train only
+        noted because it had been cancelled or had failed ("endedBadly", including a held run that was cancelled) is
+        classified again once a stage of it is rerun (it's in progress, or it succeeded since), so a rerun release
+        can't race the cycles unnoticed; such a run queued before the window is read on its own. `activeRuns` keeps
+        each known run known while it's in progress and for about FOREIGN_RETENTION after it was last seen in
+        progress, even once its record is pruned or its cycle's issue is no longer loaded. `foreign_gaps` lists what
+        couldn't be checked, including a list that didn't reach the start of the window: the cycles queue no release
+        or rollout run on a tick whose scan has gaps or didn't finish."""
         since = _ts(self.gstate.get("since")) or self.now
         start = max(since, self.now - FOREIGN_WINDOW)
         min_time = iso(start)
@@ -1333,8 +1333,8 @@ class Train:
                 if open_cycle and not bad:
                     action = "held"
                     self._hold(runner, label, pid, rid, tag, b, key, rerun)
-                elif runner is not None or (pid == release_pid and b.get("status") == "completed"
-                                            and b.get("result") not in _OK):
+                elif open_cycle or (pid == release_pid and b.get("status") == "completed"
+                                    and b.get("result") not in _OK):
                     action, ended_badly = "noted", bad  # classified again if a stage of it is rerun
                     if open_cycle:
                         how = ("was being cancelled" if b.get("status") == "cancelling"

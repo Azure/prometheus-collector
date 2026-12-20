@@ -628,7 +628,7 @@ class GitHubClientTests(unittest.TestCase):
 
     def test_the_review_is_each_humans_last_deciding_review(self):
         def review(login, state, kind="User"):
-            return {"user": {"login": login, "type": kind}, "state": state}
+            return {"user": {"login": login, "type": kind}, "state": state, "commit_id": self.SHA}
 
         for reviews, want in (
                 ([], "REVIEW_REQUIRED"),
@@ -644,7 +644,7 @@ class GitHubClientTests(unittest.TestCase):
 
     def test_only_reviewers_with_write_access_decide_the_review(self):
         def review(login, state):
-            return {"user": {"login": login, "type": "User"}, "state": state}
+            return {"user": {"login": login, "type": "User"}, "state": state, "commit_id": self.SHA}
 
         approve, block = review("alice", "APPROVED"), review("bob", "CHANGES_REQUESTED")
         for reviews, roles, want in (
@@ -664,6 +664,28 @@ class GitHubClientTests(unittest.TestCase):
         with self.subTest("a dismissed review needs no permission read"):
             self.assertEqual(self.status(reviews=[review("alice", "DISMISSED")], roles={"alice": 502})["review"],
                              "REVIEW_REQUIRED")
+
+    def test_only_an_approval_of_the_head_commit_approves(self):
+        old = "a" * 40
+
+        def review(login, state, commit=old):
+            return {"user": {"login": login, "type": "User"}, "state": state, "commit_id": commit}
+
+        for reviews, roles, want in (
+                ([review("alice", "APPROVED")], {}, "STALE_APPROVAL"),
+                ([review("alice", "APPROVED", None)], {}, "STALE_APPROVAL"),
+                ([review("alice", "APPROVED"), review("alice", "APPROVED", self.SHA)], {}, "APPROVED"),
+                ([review("alice", "APPROVED"), review("bob", "APPROVED", self.SHA)], {}, "APPROVED"),
+                ([review("alice", "APPROVED", self.SHA), review("bob", "CHANGES_REQUESTED")], {},
+                 "CHANGES_REQUESTED"),
+                ([review("alice", "APPROVED"), review("alice", "DISMISSED")], {}, "REVIEW_REQUIRED"),
+                ([review("alice", "APPROVED")], {"alice": "read"}, "REVIEW_REQUIRED")):
+            with self.subTest(reviews=reviews, roles=roles):
+                self.assertEqual(self.status(reviews=reviews, roles=roles)["review"], want)
+        with self.subTest("a PR whose head commit isn't known has no approval of it"):
+            gh = self.client({f"{self.ROOT}/pulls/7/reviews": [review("alice", "APPROVED", None)],
+                              f"{self.ROOT}/collaborators/alice/permission": {"permission": "write"}})
+            self.assertEqual(gh.pr_status(7, {"state": "open", "head": {}})["review"], "STALE_APPROVAL")
 
     def test_checks_combine_check_runs_and_commit_statuses(self):
         def run(status, conclusion=None):

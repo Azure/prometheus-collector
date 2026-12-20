@@ -393,10 +393,12 @@ def pr_needs(pr: dict, gcfg: dict | None = None) -> list[str]:
     elif checks in ("PENDING", "EXPECTED"):
         needs.append("wait for checks")
     review = pr.get("reviewDecision") or None
-    if review in (None, "REVIEW_REQUIRED"):
-        needs.append("approval")
-    elif review == "CHANGES_REQUESTED":
+    if review == "CHANGES_REQUESTED":
         needs.append("address requested changes")
+    elif review == "STALE_APPROVAL":
+        needs.append("re-approval (new commits since the last approval)")
+    elif review != "APPROVED":
+        needs.append("approval")
     if not needs:
         needs.append("the train merges it (approved, checks green)" if pr.get("mergeByTrain")
                      else "merge (approved, checks green)")

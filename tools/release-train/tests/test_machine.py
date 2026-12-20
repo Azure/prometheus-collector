@@ -1029,6 +1029,27 @@ class ForeignRunTest(unittest.TestCase):
         self.assertEqual([b["id"] for b in w.ado.runs(1205)], [arc_rid, d.arc["id"]])
         self.assertEqual(d.st()["arc"]["runId"], d.arc["id"])
 
+    def test_a_release_run_for_a_closed_cycles_candidate_pauses_the_train(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        d.comment("/release skip", n=w.cycle_issue(CY)["number"])
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "SKIPPED")
+        d.new_subjects()
+        aks_rid = w.ado.add_build(1196, pin=d.cand["id"], params=ROLLOUT_PARAMS)["id"]
+        d.later(minutes=15)
+        d.tick()
+        st = w.control_state()
+        self.assertNotIn("stopped", st)
+        self.assertEqual(st["foreign"][f"1196:{aks_rid}"]["action"], "noted")
+        rid = w.ado.add_build(978, pin=d.cand["id"])["id"]
+        d.later(minutes=15)
+        d.tick()
+        st = w.control_state()
+        self.assertEqual(st["stopped"]["reason"], f"Release (978) run {rid} ({d.tag}) was queued outside the train")
+        self.assertEqual(st["foreign"][f"978:{rid}"]["action"], "paused")
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] STOPPED: release train stopped by auto-pause"])
+
     def test_no_release_is_queued_on_a_tick_whose_scan_could_not_list_the_release_runs(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
         w = d.w
@@ -1873,6 +1894,23 @@ class MergeTest(unittest.TestCase):
             self.assertGreaterEqual(w.tick(), 1)
         self.assertEqual(w.gh.called("PUT", r"/merge$"), [], "merged although the approver's access couldn't be read")
         self.assertEqual(d.new_subjects(), [f"{PREFIX}] ERROR: conductor error in cycle {CY} GATE"])
+        d.later(minutes=15)
+        d.tick()
+        self.assertTrue(w.gh.pulls[d.dep]["merged"])
+
+    def test_an_approval_of_an_earlier_commit_doesnt_let_the_train_merge(self):
+        d = Drive(self).go_live().prep().cutoff()
+        w = d.w
+        w.gh.approve(d.dep)
+        # Dependabot pushes to the branch after the approval, and CI on the new commit passes.
+        w.gh.commit_on(w.gh.pulls[d.dep]["head"], {"otelcollector/fluent-bit/src/go.mod": "module z\n"}, "Bump again")
+        w.gh.checks[w.gh.head_sha(d.dep)] = "SUCCESS"
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual(w.gh.called("PUT", r"/merge$"), [])
+        self.assertEqual({p["number"]: p["needs"] for p in st["gating"]["prs"]},
+                         {d.dep: ["re-approval (new commits since the last approval)"]})
+        w.gh.approve(d.dep)
         d.later(minutes=15)
         d.tick()
         self.assertTrue(w.gh.pulls[d.dep]["merged"])

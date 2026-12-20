@@ -14,6 +14,7 @@ MAX_PR_FILES = 3000  # GitHub lists at most this many files of a pull request
 MAX_COMMENT_REQUESTS = 100  # requests per comments_since() call, 100 comments each: about 10,000 comments
 _PASSING = ("success", "neutral", "skipped")
 _DECIDING_REVIEWS = ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
+STALE_APPROVAL = "STALE_APPROVAL"  # pr_status review: approved, but only at commits before the current head
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
@@ -298,7 +299,9 @@ class GitHub:
 
         review: per non-bot reviewer the last APPROVED, CHANGES_REQUESTED or DISMISSED review counts, and only from
         reviewers with write access or above (the rule for /release commands; GitHub counts only their reviews
-        toward required approvals); any CHANGES_REQUESTED wins, else any APPROVED, else REVIEW_REQUIRED. A reviewer
+        toward required approvals). Any CHANGES_REQUESTED wins, whichever commit it was made on. Else APPROVED if
+        one of those approvals was made on the head commit, else STALE_APPROVAL if one was made on an earlier
+        commit (the main ruleset keeps such approvals when commits are pushed), else REVIEW_REQUIRED. A reviewer
         GitHub doesn't know (404) has no access; any other error reading a permission raises, so nothing merges.
         checks: FAILURE, PENDING, SUCCESS, or None when no check run or status exists yet.
         """
@@ -306,7 +309,7 @@ class GitHub:
         sha = (pull.get("head") or {}).get("sha")
         key = (number, sha)
         if key not in self._status:
-            self._status[key] = (self._review(number), self._checks(sha) if sha else None)
+            self._status[key] = (self._review(number, sha), self._checks(sha) if sha else None)
         review, checks = self._status[key]
         return {
             "number": number,
@@ -321,19 +324,23 @@ class GitHub:
             "checks": checks,
         }
 
-    def _review(self, number: int) -> str:
+    def _review(self, number: int, head_sha: str | None) -> str:
         last: dict = {}
         for review in self.reviews(number):
             user = review.get("user") or {}
             if not user.get("login") or user.get("type") == "Bot" or review.get("state") not in _DECIDING_REVIEWS:
                 continue
-            last[user["login"].lower()] = (user["login"], review["state"])
-        states = {state for login, state in last.values()
-                  if state != "DISMISSED" and commands.authorized(self.permission(login))}
-        if "CHANGES_REQUESTED" in states:
-            return "CHANGES_REQUESTED"
-        if "APPROVED" in states:
-            return "APPROVED"
+            last[user["login"].lower()] = (user["login"], review["state"], review.get("commit_id"))
+        states = set()
+        for login, state, commit in last.values():
+            if state == "DISMISSED" or not commands.authorized(self.permission(login)):
+                continue
+            if state == "APPROVED" and (not head_sha or commit != head_sha):
+                state = STALE_APPROVAL
+            states.add(state)
+        for state in ("CHANGES_REQUESTED", "APPROVED", STALE_APPROVAL):
+            if state in states:
+                return state
         return "REVIEW_REQUIRED"
 
     def _checks(self, sha: str) -> str | None:
