@@ -1375,8 +1375,9 @@ class Train:
                 self._error(f"list {label} runs in progress", RuntimeError(
                     f"couldn't list every {label} run in progress, only {len(live)}"))
             listed = {_int(b.get("id")): b for b in runs}
-            for b in live:
-                listed.setdefault(_int(b.get("id")), b)
+            # The in-progress list is read second, so a run in both lists is taken from it: a stage of a run that had
+            # ended may have been rerun in between.
+            listed.update((_int(b.get("id")), b) for b in live)
             for key, rec in list(foreign.items()):
                 # A noted run queued before the window is in neither list once a rerun of it has finished.
                 rid = _int(rec.get("runId"))

@@ -1404,6 +1404,51 @@ class ForeignRunTest(unittest.TestCase):
         d.tick()
         self.assertEqual([b["id"] for b in w.ado.runs(978)], [rid])
 
+    def test_a_stage_rerun_that_starts_between_the_scans_two_reads_is_seen_on_that_tick(self):
+        # The scan lists the runs queued in its window, then the runs in progress: a stage rerun that starts in between
+        # leaves the first list with the run as it ended.
+        for case in ("noted, for the candidate", "not seen yet, for the candidate", "noted, for another build"):
+            with self.subTest(case):
+                d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+                w = d.w
+                d.later(hours=8)
+                tag = "7.6.1-main-01-05-2027-0badc0de"
+                other = case.endswith("another build")
+                pin = w.ado.add_build(440, number=tag, status="completed")["id"] if other else d.cand["id"]
+                rid = w.ado.add_build(978, pin=pin)["id"]
+                w.ado.complete(rid, result="failed")
+                if case.startswith("noted"):
+                    d.later(minutes=15)
+                    self.assertEqual(d.tick()["phase"], "RELEASE_HOLD")
+                    self.assertTrue(w.control_state()["foreign"][f"978:{rid}"].get("endedBadly"))
+                real, reruns = Ado.active_builds, []
+
+                def rerun_first(ado, definition, page=100):
+                    if int(definition) == 978 and not reruns:
+                        reruns.append(rid)
+                        w.ado.start(rid)
+                        w.ado.builds[rid].update(result=None, finishTime=None)
+                        d.approval_timeline(rid)
+                    return real(ado, definition, page)
+
+                d.at(2027, 1, 11, 6, 0)  # the cycle's slot for its own release run
+                d.new_subjects()
+                with mock.patch.object(Ado, "active_builds", rerun_first):
+                    st = d.tick()
+                self.assertEqual(reruns, [rid])
+                self.assertEqual([b["id"] for b in w.ado.runs(978)], [rid])
+                subjects = d.new_subjects()
+                if other:
+                    self.assertEqual(st["phase"], "RELEASE_HOLD")
+                    self.assertEqual(w.control_state()["stopped"]["reason"],
+                                     f"Release (978) run {rid} ({tag}) was queued outside the train")
+                    self.assertEqual(subjects, [f"{PREFIX}] STOPPED: release train stopped by auto-pause"])
+                else:
+                    self.assertEqual((st["phase"], st["release"]["runId"]), ("RELEASE", rid))
+                    self.assertIn(f"adopted Release (978) run {rid}", history(st))
+                    self.assertNotIn("stopped", w.control_state())
+                    self.assertIn(f"{PREFIX} v7.7.0] APPROVAL NEEDED: Release (978) Deploy_to_Prod_Clusters", subjects)
+
     def test_rollout_runs_for_the_candidate_that_ended_badly_before_the_scan_found_them_are_only_noted(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
         d.images_published().prod_validated(at=(2027, 1, 12, 7, 0))

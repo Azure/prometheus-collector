@@ -35,7 +35,7 @@ A tick:
    - A run pinned to an open cycle's candidate is adopted once the cycle has reached the step that would queue it: 978 after dev validation, 1196 and 1205 after prod validation. Found earlier, it's held: the train pauses, and once it's resumed, the cycle follows the run from that step instead of queueing its own, unless the run was cancelled or failed by then. A run that had already failed or been cancelled when the train found it is only noted, at any step, so the cycle doesn't follow it. `/release retarget` is refused while a held run is in progress, and once the release pipeline runs for the candidate.
    - Any other 978 run pauses the train, unless it already failed or was cancelled. That includes a run pinned to the candidate of a cycle that's closed (done, skipped, superseded or missed), and a run queued before the train went live, if it's still in progress.
    - Other 1196 and 1205 runs are only noted.
-   - A run the train only noted because it had failed or been cancelled (including a held run cancelled before its cycle followed it) is classified again if a stage of it is rerun: a 978 run then pauses the train, and a run pinned to an open cycle's candidate is held or adopted.
+   - A run the train only noted because it had failed or been cancelled (including a held run cancelled before its cycle followed it) is classified again if a stage of it is rerun: a 978 run then pauses the train, and a run pinned to an open cycle's candidate is held or adopted. The scan reads the runs in progress last and classifies a run that's in both lists as that list shows it, so a stage rerun that starts between the two reads is classified on that tick.
    - If the scan doesn't finish (a run list can't be read in full, a run's pinned build can't be read, or an adoption fails), no 978, 1196 or 1205 run is queued on that tick.
 4. Applies `/release` comment commands.
 5. Evaluates the stop state.
@@ -450,6 +450,7 @@ The suites cover the calendar (DST and the 2027 holiday collisions), gating, mer
 - `/release restart` before the cutoff runs the ME/mdsd/MA upgrade step again if its skill request expired while the cycle was closed.
 - 979 `partiallySucceeded` counts as passed.
 - If a tick dies between queueing a run and saving state, the next tick can queue a duplicate.
+- The run scan (step 3 of a tick) reads the run lists once per tick, so a run queued outside the train, or a stage rerun of a run it noted, that starts after those reads is classified on the next tick. A cycle can queue its own 978, 1196 or 1205 run in between. It then keeps following its own run: another run for its candidate is noted on the tracking issue and its approvals are emailed too, a 1196 or 1205 run for another build is noted, and a 978 run for another build pauses the train. Each run needs its approvals before it deploys, so cancel the one that isn't wanted instead of approving it.
 - A release-notes PR still open at `DONE` is left for humans.
 - Going live mid-cycle needs `--force-step PREP`.
 - A cycle that starts right after a release can be `SKIPPED` as a no-op. `/release restart` releases it anyway, with release notes that list only the image tags.
