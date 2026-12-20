@@ -1,0 +1,42 @@
+{
+  "_note": "Real PR Azure/prometheus-collector#706 (MERGED when fetched 2026-12-11) in the REST shape the train reads: the pull, its changed files (null when not listed in full) and GitHub.pr_status. Body scrubbed. Human logins replaced with octocat.",
+  "pull": {
+    "number": 706,
+    "title": "Upgrade collector, targetallocator and prometheus operator to latest versions (0.90, 0.90 and 0.69.1)",
+    "body": "1. Upgrade all the components to latest version\n2. Updated trivyignore for CVEs \n3. Removed memoryleak.yaml sample file as the image in this file is being flagged for secure supply chain\n4. Updated golang to 1.20 for otelcollector, config-reader and promconfigvalidator and 1.21 for targetallocator\n5. Add --reload-config flag to targetallocator to enable hot reload (will be deprecated in the next release)\n",
+    "html_url": "https://github.com/Azure/prometheus-collector/pull/706",
+    "state": "open",
+    "draft": false,
+    "created_at": "2024-01-04T01:27:58Z",
+    "user": {
+      "login": "octocat",
+      "type": "User"
+    },
+    "head": {
+      "ref": "octocat/ta-wrapperandupgrade",
+      "sha": "041e8f0f39ce00bc3eace5b5d5d62cd613967f3f"
+    },
+    "base": {
+      "ref": "main"
+    },
+    "labels": [
+      {
+        "name": "size/XXL"
+      }
+    ],
+    "assignees": []
+  },
+  "files": null,
+  "status": {
+    "number": 706,
+    "state": "open",
+    "merged": false,
+    "draft": false,
+    "base": "main",
+    "headSha": "041e8f0f39ce00bc3eace5b5d5d62cd613967f3f",
+    "mergeableState": "unknown",
+    "mergeable": null,
+    "review": "APPROVED",
+    "checks": null
+  }
+}

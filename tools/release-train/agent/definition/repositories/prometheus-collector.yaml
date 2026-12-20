@@ -1,0 +1,6 @@
+name: prometheus-collector
+type: GitHub
+url: https://github.com/Azure/prometheus-collector
+branch: main
+description: Release train engine (tools/release-train) and release skills (.github/skills).
+autoRegisterSkills: true
