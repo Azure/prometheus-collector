@@ -528,14 +528,14 @@ in (the agent never runs `gh`):
 ```bash
 gh label create release-train --repo Azure/prometheus-collector --color 1D76DB --description "Release-train tracking and control issues" --force
 gh label create release-gating --repo Azure/prometheus-collector --color D93F0B --description "Must be merged, closed or waived before the release-train cutoff" --force
-gh label create release-train-stopped --repo Azure/prometheus-collector --color B60205 --description "Stops the release train while present; remove it to resume" --force
+gh label create release-train-stopped --repo Azure/prometheus-collector --color B60205 --description "Stops the release train while on one of its issues; remove it to resume" --force
 ```
 
 | Label | Color | Meaning |
 |---|---|---|
 | `release-train` | `#1D76DB` | Marks the control issue and the tracking issue of each cycle |
 | `release-gating` | `#D93F0B` | A PR that must be merged, closed or waived (label removed) before the cutoff |
-| `release-train-stopped` | `#B60205` | The train is stopped while it's present; removing it resumes the train |
+| `release-train-stopped` | `#B60205` | The train is stopped while it's on the control issue or an open tracking issue; removing it resumes the train |
 
 The engine creates any missing label, with the same color and description, and the open issue
 **Release train control**, labelled `release-train`, on its first live tick.

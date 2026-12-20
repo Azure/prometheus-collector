@@ -156,12 +156,14 @@ class GitHub:
         return int(status), data, {str(k).lower(): v for k, v in (headers or {}).items()}
 
     # --- issues -------------------------------------------------------------
-    def list_issues(self, labels: str, state: str = "open", max_pages: int = 5, since: str | None = None) -> list:
-        """Issues (not PRs) carrying all the comma-separated labels, newest first; `since` filters on updated_at."""
+    def list_issues(self, labels: str, state: str = "open", max_pages: int = 5, since: str | None = None,
+                    complete: bool = False) -> list:
+        """Issues (not PRs) carrying all the comma-separated labels, newest first; `since` filters on updated_at.
+        With `complete`, a listing that doesn't end within `max_pages` raises IncompleteListing (see paginate)."""
         params = {"labels": labels, "state": state, "sort": "created", "direction": "desc"}
         if since:
             params["since"] = since
-        items = self.paginate(self.rp("/issues"), params, max_pages=max_pages)
+        items = self.paginate(self.rp("/issues"), params, max_pages=max_pages, complete=complete)
         return [i for i in items if "pull_request" not in i]
 
     def get_issue(self, number: int) -> dict:

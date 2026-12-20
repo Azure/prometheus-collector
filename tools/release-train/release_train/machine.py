@@ -63,7 +63,7 @@ _TERMINAL = state_mod.TERMINAL
 LABEL_INFO = {
     "gating": ("d93f0b", "Must be merged, closed or waived before the release-train cutoff"),
     "train": ("1d76db", "Release-train tracking and control issues"),
-    "stopped": ("b60205", "Stops the release train while present; remove it to resume"),
+    "stopped": ("b60205", "Stops the release train while on one of its issues; remove it to resume"),
 }
 FOREIGN_TEXT = {
     "noted": "not tracked by the train",
@@ -367,14 +367,18 @@ class Train:
         login = (login or "").lower()
         return login.endswith("[bot]") or login in self.bots or login.replace("[bot]", "") in self.bots
 
-    def _train_issue(self, issue: dict) -> bool:
-        """True when the train opened the issue (as agent.githubActor). Only those issues hold its state and take its
-        commands: the `release-train` label alone (triage access) never gives control of the train."""
-        login = ((issue.get("user") or {}).get("login") or "").lower()
-        if login == self.actor:
+    def _opened_by_train(self, issue: dict) -> bool:
+        return ((issue.get("user") or {}).get("login") or "").lower() == self.actor
+
+    def _train_issue(self, issue: dict, what: str = "a release-train state block") -> bool:
+        """True when the train opened the issue (as agent.githubActor). Only those issues hold its state, take its
+        commands and stop it with the stop label: the `release-train` label alone (triage access) never gives control
+        of the train. For any other issue, logs that its `what` is ignored."""
+        if self._opened_by_train(issue):
             return True
-        self.log(f"WARN: #{issue['number']} has a release-train state block, but the train didn't open it "
-                 f"(@{login or 'unknown'} did); ignored")
+        login = ((issue.get("user") or {}).get("login") or "").lower()
+        self.log(f"WARN: #{issue['number']} has {what}, but the train didn't open it (@{login or 'unknown'} did); "
+                 "ignored")
         return False
 
     def load(self) -> list:
@@ -506,13 +510,30 @@ class Train:
                                  footer_links=[link for link in footer if link], post=self.post, token_fn=self.token_fn)
 
     # --- stop and resume ----------------------------------------------------------------
+    def _stop_label_hits(self, warn: bool = False) -> list:
+        """The open issues the train opened that carry both its label and the stop label, newest first. The stop label
+        on any other issue, even one labelled `release-train`, is ignored (logged with `warn`). Raises
+        IncompleteListing when a full page of issues carries both labels: one of the train's own could be beyond it."""
+        stop_label = self.labels["stopped"]
+        try:
+            hits = self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1,
+                                       complete=True)
+        except IncompleteListing as exc:
+            raise IncompleteListing(
+                f"{len(exc.items)} or more open issues carry both the `{self.labels['train']}` and the `{stop_label}` "
+                f"label, and the train reads only the newest {len(exc.items)}, so it could miss one of its own; "
+                "remove the stop label from the issues it didn't open", exc.items) from exc
+        if warn:
+            return [h for h in hits if self._train_issue(h, f"the `{stop_label}` label")]
+        return [h for h in hits if self._opened_by_train(h)]
+
     def _labelled_issues(self) -> list:
-        """Open release-train issues carrying the stop label, each re-read to confirm (cached for the tick)."""
+        """The train's open issues carrying the stop label, each re-read to confirm (cached for the tick). The label on
+        an issue the train didn't open is ignored, and nothing is written to that issue."""
         if self._labelled is not None:
             return self._labelled
         stop_label = self.labels["stopped"]
-        found = {int(i["number"]): i for i in
-                 self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1)}
+        found = {int(i["number"]): i for i in self._stop_label_hits(warn=True)}
         ci = self.control_issue
         if ci and stop_label in _label_names(ci):
             found.setdefault(int(ci["number"]), ci)
@@ -582,7 +603,7 @@ class Train:
         if label_on is None:
             try:
                 label_on = bool(self._normalize_labels(self._labelled_issues()))
-            except HttpError as exc:
+            except (HttpError, IncompleteListing) as exc:
                 self._error("stop label check", exc)
         was = bool(self.gstate.get("stopped"))
         # An unreadable label never resumes the train.
@@ -894,13 +915,14 @@ class Train:
 
     def _stop_check(self) -> str | None:
         """Guard hook run before mutations (throttled): the reason the train must stop right now, else None.
-        It reads the comments the way process_commands does: an old comment edited into a command isn't one (see
-        _oldest_command), while a pending command counts whatever its age.
-        Raises StopUnknown when the stop label or commands can't be read, or only in part (a comment listing that
-        didn't end, or a pending command whose comment can't be read): an unreadable stop never permits a write."""
+        The stop label counts only on the train's own issues, as in _labelled_issues. It reads the comments the way
+        process_commands does: an old comment edited into a command isn't one (see _oldest_command), while a pending
+        command counts whatever its age.
+        Raises StopUnknown when the stop label or commands can't be read, or only in part (a label or comment listing
+        that didn't end, or a pending command whose comment can't be read): an unreadable stop never permits a write."""
         try:
             stop_label = self.labels["stopped"]
-            hits = self.gh.list_issues(f"{self.labels['train']},{stop_label}", state="open", max_pages=1)
+            hits = self._stop_label_hits()
             if self._label_override is False:
                 # `/release resume` removed the label this tick and the listing can lag: trust only a fresh read.
                 hits = [h for h in hits if self._still_labelled(int(h["number"]), stop_label)]
@@ -1018,15 +1040,15 @@ class Train:
         An edit brings a comment back into the listing, but a comment posted more than a week before the comment
         cursor isn't a command, even once edited into one: it's ignored here and by the guard's stop check alike.
 
-        A command that can't be handled yet (its author's permission or the stop state can't be read, or an API call
-        fails) stays unprocessed: its comment ID is kept in `pendingCommands`, and later ticks read the comment again by
-        ID and retry it, while the comment cursor moves on past it. The guard's stop check reads the pending commands by
-        ID too: a pending `/release stop` that can't be authorized, or a pending comment that can't be read, blocks
-        every write. A stop is retried until it's handled; any other command is dropped with a reply once it's a day
-        old, and one whose comment was deleted, or edited so it no longer holds a command, is dropped quietly. A stop
-        or resume waits for an earlier pending one, or for a pending comment that can't be read, so they apply in
-        order. Beyond `limits.maxPendingCommands`, the newest commands that can't be handled aren't kept by ID: the
-        cursor stays behind them instead.
+        A command that can't be handled yet (its author's permission or the stop state can't be read, an API call fails,
+        or a listing it needs doesn't end) stays unprocessed: its comment ID is kept in `pendingCommands`, and later
+        ticks read the comment again by ID and retry it, while the comment cursor moves on past it. The guard's stop
+        check reads the pending commands by ID too: a pending `/release stop` that can't be authorized, or a pending
+        comment that can't be read, blocks every write. A stop is retried until it's handled; any other command is
+        dropped with a reply once it's a day old, and one whose comment was deleted, or edited so it no longer holds a
+        command, is dropped quietly. A stop or resume waits for an earlier pending one, or for a pending comment that
+        can't be read, so they apply in order. Beyond `limits.maxPendingCommands`, the newest commands that can't be
+        handled aren't kept by ID: the cursor stays behind them instead.
 
         When the comment listing doesn't end (more comments than one listing reads), the commands among the comments
         read are handled now and the cursor stops one second before the last of them, so later ticks read the rest.
@@ -1138,6 +1160,9 @@ class Train:
         except HttpError as exc:
             self._error(f"/release {cmd.name}", exc)
             return f"a GitHub or ADO call failed ({_http_what(exc)})"
+        except IncompleteListing as exc:
+            self._error(f"/release {cmd.name}", exc)
+            return "a GitHub listing it needs couldn't be read in full"
         self._mark_processed(cmd.comment_id, processed)
         return None
 

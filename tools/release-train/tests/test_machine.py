@@ -587,6 +587,102 @@ class StopResumeTest(unittest.TestCase):
         self.assertNotIn("stopped", w.control_state())
         self.assertIn(f"{PREFIX}] RESUMED: release train resumed by @bob", w.subjects())
 
+    def test_the_stop_label_on_an_issue_the_train_didnt_open_is_ignored(self):
+        # Triage access is enough to put both labels on any issue: only the train's own issues stop it, and the train
+        # writes nothing to the other one.
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        n, train_label = d.control_n(), w.cfg["labels"]["train"]
+        other = w.gh.add_issue("Release train question", labels=[train_label, STOP_LABEL], user="carol")
+        d.new_subjects()
+        d.at(2027, 1, 11, 6, 0)  # the 978 slot
+        self.assertEqual(d.tick().get("phase"), "RELEASE")
+        self.assertIsNotNone(w.ado.last(978), "the stop label on an issue the train didn't open stopped the train")
+        self.assertNotIn("stopped", w.control_state())
+        self.assertNotIn(STOP_LABEL, labels(w.gh.items[n]))
+        item = w.gh.items[other]
+        self.assertEqual((item["state"], labels(item), w.bot_comments(other)), ("open", {train_label, STOP_LABEL}, []))
+        self.assertEqual([s for s in d.new_subjects() if "STOPPED" in s], [])
+        self.assertIn(f"WARN: #{other} has the `{STOP_LABEL}` label, but the train didn't open it (@carol did); "
+                      "ignored", w.logs)
+
+    def stop_label_flood(self, d: Drive) -> list:
+        """100 issues carol opened, each labelled `release-train` and `release-train-stopped`: newer than the train's
+        own, they fill the one page of the stop label listing."""
+        train_label = d.w.cfg["labels"]["train"]
+        return [d.w.gh.add_issue(f"Question {i}", labels=[train_label, STOP_LABEL], user="carol") for i in range(100)]
+
+    def assert_untouched(self, w: World, issues: list, labelled: bool = True):
+        want = {w.cfg["labels"]["train"], STOP_LABEL} if labelled else {w.cfg["labels"]["train"]}
+        for n in issues:
+            self.assertEqual((w.gh.items[n]["state"], labels(w.gh.items[n]), w.bot_comments(n)), ("open", want, []))
+
+    def test_a_full_page_of_issues_with_the_stop_label_blocks_every_change(self):
+        """The train's own labelled issue could be beyond the one page the stop label listing reads: nothing changes,
+        and the train stops once the other issues lose the label."""
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        n, cycle_n = d.control_n(), int(w.cycle_issue(CY)["number"])
+        w.gh.human_label(cycle_n, STOP_LABEL, login="bob")
+        d.later(minutes=1)
+        others = self.stop_label_flood(d)
+        d.new_subjects()
+        d.at(2027, 1, 11, 6, 0)  # the 978 slot
+        for _ in range(2):
+            self.assertGreaterEqual(w.tick(), 1)
+            d.later(minutes=15)
+        self.assertIsNone(w.ado.last(978), "978 was queued while the stop label couldn't be read in full")
+        self.assertNotIn("stopped", w.control_state())
+        self.assertEqual((STOP_LABEL in labels(w.gh.items[n]), STOP_LABEL in labels(w.gh.items[cycle_n])),
+                         (False, True))
+        self.assert_untouched(w, others)
+        self.assertEqual(sorted(d.new_subjects()), [f"{PREFIX}] ERROR: conductor error in stop check",
+                                                    f"{PREFIX}] ERROR: conductor error in stop label check"])
+        self.assertTrue(any("100 or more open issues carry both the `release-train` and the `release-train-stopped` "
+                            "label" in line for line in w.logs))
+
+        for other in others:
+            w.gh.human_label(other, STOP_LABEL, login="carol", remove=True)
+        d.tick()
+        self.assertIsNone(w.ado.last(978))
+        self.assertEqual(w.control_state()["stopped"]["by"], "@bob")
+        self.assertEqual((STOP_LABEL in labels(w.gh.items[n]), STOP_LABEL in labels(w.gh.items[cycle_n])),
+                         (True, False))
+        self.assertEqual(d.new_subjects(), [f"{PREFIX}] STOPPED: release train stopped by @bob"])
+        self.assert_untouched(w, others, labelled=False)
+
+    def test_a_resume_waits_while_the_stop_label_cant_be_read_in_full(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        n = d.control_n()
+        w.gh.human_label(n, STOP_LABEL, login="bob")
+        d.later(minutes=15)
+        d.tick()
+        self.assertEqual(w.control_state()["stopped"]["by"], "@bob")
+        others = self.stop_label_flood(d)
+        d.later(minutes=1)
+        resume = d.comment("/release resume")
+        d.new_subjects()
+        d.later(minutes=15)
+        self.assertGreaterEqual(w.tick(), 1)
+        self.assertEqual(w.control_state()["stopped"]["by"], "@bob")
+        self.assertIn(STOP_LABEL, labels(w.gh.items[n]))
+        self.assertEqual(w.control_state().get("pendingCommands"), [resume["id"]])
+        self.assertEqual([c for c in w.bot_comments(n) if c.startswith("> /release resume")], [])
+        self.assertIn(f"`/release resume` (comment {resume['id']}) is retried on the next tick: a GitHub listing it "
+                      "needs couldn't be read in full", w.logs)
+        self.assert_untouched(w, others)
+
+        for other in others:
+            w.gh.human_label(other, STOP_LABEL, login="carol", remove=True)
+        d.later(minutes=15)
+        d.tick()
+        self.assertNotIn("stopped", w.control_state())
+        self.assertNotIn(STOP_LABEL, labels(w.gh.items[n]))
+        self.assertIsNone(w.control_state().get("pendingCommands"))
+        self.assertIn(f"{PREFIX}] RESUMED: release train resumed by @alice", d.new_subjects())
+        self.assert_untouched(w, others, labelled=False)
+
     def test_a_stop_while_a_branch_is_written_leaves_the_branch_as_it_was(self):
         """Every git write re-checks the stop: one that lands after the bump commit object is written still keeps the
         branch from being created, or moved when an earlier attempt left it behind. After the resume the PR opens once."""

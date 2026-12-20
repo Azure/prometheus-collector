@@ -158,7 +158,7 @@ Comment a command on one of the train's issues (the control issue or a tracking 
 
 Stop the train at any time, for example to ship an emergency release. Either of these works:
 - comment `/release stop <reason>` on the control issue or any open tracking issue
-- add the `release-train-stopped` label to any open release-train issue
+- add the `release-train-stopped` label to the control issue or any open tracking issue (the train ignores it on other issues, even ones labelled `release-train`)
 
 A stop halts everything the train does, including approval emails and reminders. One email lists the runs in flight, their pending approvals and the open bot PRs, and says how to cancel an EV2 rollout.
 
