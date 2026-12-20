@@ -537,6 +537,11 @@ class Run:
         lease = self.lease
         if crashed or train.halted or lease is None or not lease.held:
             return
+        if getattr(train, "control_unsaved", False):
+            # The watchdog emails once the heartbeat is 2 hours old: the error record that would email never got saved.
+            self.log("WARN: the control state wasn't saved, so no heartbeat is written")
+            self.doc["heartbeat"] = "skipped"
+            return
         try:
             lease.ensure()
         except Stopped:

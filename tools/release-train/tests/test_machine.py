@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import re
 import unittest
 from datetime import timedelta
 from unittest import mock
@@ -19,8 +20,8 @@ from release_train.guard import Guard
 from release_train.net import HttpError
 from release_train.safefly import SafeFly
 from release_train.tz import fmt_pt, iso, parse_iso
-from tests.fakes import (NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World, release_section,
-                         unified_patch)
+from tests.fakes import (ISSUE_BODY_LIMIT, NOTES_PATH, VERSION_PATH, FakeAdo, FakeSafeFlyApi, Timeline, World,
+                         release_section, unified_patch)
 from tests.test_core import FakeClock, load_cfg, utc
 from tests.test_memdsd import CURRENT, pin_files
 
@@ -355,6 +356,166 @@ class ControlIssueTest(unittest.TestCase):
             self.assertIn(f"WARN: #{n} has a release-train state block, but the train didn't open it (@mallory did); "
                           "ignored", w.logs)
         self.assertEqual(w.emails, [])
+
+
+def runs_outside_the_train(test: unittest.TestCase, pipelines: tuple, noted: int, new: int,
+                           result: str = "succeeded") -> tuple:
+    """A train live for a month, on the Monday before its first cycle (so no cycle is open). Its control state holds
+    `noted` records of runs queued outside the train over the last 20 days, as the scan writes them, and `new` more
+    such runs were queued in the last day. Every run completed with `result` and is pinned to an older release's
+    build. Returns (world, the noted runs' keys, the new runs' keys); the next tick is due."""
+    w = World(utc(2027, 1, 4, 18, 0))
+    test.assertEqual(w.tick(), 0)
+    st = w.control_state()
+    st["since"] = iso(w.now - timedelta(days=30))  # the scan reads back its whole 21-day window
+    old = w.ado.add_build(440, number=OLD_TAG, status="completed", queued=w.now - timedelta(days=25))
+
+    def add(i: int, queued) -> tuple:
+        pid = pipelines[i % len(pipelines)]
+        b = w.ado.add_build(pid, status="completed", result=result, queued=queued, pin=old["id"])
+        return f"{pid}:{b['id']}", b
+
+    foreign, noted_keys = st.setdefault("foreign", {}), []
+    for i in range(noted):
+        key, b = add(i, w.now - timedelta(days=20) + timedelta(minutes=72 * i))
+        foreign[key] = {"action": "noted", "version": "7.6.0", "tag": OLD_TAG,
+                        "at": iso(parse_iso(b["queueTime"]) + timedelta(minutes=10)), "queuedAt": b["queueTime"],
+                        "pipelineId": b["definition"]["id"], "runId": b["id"], "pinned": old["id"]}
+        if result != "succeeded":
+            foreign[key]["endedBadly"] = True
+        noted_keys.append(key)
+    body = state_mod.render(state_mod.control_markdown(st), st, max_chars=10 ** 7)
+    test.assertLessEqual(len(body), w.cfg["limits"]["issueBodyMaxChars"])
+    w.control_issue()["body"] = body
+    w.advance(hours=1)
+    new_keys = [add(i, w.now - timedelta(hours=20) + timedelta(minutes=20 * i))[0] for i in range(new)]
+    return w, noted_keys, new_keys
+
+
+class ControlStateSizeTest(unittest.TestCase):
+    """GitHub rejects an issue body over its limit, and then nothing the tick recorded is saved. The control state
+    grows with every run queued outside the train, so a save first cuts it to machine.CONTROL_FILL of the limit."""
+
+    def test_a_control_state_over_the_limit_drops_the_oldest_run_records(self):
+        w, noted, new = runs_outside_the_train(self, (1196, 1205), 300, 60)
+        limit = w.cfg["limits"]["issueBodyMaxChars"]
+        seeded = w.control_state()["foreign"]
+        mark = len(w.logs)
+        self.assertEqual(w.tick(), 1)
+        logs = w.logs[mark:]
+        self.assertEqual(len([line for line in logs if "queued outside the train: noted" in line]), len(new))
+        body = w.control_issue()["body"]
+        self.assertLessEqual(len(body), limit)
+        self.assertAlmostEqual(len(body), int(limit * machine.CONTROL_FILL), delta=1000)
+        st = state_mod.extract(body)
+        self.assertEqual([k for k in new if k not in st["foreign"]], [])
+        dropped = [k for k in noted if k not in st["foreign"]]
+        kept = [k for k in noted if k in st["foreign"]]
+        self.assertTrue(dropped and kept)
+        self.assertLessEqual(max(seeded[k]["at"] for k in dropped), min(seeded[k]["at"] for k in kept))
+        self.assertEqual({k: st["activeRuns"].get(k) for k in dropped}, {k: {"at": seeded[k]["at"]} for k in dropped})
+        self.assertEqual(list(st["errors"].values()), [{"count": 1, "first": iso(w.now), "last": iso(w.now),
+                                                        "where": machine.SHED_WHERE, "class": "StateTooLarge"}])
+        (line,) = [line for line in logs if line.startswith(f"ERROR in {machine.SHED_WHERE}:")]
+        m = re.match(rf"ERROR in {machine.SHED_WHERE}: StateTooLarge: the control state needed (\d+) characters, "
+                     rf"over the {limit} allowed: dropped (\d+) run records\n", line)
+        self.assertIsNotNone(m, line)
+        self.assertGreater(int(m.group(1)), ISSUE_BODY_LIMIT, "GitHub would have rejected the whole state")
+        self.assertEqual(int(m.group(2)), len(dropped))
+        self.assertEqual(w.subjects("ERROR"), [], "a cut emails only when it recurs on the next tick")
+        # The dropped runs stay known: the next tick doesn't record them again, so it has nothing to save.
+        w.advance(minutes=15)
+        mark = len(w.logs)
+        self.assertEqual(w.tick(), 0)
+        self.assertEqual([line for line in w.logs[mark:] if "queued outside the train" in line], [])
+        self.assertEqual(w.control_issue()["body"], body)
+
+    def test_the_cut_goes_tier_by_tier_and_the_oldest_first(self):
+        w = World(utc(2027, 1, 4, 18, 0))
+        train, now, cand = w.train(), w.now, 4242
+
+        def ago(**delta) -> str:
+            return iso(now - timedelta(**delta))
+
+        def run(pid, rid, action, at, version="7.6.0", pinned=4100, queued=None, **extra) -> tuple:
+            rec = {"action": action, "version": version, "tag": OLD_TAG if version else None, "at": at,
+                   "queuedAt": queued or at, "pipelineId": pid, "runId": rid, "pinned": pinned, **extra}
+            return f"{pid}:{rid}", rec
+
+        own = machine._error_key(machine.SHED_WHERE, state_mod.StateTooLarge(""))
+        tier1 = dict([run(1196, 7001, "noted", ago(days=3)),
+                      run(1196, 7002, "held", ago(days=3, hours=1)),  # held and adopted for a closed cycle
+                      run(1205, 7003, "adopted", ago(days=3, hours=2)),
+                      run(978, 7004, "paused", ago(days=3, hours=3), version=None),
+                      run(978, 7005, "seen-while-stopped", ago(days=3, hours=4), version=None)])
+        failed_before = dict(run(978, 7010 + i, "noted", ago(days=24, hours=i), queued=ago(days=25, hours=i),
+                                 endedBadly=True) for i in range(5))
+        tier4 = dict(run((978, 978, 1196)[i % 3], 7100 + i, ("paused", "seen-while-stopped", "adopted")[i % 3],
+                         ago(hours=300 - i), pinned=(4100, 4100, cand)[i % 3]) for i in range(300))
+        protected = dict([run(1196, 7500, "held", ago(days=1), pinned=cand),
+                          run(978, 7501, "noted", ago(days=4), queued=ago(days=5), endedBadly=True)])
+        live = {"1196:7500": {"at": protected["1196:7500"]["at"]}}  # the held run is still in progress
+        tier5 = {f"1205:{7600 + i}": {"at": ago(days=2, minutes=i)} for i in range(50)}
+        emails = {f"candidate:done:{4000 + i}": {"count": 1, "lastSent": ago(hours=i + 1)} for i in range(5)}
+        errors = {hashlib.sha1(str(i).encode()).hexdigest()[:12]: {
+            "count": 1, "first": ago(hours=2), "last": ago(hours=2), "where": "list Release (978) runs",
+            "class": "HttpError"} for i in range(5)}
+        fixed = {"pendingCommands": [9001, 9002], "processedComments": list(range(8000, 8050)),
+                 "approvals": {"978:7500:Deploy_to_Prod_Clusters:env:1": {
+                     "pipeline": 978, "run": 7500, "since": ago(hours=5), "cycle": CY, "firstSentAt": ago(hours=5)}},
+                 "stopped": {"since": ago(days=1), "by": "a maintainer", "reason": "an emergency release"}}
+        train.gstate = json.loads(json.dumps(dict(
+            fixed, schemaVersion=1, control=True, since=ago(days=30), lastTickAt=ago(minutes=30),
+            foreign={**tier1, **failed_before, **tier4, **protected},
+            activeRuns={**{k: {"at": rec["at"]} for k, rec in failed_before.items()}, **tier5, **live},
+            emails={**emails, f"error:{own}": {"count": 1, "lastSent": ago(hours=1)}},
+            errors={**errors, own: {"count": 1, "first": ago(hours=1), "last": ago(hours=1),
+                                    "where": machine.SHED_WHERE, "class": "StateTooLarge"}})))
+        with mock.patch.object(machine.Train, "_open_candidates", return_value={cand}):
+            target = train._control_chars() // 2
+            dropped = train._shed_control(target)
+        g = train.gstate
+        self.assertLessEqual(train._control_chars(), target)
+        gone4 = [k for k in tier4 if k not in g["foreign"]]
+        kept4 = [k for k in tier4 if k in g["foreign"]]
+        self.assertTrue(gone4 and kept4)
+        self.assertLessEqual(max(tier4[k]["at"] for k in gone4), min(tier4[k]["at"] for k in kept4))
+        self.assertEqual(dropped, {"run records": len(tier1) + len(failed_before) + len(gone4),
+                                   "email records": len(emails), "error records": len(errors)})
+        self.assertEqual(list(dropped), ["run records", "email records", "error records"])
+        self.assertEqual(g["foreign"], {**{k: tier4[k] for k in kept4}, **protected})
+        self.assertEqual(g["activeRuns"], {**{k: {"at": rec["at"]} for k, rec in tier1.items()},
+                                           **{k: {"at": tier4[k]["at"]} for k in gone4}, **tier5, **live})
+        self.assertEqual((list(g["emails"]), list(g["errors"])), ([f"error:{own}"], [own]))
+        self.assertEqual({k: g[k] for k in fixed}, fixed)
+        # A cut that can't reach its target drops everything it may: what's left may never be dropped.
+        with mock.patch.object(machine.Train, "_open_candidates", return_value={cand}):
+            rest = train._shed_control(0)
+        self.assertEqual(list(rest.items()), [("run records", len(kept4)),
+                                              ("known-run entries", len(tier1) + len(tier4) + len(tier5))])
+        self.assertEqual((g["foreign"], g["activeRuns"]), (protected, live))
+        self.assertEqual((list(g["emails"]), list(g["errors"])), ([f"error:{own}"], [own]))
+        self.assertEqual({k: g[k] for k in fixed}, fixed)
+
+    def test_a_control_state_that_cant_be_cut_to_fit_isnt_saved(self):
+        # Failed release runs queued within the scan window stay: a rerun of a stage of one must still be classified.
+        w, _, _ = runs_outside_the_train(self, (978,), 280, 60, result="failed")
+        limit = w.cfg["limits"]["issueBodyMaxChars"]
+        issue = w.control_issue()
+        body = issue["body"]
+        mark = len(w.logs)
+        w.gh.calls.clear()
+        self.assertEqual(w.tick(), 2)
+        self.assertTrue(w.last_train.control_unsaved)
+        self.assertEqual(w.gh.called("PATCH", rf"/issues/{issue['number']}$"), [])
+        self.assertEqual(w.control_issue()["body"], body)
+        logs = w.logs[mark:]
+        self.assertEqual(len([line for line in logs if "queued outside the train: noted" in line]), 60)
+        self.assertTrue(any(re.match(rf"ERROR in {machine.SHED_WHERE}: StateTooLarge: the control state needed \d+ "
+                                     rf"characters, over the {limit} allowed: dropped nothing\n", line)
+                            for line in logs), logs)
+        self.assertTrue(any(line.startswith(f"ERROR in save: StateTooLarge: the state block alone needs ")
+                            for line in logs), logs)
 
 
 class StopResumeTest(unittest.TestCase):

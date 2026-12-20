@@ -34,7 +34,7 @@ from release_train.tz import iso, parse_iso
 from tests.fakes import OWNER, REPO, World
 from tests.test_agentwork import FAILED
 from tests.test_lease import BASE, OTHER, FakeClock, FakeRest
-from tests.test_machine import CY, START, Drive
+from tests.test_machine import CY, START, Drive, runs_outside_the_train
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 URL = "https://prod-00.westus2.logic.azure.com/workflows/abc/triggers/manual/paths/invoke?api-version=2016-10-01"
@@ -489,6 +489,19 @@ class LiveTickTest(unittest.TestCase):
         self.assertEqual((r.code, r.doc["status"], r.doc["heartbeat"], r.doc["lease"]["released"]),
                          (0, "ok", "failed", True))
         self.assertIn("WARN: can't write the heartbeat: HttpError", r.err)
+        self.assertIsNone(h.heartbeat())
+
+    def test_a_control_state_that_cant_be_saved_writes_no_heartbeat(self):
+        # The error records weren't saved, so the next tick can't tell the errors recur and email: the watchdog does,
+        # once the heartbeat is 2 hours old.
+        w, _, _ = runs_outside_the_train(self, (978,), 280, 60, result="failed")
+        h = Harness(self, world=w)
+        r = h.run("tick", "--json")
+        self.assertEqual((r.code, r.doc["status"], r.doc["heartbeat"], r.doc["lease"]["released"]),
+                         (1, "failed", "skipped", True))
+        self.assertIn({"where": "save control state", "class": "StateTooLarge"}, r.doc["errors"])
+        self.assertIn({"where": "save", "class": "StateTooLarge"}, r.doc["errors"])
+        self.assertIn("WARN: the control state wasn't saved, so no heartbeat is written", r.err)
         self.assertIsNone(h.heartbeat())
 
     def test_github_must_answer_as_an_authenticated_caller_with_write_access(self):

@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import re
 
+from .net import HttpError
 from .tz import fmt_date, fmt_pt, parse_iso
 
 # encode() escapes < and > and json.dumps writes one line, so a real block never spans markup or lines.
 _STATE_RE = re.compile(r"<!--\s*release-train-state\s+(\{[^<>\n]*\})\s*-->")
 _MARKER_RE = re.compile(r"<!--(?=\s*release-train-state)")
+_TRUNCATED = "\n\n_(truncated)_"
 
 PHASES = [
     "PREP", "PREGATE", "GATE", "BUMP_SKILL", "BUMP_PR", "CANDIDATE", "CONFIG_TESTS", "VALIDATE_DEV",
@@ -48,27 +50,51 @@ def encode(state: dict) -> str:
     return text.replace("<", "\\u003c").replace(">", "\\u003e")
 
 
+class StateTooLarge(HttpError):
+    """The state block alone is longer than an issue body may be. Raised instead of sending a body GitHub would
+    reject with HTTP 422, so the callers handle it like any failed issue write."""
+
+    def __init__(self, message: str):
+        Exception.__init__(self, message)
+        self.status = 422
+        self.url = ""
+        self.body = message
+        self.headers = {}
+
+
+def _build(text: str, state: dict) -> str:
+    return f"{text.rstrip()}\n\n<!-- release-train-state {encode(state)} -->\n"
+
+
+def body_chars(visible: str, state: dict) -> int:
+    """The length of render(visible, state) when nothing has to be cut."""
+    return len(_build(_MARKER_RE.sub("&lt;!--", visible), state))
+
+
 def render(visible: str, state: dict, max_chars: int = 65000) -> str:
+    """The issue body: the visible text, then the state as a hidden block. A body over `max_chars` first loses
+    the older half of state["history"] until it fits or the history is empty, then the end of the visible text.
+    If the state block still doesn't fit, raises StateTooLarge: bounding the rest of the state is the caller's job.
+    """
     # Visible text quotes PR titles and stop reasons; break any state marker in it so only the footer parses.
     visible = _MARKER_RE.sub("&lt;!--", visible)
-
-    def build(text, s):
-        return f"{text.rstrip()}\n\n<!-- release-train-state {encode(s)} -->\n"
-
-    body = build(visible, state)
+    body = _build(visible, state)
     if len(body) <= max_chars:
         return body
     trimmed = dict(state)
     if "history" in trimmed:
         history = list(trimmed.get("history") or [])
-        while history and len(build(visible, dict(trimmed, history=history))) > max_chars:
+        while history and len(_build(visible, dict(trimmed, history=history))) > max_chars:
             history = history[len(history) // 2:] if len(history) > 1 else []
         trimmed["history"] = history
-    body = build(visible, trimmed)
-    if len(body) > max_chars:
-        budget = max_chars - len(build("", trimmed)) - 50
-        body = build(visible[: max(0, budget)] + "\n\n_(truncated)_", trimmed)
-    return body
+    body = _build(visible, trimmed)
+    if len(body) <= max_chars:
+        return body
+    block = len(_build("", trimmed))
+    if block > max_chars:
+        raise StateTooLarge(f"the state block alone needs {block} characters; an issue body may have {max_chars}")
+    budget = max_chars - block - len(_TRUNCATED)
+    return _build(visible[:budget] + _TRUNCATED if budget >= 0 else "", trimmed)
 
 
 def _box(done: bool) -> str:

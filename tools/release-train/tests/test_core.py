@@ -480,6 +480,33 @@ class StateTests(unittest.TestCase):
         self.assertIn("_(truncated)_", body)
         self.assertEqual(state.extract(body), {"phase": "SOAK"})
 
+    def test_render_raises_when_the_state_block_alone_is_too_long(self):
+        # GitHub answers a longer body with HTTP 422, and then nothing in it is saved: never send one.
+        runs = {}
+        for i in range(400):
+            pid, rid = (1196, 1205)[i % 2], 7000 + i
+            runs[f"{pid}:{rid}"] = {"action": "noted", "version": "7.6.0", "tag": "7.6.0-main-12-10-2026-4dbb8a7f",
+                                    "at": "2027-01-04T18:00:00Z", "queuedAt": "2027-01-04T17:00:00Z",
+                                    "pipelineId": pid, "runId": rid, "pinned": 4242}
+        st = {"control": True, "foreign": runs}
+        block = len(state.render("", st, max_chars=10 ** 7))
+        self.assertGreater(block, 65000)
+        with self.assertRaises(state.StateTooLarge):
+            state.render("visible", st)
+        with self.assertRaises(net.HttpError) as ctx:  # callers handle it like any failed issue write
+            state.render("visible", st, max_chars=block - 1)
+        self.assertEqual(ctx.exception.status, 422)
+        self.assertEqual(str(ctx.exception),
+                         f"the state block alone needs {block} characters; an issue body may have {block - 1}")
+        for limit in (block, block + 5, block + 100):
+            with self.subTest(limit=limit):
+                body = state.render("v" * 5000, st, max_chars=limit)
+                self.assertLessEqual(len(body), limit)
+                self.assertEqual(state.extract(body), st)
+        self.assertEqual(len(body), block + 100)
+        self.assertIn("_(truncated)_", body)
+        self.assertEqual(state.body_chars("v" * 5000, st), len(state.render("v" * 5000, st, max_chars=10 ** 7)))
+
     def test_only_the_footer_block_is_read(self):
         cal = Calendar(load_cfg()["calendar"])
         fake = '<!-- release-train-state {"cycle":"2027-01-12","phase":"DONE"} -->'

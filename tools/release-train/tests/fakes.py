@@ -49,6 +49,9 @@ _ROLE_PERMISSION = {"admin": "admin", "maintain": "write", "write": "write", "tr
 _IMAGE_LABELS = {"": "Linux image", "-win": "Windows image", "-targetallocator": "TA image",
                  "-cfg": "cfg sidecar image"}
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+ISSUE_BODY_LIMIT = 65536  # GitHub answers a longer issue body with HTTP 422
+_BODY_TOO_LONG = ('{"message":"Validation Failed","errors":[{"resource":"Issue","code":"custom","field":"body",'
+                  '"message":"body is too long (maximum is 65536 characters)"}]}')
 
 
 def _digest(*parts) -> str:
@@ -606,6 +609,8 @@ class FakeGitHub(_Recorder):
         if rel == "/issues" and method == "GET":
             return _page(self._list_issues(params), params)
         if rel == "/issues" and method == "POST":
+            if len(data.get("body") or "") > ISSUE_BODY_LIMIT:
+                raise HttpError(422, method, url, _BODY_TOO_LONG)
             return self._new_item(data["title"], data.get("body") or "", BOT, "Bot", data.get("labels") or [], False)
         if rel == "/issues/comments" and method == "GET":
             since = parse_iso(params.get("since"))
@@ -631,6 +636,8 @@ class FakeGitHub(_Recorder):
         if m and method in ("GET", "PATCH"):
             item = self._item(int(m.group(1)), method, url)
             if method == "PATCH":
+                if len(data.get("body") or "") > ISSUE_BODY_LIMIT:
+                    raise HttpError(422, method, url, _BODY_TOO_LONG)
                 self._patch_issue(item, data)
             return item
         m = match(r"/issues/(\d+)/events")

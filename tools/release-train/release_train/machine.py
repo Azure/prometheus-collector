@@ -7,8 +7,9 @@ One `Train.tick()` per conductor `tick` (the agent's scheduled task, every 30 mi
 
 The control issue ("Release train control", label release-train) holds the train-wide state: the stop record,
 email dedup, approval waits, processed comments, commands waiting to be retried, runs queued outside the train and
-recurring errors. Each cycle's tracking issue holds that cycle's state (cycle.py). Both are public: no raw errors,
-secrets or ADO identities.
+recurring errors. When it outgrows the issue body, the records the train can do without go first (_shed_control).
+Each cycle's tracking issue holds that cycle's state (cycle.py). Both are public: no raw errors, secrets or ADO
+identities.
 """
 from __future__ import annotations
 
@@ -44,6 +45,10 @@ COMMAND_RETRY = timedelta(days=1)
 COMMAND_MAX_AGE = timedelta(days=7)  # comments posted this long before the comment cursor aren't commands, even edited
 CURSOR_SAVE_STEP = timedelta(hours=1)
 QUIET_SAVE = timedelta(hours=1)
+CONTROL_FILL = 0.9  # a control state over the body limit is cut to this share of it, so it doesn't refill at once
+SHED_WHERE = "save control state"
+SHED_LABELS = {"foreign": "run records", "emails": "email records", "errors": "error records",
+               "activeRuns": "known-run entries"}
 ERROR_RETENTION = timedelta(days=1)
 ERROR_RESET = timedelta(hours=1)
 VOLATILE = ("lastTickAt", "lastCommentAt")
@@ -87,6 +92,17 @@ def _too_old(comment: dict, oldest: datetime) -> bool:
 
 def _http_what(exc: HttpError) -> str:
     return f"HTTP {exc.status}" if exc.status else "a network error"
+
+
+def _error_key(where: str, exc: BaseException) -> str:
+    """An error's key in the errors records and its email's dedup key: an HTTP error by its status, any other by
+    its first line with the numbers masked."""
+    if isinstance(exc, HttpError):
+        sig = f"{where}|{type(exc).__name__}|HTTP {exc.status}"
+    else:
+        first_line = (str(exc).strip().splitlines() or [""])[0]
+        sig = f"{where}|{type(exc).__name__}|{re.sub(r'[0-9]+', 'N', first_line)[:200]}"
+    return hashlib.sha1(sig.encode("utf-8")).hexdigest()[:12]
 
 
 def _ended_badly(b: dict) -> bool:
@@ -186,6 +202,7 @@ class Train:
         self._error_keys: set = set()
         self._cache: dict = {}
         self._pending_read: dict = {}  # {comment id: comment, or None once deleted}: pending commands read this tick
+        self.control_unsaved = False  # save() began writing the control state and didn't finish: no heartbeat
 
     # --- services the cycles use --------------------------------------------------------
     def log(self, msg: str):
@@ -288,11 +305,7 @@ class Train:
         if entry not in self.errors:
             self.errors.append(entry)
         first_line = (str(exc).strip().splitlines() or [""])[0]
-        if isinstance(exc, HttpError):
-            sig = f"{where}|{type(exc).__name__}|HTTP {exc.status}"
-        else:
-            sig = f"{where}|{type(exc).__name__}|{re.sub(r'[0-9]+', 'N', first_line)[:200]}"
-        key = hashlib.sha1(sig.encode("utf-8")).hexdigest()[:12]
+        key = _error_key(where, exc)
         trace = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
         self.log(f"ERROR in {where}: {type(exc).__name__}: {exc}\n{trace}")
         if key in self._error_keys:
@@ -1247,8 +1260,7 @@ class Train:
         progress, even once its record is pruned or its cycle's issue is no longer loaded. `foreign_gaps` lists what
         couldn't be checked, including a list that didn't reach the start of the window: the cycles queue no release
         or rollout run on a tick whose scan has gaps or didn't finish."""
-        since = _ts(self.gstate.get("since")) or self.now
-        start = max(since, self.now - FOREIGN_WINDOW)
+        start = self._scan_start()
         min_time = iso(start)
         pipelines = self.cfg["ado"]["pipelines"]
         foreign = self.gstate.setdefault("foreign", {})
@@ -1699,7 +1711,7 @@ class Train:
         if self.notifier is not None:
             self.notifier.prune()
         # A held run stays known while its cycle may still follow it.
-        candidates = {_int((r.st.get("candidate") or {}).get("buildId")) for r in self.open_runners()} - {0}
+        candidates = self._open_candidates()
         for key, retention, attr in (("foreign", FOREIGN_RETENTION, "at"), ("activeRuns", FOREIGN_RETENTION, "at"),
                                      ("errors", ERROR_RETENTION, "last")):
             records = self.gstate.get(key) or {}
@@ -1712,9 +1724,108 @@ class Train:
                     (self.gstate.get("activeRuns") or {}).pop(k, None)
                 del records[k]
 
+    def _open_candidates(self) -> set:
+        """The build ids of the open cycles' release candidates."""
+        return {_int((r.st.get("candidate") or {}).get("buildId")) for r in self.open_runners()} - {0}
+
+    def _scan_start(self) -> datetime:
+        """Where scan_foreign's window opens: it reads every run queued since then, and every run in progress."""
+        return max(_ts(self.gstate.get("since")) or self.now, self.now - FOREIGN_WINDOW)
+
+    # --- control state size -------------------------------------------------------------
+    def _control_chars(self) -> int:
+        return state_mod.body_chars(state_mod.control_markdown(self.gstate), self.gstate)
+
+    def _fit_control(self):
+        """GitHub rejects an issue body over its limit, and then nothing this tick recorded is saved. A control state
+        over the limit is cut to CONTROL_FILL of it, so it doesn't fill up again at once, and the cut is reported as
+        an error: it emails when it happens on consecutive ticks. If what may not be dropped still doesn't fit,
+        render() raises StateTooLarge, nothing is saved and the conductor writes no heartbeat."""
+        limit = self._max_chars()
+        size = self._control_chars()
+        if size <= limit:
+            return
+        dropped = self._shed_control(int(limit * CONTROL_FILL))
+        what = ", ".join(f"{n} {label}" for label, n in dropped.items()) or "nothing"
+        self._error(SHED_WHERE, state_mod.StateTooLarge(
+            f"the control state needed {size} characters, over the {limit} allowed: dropped {what}"))
+
+    def _shed_control(self, target: int) -> dict:
+        """Drops control records until the body fits in `target` characters or nothing more may go, the oldest first
+        within each tier:
+          1. records of runs queued outside the train that the train no longer acts on: noted runs, held or adopted
+             runs of closed cycles, and paused or stopped-time runs of no known version (supersede can't use them).
+             Not the runs noted because they had been cancelled or had failed (tier 3). A dropped one is then
+             missing from the prep digest, which lists the last 14 days' runs
+          2. email dedup records (a repeated email can then go out early) and error records, except this cut's own
+          3. cancelled or failed runs queued before the scan window, with their activeRuns entries (as prune does)
+          4. the other run records, except held runs an open cycle may still follow and cancelled or failed runs the
+             scan would only record again
+          5. activeRuns entries of runs without a record (a rerun of a stage of such a run is then classified again,
+             and can pause the train)
+        A dropped run record leaves its run in activeRuns, so the scan doesn't classify it again, unless it was
+        cancelled or failed. Pending commands, processed comments, approvals and the stop state are never dropped.
+        Returns {what: count dropped}."""
+        candidates, start = self._open_candidates(), self._scan_start()
+        own = _error_key(SHED_WHERE, state_mod.StateTooLarge(""))
+        foreign = self.gstate.get("foreign") or {}
+
+        def tier(rec: dict):
+            action = rec.get("action")
+            if rec.get("endedBadly"):
+                return 3 if (_ts(rec.get("queuedAt")) or _EPOCH) < start else None
+            if action in ("held", "adopted") and _int(rec.get("pinned")) in candidates:
+                return 4 if action == "adopted" else None
+            if action in ("paused", "seen-while-stopped") and rec.get("version"):
+                return 4
+            return 1
+
+        tiers = (("foreign", "at", lambda k, rec: tier(rec) == 1),
+                 ("emails", "lastSent", lambda k, rec: k != f"error:{own}"),
+                 ("errors", "last", lambda k, rec: k != own),
+                 ("foreign", "at", lambda k, rec: tier(rec) == 3),
+                 ("foreign", "at", lambda k, rec: tier(rec) == 4),
+                 ("activeRuns", "at", lambda k, rec: k not in foreign))
+        dropped = {}
+        for key, attr, may_drop in tiers:
+            records = self.gstate.get(key)
+            if not isinstance(records, dict):
+                continue
+            # Newest first, so pop() takes the oldest.
+            order = sorted((k for k, rec in records.items() if may_drop(k, rec if isinstance(rec, dict) else {})),
+                           key=lambda k: (_ts((records[k] if isinstance(records[k], dict) else {}).get(attr))
+                                          or _EPOCH, k), reverse=True)
+            while order:
+                excess = self._control_chars() - target
+                if excess <= 0:
+                    return dropped
+                saved = 0
+                while order and saved < excess:
+                    saved += self._drop_control(key, order.pop())
+                    dropped[SHED_LABELS[key]] = dropped.get(SHED_LABELS[key], 0) + 1
+        return dropped
+
+    def _drop_control(self, key: str, k: str) -> int:
+        """Drops one control record; returns about how many characters that saves."""
+        rec = self.gstate[key].pop(k)
+        saved = len(state_mod.encode({k: rec}))
+        if key == "foreign":
+            rec = rec if isinstance(rec, dict) else {}
+            active = self.gstate.setdefault("activeRuns", {})
+            if rec.get("endedBadly"):
+                gone = active.pop(k, None)
+                if gone is not None:
+                    saved += len(state_mod.encode({k: gone}))
+            elif k not in active:
+                active[k] = {"at": rec.get("at") or iso(self.now)}
+                saved -= len(state_mod.encode({k: active[k]}))
+        return saved
+
     def save(self):
         """Write the control state. A tick that changed nothing writes at most hourly (heartbeat and cursor), or
-        whenever the comment cursor moves while it catches up with a listing that didn't end."""
+        whenever the comment cursor moves while it catches up with a listing that didn't end. A state over the issue
+        body limit is cut first (_fit_control). `control_unsaved` stays set when the write doesn't finish: the
+        conductor then writes no heartbeat, so a control state that can't be saved reaches the watchdog."""
         ci = self.control_issue
         if not ci or not ci.get("number"):
             return
@@ -1725,10 +1836,12 @@ class Train:
         if (self._stable() == self._snapshot and last_tick is not None and self.now - last_tick < QUIET_SAVE
                 and not cursor_moved):
             return
+        self.control_unsaved = True
         self.gstate["lastTickAt"] = iso(self.now)
         if self._comment_cursor:
             self.gstate["lastCommentAt"] = self._comment_cursor
         self._adopt_remote()
+        self._fit_control()
         body = state_mod.render(state_mod.control_markdown(self.gstate), self.gstate, self._max_chars())
         fields = {}
         if (ci.get("body") or "").replace("\r\n", "\n") != body:
@@ -1738,6 +1851,7 @@ class Train:
         if fields:
             self.gh.update_issue(int(ci["number"]), bypass=True, **fields)
             ci.update(fields)
+        self.control_unsaved = False
 
     def _step(self, name: str, fn) -> bool:
         """Run one tick step. False when the train was stopped during it (the remaining steps are skipped), and
