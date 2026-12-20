@@ -133,6 +133,7 @@ def normalize_pr_rest(pull: dict, files: list | None = None, status: dict | None
         "files": list(files) if files is not None else None,
         "headSha": (pull.get("head") or {}).get("sha"),
         "checks": status.get("checks") or None,
+        "mergeableState": status.get("mergeableState"),
     }
 
 
@@ -379,8 +380,22 @@ def classify_pr(pr: dict, gcfg: dict | None = None) -> dict:
     }
 
 
+_MERGE_STATE_NEEDS = {
+    None: "GitHub to finish checking whether it can merge (read again next tick)",
+    "unknown": "GitHub to finish checking whether it can merge (read again next tick)",
+    "blocked": "an approval main's rules count (GitHub reports it blocked: a code owner must approve, and not the "
+               "person who pushed last)",
+    "behind": "update the branch from main",
+}
+
+
 def pr_needs(pr: dict, gcfg: dict | None = None) -> list[str]:
-    """What a PR still needs before it can merge, in a stable order."""
+    """What a PR still needs before it can merge, in a stable order. `pr` is normalized with its pr_status.
+
+    It reports a PR ready ("merge" or "the train merges it") only when the conditions the train merges on all hold:
+    approved, checks green, and GitHub's mergeable_state `clean`. A head commit no check has reported on, or a
+    state other than clean, is listed as a need, so the checklist never promises a merge the train won't make.
+    """
     needs = []
     if pr.get("draft"):
         needs.append("mark ready for review")
@@ -394,6 +409,8 @@ def pr_needs(pr: dict, gcfg: dict | None = None) -> list[str]:
         needs.append("wait for checks")
     elif checks == "CHECKS_UNREAD":
         needs.append("merge by hand once checks pass (too many check runs for the train to read)")
+    elif checks != "SUCCESS":
+        needs.append("checks: none has reported on the head commit (start CI, or merge by hand)")
     review = pr.get("reviewDecision") or None
     if review == "CHANGES_REQUESTED":
         needs.append("address requested changes")
@@ -404,8 +421,12 @@ def pr_needs(pr: dict, gcfg: dict | None = None) -> list[str]:
     elif review != "APPROVED":
         needs.append("approval")
     if not needs:
-        needs.append("the train merges it (approved, checks green)" if pr.get("mergeByTrain")
-                     else "merge (approved, checks green)")
+        state = pr.get("mergeableState")
+        if state == "clean":
+            needs.append("the train merges it (approved, checks green)" if pr.get("mergeByTrain")
+                         else "merge (approved, checks green)")
+        else:
+            needs.append(_MERGE_STATE_NEEDS.get(state) or f"merge by hand (GitHub reports it `{state}`)")
     return needs
 
 

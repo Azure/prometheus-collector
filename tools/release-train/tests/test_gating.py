@@ -63,6 +63,7 @@ def make_pr(**overrides) -> dict:
         "files": ["README.md"],
         "headSha": "0" * 40,
         "checks": "SUCCESS",
+        "mergeableState": "clean",
     }
     pr.update(overrides)
     return pr
@@ -120,7 +121,8 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(
             set(pr),
             {"number", "title", "body", "url", "draft", "createdAt", "author", "authorIsBot", "headRef", "baseRef",
-             "labels", "assignees", "reviewDecision", "mergeable", "mergeByTrain", "files", "headSha", "checks"},
+             "labels", "assignees", "reviewDecision", "mergeable", "mergeByTrain", "files", "headSha", "checks",
+             "mergeableState"},
         )
         self.assertEqual(pr["number"], 1879)
         self.assertEqual(pr["url"], "https://github.com/Azure/prometheus-collector/pull/1879")
@@ -163,7 +165,9 @@ class NormalizeTests(unittest.TestCase):
         ]
         for status, expected in cases:
             with self.subTest(status=status):
-                self.assertEqual(normalize_pr_rest(pull, None, status)["mergeable"], expected)
+                pr = normalize_pr_rest(pull, None, status)
+                self.assertEqual(pr["mergeable"], expected)
+                self.assertEqual(pr["mergeableState"], (status or {}).get("mergeableState"))
 
     def test_login_normalization_and_null_fields(self):
         pull = {
@@ -506,10 +510,36 @@ class ParseDependabotTitleTests(unittest.TestCase):
 
 
 class PrNeedsTests(unittest.TestCase):
+    NO_CHECKS = "checks: none has reported on the head commit (start CI, or merge by hand)"
+    UNKNOWN = "GitHub to finish checking whether it can merge (read again next tick)"
+    BLOCKED = ("an approval main's rules count (GitHub reports it blocked: a code owner must approve, and not the "
+               "person who pushed last)")
+
     def test_ready_states(self):
         self.assertEqual(pr_needs(make_pr()), ["merge (approved, checks green)"])
         self.assertEqual(pr_needs(make_pr(mergeByTrain=True)), ["the train merges it (approved, checks green)"])
-        self.assertEqual(pr_needs(make_pr(checks=None)), ["merge (approved, checks green)"])
+
+    def test_a_head_no_check_reported_on_is_never_ready(self):
+        # GitHub calls such a PR clean when no check is required, but the train merges only on green checks.
+        for by_train in (False, True):
+            with self.subTest(mergeByTrain=by_train):
+                self.assertEqual(pr_needs(make_pr(checks=None, mergeByTrain=by_train)), [self.NO_CHECKS])
+        self.assertEqual(pr_needs(make_pr(checks=None, reviewDecision="REVIEW_REQUIRED")), [self.NO_CHECKS, "approval"])
+
+    def test_only_a_clean_merge_state_is_ready(self):
+        cases = [
+            ("blocked", self.BLOCKED),
+            ("unknown", self.UNKNOWN),
+            (None, self.UNKNOWN),
+            ("behind", "update the branch from main"),
+            ("unstable", "merge by hand (GitHub reports it `unstable`)"),
+        ]
+        for state, need in cases:
+            for by_train in (False, True):
+                with self.subTest(state=state, mergeByTrain=by_train):
+                    self.assertEqual(pr_needs(make_pr(mergeableState=state, mergeByTrain=by_train)), [need])
+        # A state another need already explains adds nothing: an unapproved PR is blocked too.
+        self.assertEqual(pr_needs(make_pr(mergeableState="blocked", reviewDecision="REVIEW_REQUIRED")), ["approval"])
 
     def test_everything_outstanding_in_stable_order(self):
         pr = make_pr(draft=True, mergeable="CONFLICTING", checks="FAILURE", reviewDecision="REVIEW_REQUIRED",
@@ -530,24 +560,29 @@ class PrNeedsTests(unittest.TestCase):
              ["merge by hand once approved (too many reviews for the train to read)"]),
             ({"checks": "CHECKS_UNREAD", "reviewDecision": "REVIEW_REQUIRED"},
              ["merge by hand once checks pass (too many check runs for the train to read)", "approval"]),
-            ({"mergeable": "UNKNOWN"}, ["merge (approved, checks green)"]),
+            ({"mergeable": "UNKNOWN", "mergeableState": "unknown"},
+             ["GitHub to finish checking whether it can merge (read again next tick)"]),
         ]
         for overrides, expected in cases:
             with self.subTest(**{k: str(v) for k, v in overrides.items()}):
                 self.assertEqual(pr_needs(make_pr(**overrides)), expected)
 
     def test_real_prs(self):
+        # 1841 and 1833 were fetched after they merged, when GitHub reports mergeable_state `unknown`.
         cases = {
             1766: ["resolve merge conflicts (comment `@dependabot rebase`)", "approval"],
             1657: ["resolve merge conflicts", "fix failing checks"],
             1879: ["fix failing checks", "approval"],
-            1841: ["merge (approved, checks green)"],
-            1833: ["merge (approved, checks green)"],
+            1841: [self.UNKNOWN],
+            1833: [self.UNKNOWN],
             1865: ["mark ready for review", "approval"],
+            706: [self.NO_CHECKS],
         }
         for n, expected in cases.items():
             with self.subTest(pr=n):
                 self.assertEqual(pr_needs(load_pr(n)), expected)
+        self.assertEqual(pr_needs(load_pr(1841, mergeableState="clean", mergeByTrain=True)),
+                         ["the train merges it (approved, checks green)"])
 
 
 class MergeEligibleTests(unittest.TestCase):

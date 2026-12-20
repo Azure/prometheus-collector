@@ -2231,6 +2231,33 @@ class MergeTest(unittest.TestCase):
         d.tick()
         self.assertTrue(w.gh.pulls[d.dep]["merged"])
 
+    def test_the_checklist_never_promises_a_merge_the_train_wont_make(self):
+        d = Drive(self).go_live().prep().cutoff()
+        w = d.w
+        w.gh.approve(d.dep)
+        head = w.gh.head_sha(d.dep)
+        del w.gh.checks[head]  # no check has reported on the head commit, which GitHub still calls clean
+        self.assertEqual(w.gh.merge_state(d.dep), "clean")
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual(w.gh.called("PUT", r"/merge$"), [])
+        self.assertEqual({p["number"]: p["needs"] for p in st["gating"]["prs"]},
+                         {d.dep: ["checks: none has reported on the head commit (start CI, or merge by hand)"]})
+        # Checks pass, but GitHub doesn't count the approval (for example, the approver isn't a code owner).
+        w.gh.checks[head] = "SUCCESS"
+        blocked, merge_state = {d.dep}, w.gh.merge_state
+        w.gh.merge_state = lambda n: "blocked" if n in blocked else merge_state(n)
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual(w.gh.called("PUT", r"/merge$"), [])
+        self.assertEqual({p["number"]: p["needs"] for p in st["gating"]["prs"]},
+                         {d.dep: ["an approval main's rules count (GitHub reports it blocked: a code owner must "
+                                  "approve, and not the person who pushed last)"]})
+        blocked.clear()
+        d.later(minutes=15)
+        d.tick()
+        self.assertTrue(w.gh.pulls[d.dep]["merged"])
+
     def test_a_merge_github_refuses_is_retried_on_the_next_tick(self):
         d = Drive(self).go_live().prep().cutoff().bump()
         w, n = d.w, d.bump_pr
