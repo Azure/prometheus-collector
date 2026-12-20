@@ -1219,7 +1219,8 @@ class Train:
         adopted once the cycle has reached the step that would queue it (cycle.ADOPT_FROM: 978 after dev validation,
         1196 and 1205 after prod validation). Found earlier, it's held: the train pauses (unless it's already
         stopped), and the cycle follows the run from that step unless it was cancelled or failed by then
-        (CycleRunner.follow_held). Any other release run pauses the train (unless it failed or the train is already
+        (CycleRunner.follow_held). One that had already been cancelled or had failed when the scan found it is only
+        noted, at any step. Any other release run pauses the train (unless it failed or the train is already
         stopped); other rollout runs are only noted. Each pipeline's runs since the scan window opened are read a page
         at a time, and so is every run still in progress, whenever it was queued: one queued before the train went
         live, or before the window, counts too. A run the train only noted because it had been cancelled or had failed
@@ -1312,7 +1313,8 @@ class Train:
                 known.add(key)
                 runner = by_candidate.get(pinned) if pinned else None
                 open_cycle = runner is not None and runner.phase not in _TERMINAL
-                if open_cycle and runner.adoptable(pid):
+                bad = _ended_badly(b)
+                if open_cycle and runner.adoptable(pid) and not bad:
                     try:
                         runner.adopt(pid, rid, b.get("queueTime"))
                     except HttpError as exc:
@@ -1328,12 +1330,22 @@ class Train:
                         self.log(f"WARN: [{runner.cyc.id}] can't save the adopted run yet: {exc}")
                     continue
                 ended_badly = False
-                if open_cycle and not _ended_badly(b):
+                if open_cycle and not bad:
                     action = "held"
                     self._hold(runner, label, pid, rid, tag, b, key, rerun)
                 elif runner is not None or (pid == release_pid and b.get("status") == "completed"
                                             and b.get("result") not in _OK):
-                    action, ended_badly = "noted", _ended_badly(b)  # classified again if a stage of it is rerun
+                    action, ended_badly = "noted", bad  # classified again if a stage of it is rerun
+                    if open_cycle:
+                        how = ("was being cancelled" if b.get("status") == "cancelling"
+                               else f"had already finished with result {b.get('result')}")
+                        runner.event(f"noted {label} run {rid} ({tag or 'unknown build'}), queued outside the train "
+                                     f"for the release candidate: it {how}, so the cycle doesn't follow it unless a "
+                                     "stage of it is rerun")
+                        try:
+                            self.checkpoint(runner)
+                        except HttpError as exc:
+                            self.log(f"WARN: [{runner.cyc.id}] can't save the noted run yet: {exc}")
                 elif pid != release_pid:
                     action = "noted"
                     newest = self.open_runners()[-1:]

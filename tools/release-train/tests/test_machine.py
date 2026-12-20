@@ -950,6 +950,85 @@ class ForeignRunTest(unittest.TestCase):
         d.tick()
         self.assertEqual([b["id"] for b in w.ado.runs(978)], [run["id"]])
 
+    def test_a_release_run_for_the_candidate_that_failed_before_the_scan_found_it_is_only_noted(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        d.new_subjects()
+        d.later(hours=8)
+        rid = w.ado.add_build(978, pin=d.cand["id"], requested_for="Pat Doe")["id"]
+        w.ado.complete(rid, result="failed")
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual((st["phase"], (st.get("release") or {}).get("runId")), ("RELEASE_HOLD", None))
+        rec = w.control_state()["foreign"][f"978:{rid}"]
+        self.assertEqual((rec["action"], rec.get("endedBadly"), rec["pinned"]), ("noted", True, d.cand["id"]))
+        self.assertIn(f"noted Release (978) run {rid} ({d.tag}), queued outside the train for the release candidate: "
+                      "it had already finished with result failed, so the cycle doesn't follow it unless a stage of "
+                      "it is rerun", history(st))
+        self.assertNotIn("stopped", w.control_state())
+        self.assertEqual(d.new_subjects(), [])
+        d.at(2027, 1, 11, 6, 0)
+        self.assertEqual(d.tick()["phase"], "RELEASE")
+        own = w.ado.last(978)["id"]
+        self.assertEqual([b["id"] for b in w.ado.runs(978)], [rid, own])
+        self.assertEqual((d.st()["release"]["runId"], pinned_to(w, own)), (own, d.cand["id"]))
+
+    def test_a_noted_release_run_for_the_candidate_is_followed_once_a_stage_of_it_is_rerun(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
+        w = d.w
+        d.later(hours=8)
+        rid = w.ado.add_build(978, pin=d.cand["id"])["id"]
+        key = f"978:{rid}"
+        w.ado.complete(rid, result="canceled")
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "RELEASE_HOLD")
+        w.ado.start(rid)  # a maintainer reruns its stages before the cycle queues its own release run
+        w.ado.builds[rid].update(result=None, finishTime=None)
+        d.approval_timeline(rid)
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual((st["phase"], st["release"]["runId"]), ("RELEASE", rid))
+        self.assertNotIn("stopped", w.control_state())
+        rec = w.control_state()["foreign"][key]
+        self.assertEqual((rec["action"], "endedBadly" in rec), ("adopted", False))
+        d.at(2027, 1, 11, 6, 0)
+        d.tick()
+        self.assertEqual([b["id"] for b in w.ado.runs(978)], [rid])
+
+    def test_rollout_runs_for_the_candidate_that_ended_badly_before_the_scan_found_them_are_only_noted(self):
+        d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate().release().prod_deployed()
+        d.images_published().prod_validated(at=(2027, 1, 12, 7, 0))
+        w = d.w
+        d.later(minutes=15)
+        self.assertEqual(d.tick()["phase"], "CANARY_HOLD")  # 07:30 UTC: 1196 is queued at 14:00 UTC
+        d.new_subjects()
+        aks_rid = w.ado.add_build(1196, pin=d.cand["id"], params=ROLLOUT_PARAMS, status="completed",
+                                  result="failed")["id"]
+        arc_rid = w.ado.add_build(1205, pin=d.cand["id"], status="cancelling")["id"]
+        d.later(minutes=15)
+        st = d.tick()
+        self.assertEqual((st["phase"], (st.get("aks") or {}).get("runId"), (st.get("arc") or {}).get("runId")),
+                         ("CANARY_HOLD", None, None))
+        foreign = w.control_state()["foreign"]
+        self.assertEqual([(foreign[k]["action"], foreign[k].get("endedBadly")) for k in
+                          (f"1196:{aks_rid}", f"1205:{arc_rid}")], [("noted", True)] * 2)
+        events = history(st)
+        self.assertIn(f"noted AKS extension rollout (1196) run {aks_rid} ({d.tag}), queued outside the train for the "
+                      "release candidate: it had already finished with result failed, so the cycle doesn't follow it "
+                      "unless a stage of it is rerun", events)
+        self.assertIn(f"noted Arc extension rollout (1205) run {arc_rid} ({d.tag}), queued outside the train for the "
+                      "release candidate: it was being cancelled, so the cycle doesn't follow it unless a stage of it "
+                      "is rerun", events)
+        self.assertEqual(d.new_subjects(), [])
+        d.at(2027, 1, 12, 14, 0)
+        self.assertEqual(d.tick()["phase"], "ROLLOUT_AKS")
+        d.aks = w.ado.last(1196)
+        self.assertEqual([b["id"] for b in w.ado.runs(1196)], [aks_rid, d.aks["id"]])
+        self.assertEqual(d.st()["aks"]["runId"], d.aks["id"])
+        d.aks_rollout()
+        self.assertEqual([b["id"] for b in w.ado.runs(1205)], [arc_rid, d.arc["id"]])
+        self.assertEqual(d.st()["arc"]["runId"], d.arc["id"])
+
     def test_no_release_is_queued_on_a_tick_whose_scan_could_not_list_the_release_runs(self):
         d = Drive(self).go_live().prep().cutoff().bump().merge_bump().candidate()
         w = d.w

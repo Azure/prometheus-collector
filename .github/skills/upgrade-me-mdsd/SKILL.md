@@ -221,7 +221,7 @@ chk inputs "$st" "${BAD:+${BAD# } }$(msgs "$WORK/inputs.txt")" "https://github.c
 echo "inputs: $st $BAD"; cat "$WORK/inputs.txt"
 ```
 
-**3. Linux packages and shared libraries (Phase 5).** For each Linux target and architecture, this downloads the old and new RPMs from PMC, checks their SHA-256 against the repository metadata, and extracts them. `mm dt` compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images, and adds a missing library's builder path to the component's `COPY --from=builder` line in both Dockerfiles. It finds what reaches the images by resolving each `COPY` source as BuildKit does in the builder stage, where rpm installs the package over the Azure Linux base's directory symlinks (`/lib`, `/lib64` and `/usr/lib64` lead to `/usr/lib`, and `/bin` and `/sbin` to `/usr/bin` and `/usr/sbin`): it follows every symlink on the source's path, matches a wildcard within one path component, and copies a directory's contents. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries it needs are checked and added the same way. Phase 5 explains each `dt.txt` result.
+**3. Linux packages and shared libraries (Phase 5).** For each Linux target and architecture, this downloads the old and new RPMs from PMC, checks their SHA-256 against the repository metadata, and extracts them. `mm dt` compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images, and adds a missing library's builder path to the component's `COPY --from=builder` line in each Dockerfile whose image lacks it. It checks each image on its own: only files that Dockerfile's `COPY` sources reach count as shipped to it, and a library counts as already there only if the old package's files in that image needed it, so a file or library only the other image has doesn't count. It finds what reaches the images by resolving each `COPY` source as BuildKit does in the builder stage, where rpm installs the package over the Azure Linux base's directory symlinks (`/lib`, `/lib64` and `/usr/lib64` lead to `/usr/lib`, and `/bin` and `/sbin` to `/usr/bin` and `/usr/sbin`): it follows every symlink on the source's path, matches a wildcard within one path component, and copies a directory's contents. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries it needs are checked and added the same way. Phase 5 explains each `dt.txt` result.
 
 ```bash
 source '<dir>/env.sh' && . "$RELEASE_TRAIN_WORK_DIR/rt.sh" && cd "$WT"
@@ -625,7 +625,7 @@ git diff --stat
 
 ## Phase 5: Check New Shared Libraries (DT_NEEDED)
 
-For each Linux target and architecture, download the old and new RPMs from PMC, check their SHA-256 against the repository metadata, and extract them. `mm dt` then compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images. It finds them by resolving each `COPY` source as BuildKit does in the builder stage, where rpm installs the package over the Azure Linux base's directory symlinks (`/lib`, `/lib64` and `/usr/lib64` lead to `/usr/lib`, and `/bin` and `/sbin` to `/usr/bin` and `/usr/sbin`; the distroless image has the same links): it follows every symlink on the source's path, matches a wildcard within one path component, and copies a directory's contents. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries and symbol versions it needs are checked and added the same way, until nothing new is needed:
+For each Linux target and architecture, download the old and new RPMs from PMC, check their SHA-256 against the repository metadata, and extract them. `mm dt` then compares the `DT_NEEDED` entries and versioned symbol needs of the ELF files that reach the final images. It checks each image on its own: only files that Dockerfile's `COPY` sources reach count as shipped to it, and a library counts as already there only if the old package's files in that image needed it, so a file or library only the other image has doesn't count. It finds them by resolving each `COPY` source as BuildKit does in the builder stage, where rpm installs the package over the Azure Linux base's directory symlinks (`/lib`, `/lib64` and `/usr/lib64` lead to `/usr/lib`, and `/bin` and `/sbin` to `/usr/bin` and `/usr/sbin`; the distroless image has the same links): it follows every symlink on the source's path, matches a wildcard within one path component, and copies a directory's contents. A symlink the package ships counts as that library only if the file it points to reaches the images too. Each new library the images get, whether just added or already copied, is parsed too, from the package or from its provider's RPM (downloaded from PMC to `$WORK/deps`, SHA-256 checked), and the libraries and symbol versions it needs are checked and added the same way, until nothing new is needed:
 
 ```bash
 . "$(git rev-parse --path-format=absolute --git-common-dir)/.rt-memdsd.sh" && cd "$WT"
@@ -652,7 +652,7 @@ How to read `dt.txt`:
 
 - `pass`: no new external library or symbol version, or each new one is already copied or comes from the distroless base. The base provides the dynamic loader, `libssl.so.3` and `libcrypto.so.3`; never copy those (copying OpenSSL would bypass the base image's FIPS setup).
 - The line of each new library the images get ends with what that library needs: `it needs no other library`, `the N libraries it needs are available` (from the base, the package or a `COPY` line), or `it also needs X, Y`. Each library in that last list then gets its own line, `(needed by <library>)`, and is added and checked the same way.
-- `warn` "added COPY": `mm dt` inserted the library's builder path into the final-stage `COPY --from=builder` line for that component in both Dockerfiles: the line with `libcpprest` for ME, and the line with `/usr/sbin/../lib/` for mdsd. `tdnf` installs the RPM's dependencies in the builder stage, so the file exists there. If the provider is `the package itself`, the added path is where the package ships that library; `COPY` follows a symlink it names, so the images get the file the link points to. Review the `git diff`, and keep the change.
+- `warn` "added COPY": `mm dt` inserted the library's builder path into the final-stage `COPY --from=builder` line for that component in each Dockerfile the line names, the ones whose image lacked it: the line with `libcpprest` for ME, and the line with `/usr/sbin/../lib/` for mdsd. `tdnf` installs the RPM's dependencies in the builder stage, so the file exists there. If the provider is `the package itself`, the added path is where the package ships that library; `COPY` follows a symlink it names, so the images get the file the link points to. Review the `git diff`, and keep the change.
 - `fail`: nothing in the Azure Linux 3.0 base repository provides the library or symbol version, or the marker line is missing. Don't upgrade that component (see Failure Handling).
 - `skipped` "could not parse": `mm dt` couldn't read that ELF file, so its libraries and symbol versions weren't checked and `dt-needed` is `skipped`. Check the file with `readelf -d`, then run this phase again.
 - `skipped` "couldn't inspect": `mm dt` couldn't find, download, extract or parse a new library the images get, or no Azure Linux 3.0 base package provides it, so the libraries it needs weren't checked and `dt-needed` is `skipped`. The reason is in parentheses. Provider RPMs and their extracted files are in `$WORK/deps`; check the library there with `readelf -d`, then run this phase again.
@@ -919,7 +919,7 @@ Phase 1, and step 2 of [Release-train worker mode](#release-train-worker-mode), 
   provides [--repo R] ARCH CAP...         newest package providing each capability: CAP NAME VER-REL URL SHA256, or CAP -
   rpmx RPM DEST                           extract an RPM payload (gzip, xz or zstd)
   elf FILE...                             JSON per file: DT_NEEDED, RUNPATH and versioned symbol requirements
-  dt COMPONENT ARCH OLD_ROOT|- NEW_ROOT DOCKERFILE...   new shared-library needs, also of the libraries it copies; adds missing COPY sources in place
+  dt COMPONENT ARCH OLD_ROOT|- NEW_ROOT DOCKERFILE...   new shared-library needs of each Dockerfile's image, also of the libraries it copies; adds missing COPY sources in place
   libs SIDE PKG ARCH DIR|ZIP              TSV of embedded library versions: SIDE PKG ARCH FILE LIB VERSION
   emb TSV OUT_MD                          embedded-library and CVE delta table; prints "pass|warn|skipped|fail<TAB>reasons"
   nuspec PKG | has PKG ENTRY... | fv OLD_PKG NEW_PKG   Windows package id/version, required entries, DLL/EXE FileVersion diff
@@ -1431,17 +1431,33 @@ def lib_path(root, lib):
 
 
 def cmd_dt(args):
+    if len(args) < 5:
+        die("usage: dt COMPONENT ARCH OLD_ROOT|- NEW_ROOT DOCKERFILE...")
     comp, arch, old_root, new_root, dockerfiles = args[0], args[1], args[2], args[3], args[4:]
     marker, srcdir = DT[comp]
-    srcs = copy_sources(dockerfiles)
-    new_libs, new_vers, errors, where, names = ext_needs(new_root, srcs)
-    old_libs, old_vers, _, _, _ = ext_needs(old_root, srcs) if old_root != "-" else ({}, {}, [], {}, set())
-    added = sorted(set(new_libs) - set(old_libs))
-    vneed = {v: new_vers[v][:2] for v in set(new_vers) - set(old_vers) if v.split("(")[0] not in where}
+    # Each image is checked against its own Dockerfile's COPY sources: a file only the other Dockerfile copies, or a
+    # library only the other image's files needed before, doesn't count for it.
+    new = {df: ext_needs(new_root, copy_sources([df])) for df in dockerfiles}
+    old = {df: ext_needs(old_root, copy_sources([df])) if old_root != "-" else ({}, {}, [], {}, set()) for df in dockerfiles}
+    ships = {df: new[df][4] for df in dockerfiles}  # file names the new package ships to each image
+    had = {df: old[df][0] for df in dockerfiles}  # what the old package's files in each image needed, so it had
+    where, errors, items, vneed = new[dockerfiles[0]][3], [], {}, {}
+    for df in dockerfiles:
+        libs, symvers, errs = new[df][:3]
+        errors += [e for e in errs if e not in errors]
+        for lib in sorted(set(libs) - set(had[df])):
+            dfs, by = items.setdefault(lib, ([], []))
+            dfs.append(df)
+            by += [rel for rel in libs[lib] if rel not in by]
+        for v in sorted(set(symvers) - set(old[df][1])):
+            if v.split("(")[0] not in where:
+                by = vneed.setdefault(v, [])
+                by += [rel for rel in symvers[v] if rel not in by]
+    added, vneed = sorted(items), {v: by[:2] for v, by in vneed.items()}
     out = [("skipped", f"{comp} {arch}: could not parse {e}, so its library needs weren't checked") for e in errors]
 
     def has(df, lib):  # the image has it without a new COPY source
-        return bool(FROM_BASE.match(lib)) or lib in names or lib in old_libs or covered(df, lib)
+        return bool(FROM_BASE.match(lib)) or lib in ships[df] or lib in had[df] or covered(df, lib)
 
     def lib_file(lib, p):
         path = in_root(new_root, where[lib]) if lib in where else lib_path(fetch_rpm(p, arch), lib)
@@ -1451,8 +1467,8 @@ def cmd_dt(args):
 
     # Round 1 takes the package's new libraries. Each new library that reaches an image is parsed, and the libraries
     # it needs that the image lacks make the next round. One provider lookup per round, for libraries and symbol versions.
-    items, seen, prov, looked = {lib: (dockerfiles, new_libs[lib][:3]) for lib in added}, set(), {}, set()
-    seen.update((lib, df) for lib in added for df in dockerfiles)
+    items, seen, prov, looked = {lib: (dfs, by[:3]) for lib, (dfs, by) in items.items()}, set(), {}, set()
+    seen.update((lib, df) for lib, (dfs, _) in items.items() for df in dfs)
     while items or set(vneed) - looked:
         missing = {lib: [df for df in dfs if not covered(df, lib)] for lib, (dfs, _) in items.items() if not FROM_BASE.match(lib)}
         caps = [c for c in [f"{lib}()(64bit)" for lib in missing if lib not in where] + sorted(vneed) if c not in looked]
@@ -1467,7 +1483,7 @@ def cmd_dt(args):
             if lib not in missing:
                 rows.append(("pass", f"{comp} {arch}: new {who} comes from the distroless base image", lib, None, []))
             elif not missing[lib]:
-                rows.append(("pass", f"{comp} {arch}: new {who} is already copied into the final image", lib, p, dfs))
+                rows.append(("pass", f"{comp} {arch}: new {who} is already copied by {', '.join(dfs)}", lib, p, dfs))
             else:
                 src = where.get(lib) or srcdir + lib
                 done = [df for df in missing[lib] if add_copy(df, marker, src)]
@@ -1492,7 +1508,7 @@ def cmd_dt(args):
                             nxt.setdefault(d, ([], []))[0].extend(dfs)
                             nxt[d][1].append(lib)
                     for v in info["verneed"]:
-                        if v.split("(")[0] not in where and v not in old_vers:
+                        if v.split("(")[0] not in where and any(v not in old[df][1] for df in present):
                             vneed.setdefault(v, [])
                             if lib not in vneed[v]:
                                 vneed[v].append(lib)
@@ -1511,7 +1527,8 @@ def cmd_dt(args):
         out.append(("fail", f"{comp} {arch}: new symbol version {v} (needed by {', '.join(vneed[v][:2])}) "
                             "is provided by NOTHING in azurelinux 3.0 base"))
     if not added and not vers and not errors:
-        out.append(("pass", f"{comp} {arch}: no new external DT_NEEDED or symbol versions ({len(new_libs)} external libraries)"))
+        out.append(("pass", f"{comp} {arch}: no new external DT_NEEDED or symbol versions "
+                            f"({len(set().union(*(new[df][0] for df in dockerfiles)))} external libraries)"))
     if old_root == "-":
         out.append(("warn", f"{comp} {arch}: no baseline package, so every external library was treated as new"))
     for level, msg in out:
