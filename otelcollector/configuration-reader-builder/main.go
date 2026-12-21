@@ -598,6 +598,7 @@ func main() {
 	}
 	httpsEnabled := true
 	configmapsettings.Configmapparser()
+	configmapsettings.WatchKSMScraperTokenIfPending("/opt/inotifyoutput.txt")
 	// test
 	if os.Getenv("AZMON_OPERATOR_HTTPS_ENABLED") == "true" {
 		caErr, serErr, cliErr, serverSecretErr, clientSecretErr := createTLSCertificatesAndSecret()

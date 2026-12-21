@@ -17,7 +17,6 @@ var (
 	opentelemetryMetricsEnvVarPath               = "/opt/microsoft/configmapparser/config_opentelemetry_metrics_env_var"
 	ksmConfigEnvVarPath                          = "/opt/microsoft/configmapparser/config_ksm_config_env_var"
 	ksmConfigFilePath                            = "/etc/config/settings/ksm-config"
-	ksmScraperTokenFilePath                      = "/etc/ama-metrics-ksm-scraper/token"
 	configMapKeepListMountPath                   = "/etc/config/settings/default-targets-metrics-keep-list"
 	configMapKeepListEnvVarPath                  = "/opt/microsoft/configmapparser/config_def_targets_metrics_keep_list_hash"
 	configMapScrapeIntervalMountPath             = "/etc/config/settings/default-targets-scrape-interval-settings"

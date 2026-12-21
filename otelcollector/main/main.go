@@ -89,6 +89,9 @@ func main() {
 		ccpconfigmapsettings.Configmapparserforccp()
 	} else {
 		configmapsettings.Configmapparser()
+		if osType == "linux" {
+			configmapsettings.WatchKSMScraperTokenIfPending("/opt/inotifyoutput.txt")
+		}
 	}
 
 	if ccpMetricsEnabled != "true" && osType == "linux" {

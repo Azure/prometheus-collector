@@ -3,6 +3,7 @@ package configmapsettings
 import (
 	"os"
 	"path/filepath"
+	"time"
 
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
@@ -80,7 +81,7 @@ var _ = ginkgo.Describe("kube-state-metrics auth_filter", func() {
 	})
 
 	ginkgo.Context("when updating the default kube-state-metrics job", func() {
-		var previousDir string
+		var previousDir, previousTokenPath, tokenPath string
 
 		ginkgo.BeforeEach(func() {
 			var err error
@@ -88,34 +89,79 @@ var _ = ginkgo.Describe("kube-state-metrics auth_filter", func() {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(os.Chdir(dir)).To(gomega.Succeed())
 			writeTempFile(dir, kubeStateDefaultFile, testKubeStateJob)
+			previousTokenPath = ksmScraperTokenFilePath
+			tokenPath = filepath.Join(dir, "ksm-scraper-token")
+			ksmScraperTokenFilePath = tokenPath
+			ksmScraperTokenPending = false
 		})
 
 		ginkgo.AfterEach(func() {
 			os.Unsetenv("AZMON_KSM_AUTH_FILTER_ENABLED")
+			ksmScraperTokenFilePath = previousTokenPath
+			ksmScraperTokenPending = false
 			gomega.Expect(os.Chdir(previousDir)).To(gomega.Succeed())
 		})
 
 		ginkgo.It("leaves the job unchanged when auth_filter is not enabled", func() {
 			os.Unsetenv("AZMON_KSM_AUTH_FILTER_ENABLED")
-			addKubeStateAuthIfEnabled()
+			gomega.Expect(addKubeStateAuthIfEnabled()).To(gomega.BeTrue())
 			data, err := os.ReadFile(kubeStateDefaultFile)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(string(data)).To(gomega.Equal(testKubeStateJob))
+			gomega.Expect(ksmScraperTokenPending).To(gomega.BeFalse())
 		})
 
 		ginkgo.It("leaves the job unchanged when auth_filter is false", func() {
 			os.Setenv("AZMON_KSM_AUTH_FILTER_ENABLED", "false")
-			addKubeStateAuthIfEnabled()
+			gomega.Expect(addKubeStateAuthIfEnabled()).To(gomega.BeTrue())
 			data, err := os.ReadFile(kubeStateDefaultFile)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(string(data)).To(gomega.Equal(testKubeStateJob))
+			gomega.Expect(ksmScraperTokenPending).To(gomega.BeFalse())
 		})
 
-		ginkgo.It("adds the service account token when auth_filter is enabled", func() {
+		ginkgo.It("adds the scraper token when auth_filter is enabled and the token is mounted", func() {
 			os.Setenv("AZMON_KSM_AUTH_FILTER_ENABLED", "true")
-			addKubeStateAuthIfEnabled()
+			writeTempFile(dir, "ksm-scraper-token", "token")
+			gomega.Expect(addKubeStateAuthIfEnabled()).To(gomega.BeTrue())
 			job := kubeStateJob(kubeStateDefaultFile)
-			gomega.Expect(job["bearer_token_file"]).To(gomega.Equal(ksmScraperTokenFilePath))
+			gomega.Expect(job["bearer_token_file"]).To(gomega.Equal(tokenPath))
+			gomega.Expect(ksmScraperTokenPending).To(gomega.BeFalse())
+		})
+
+		ginkgo.It("leaves the kube-state-metrics job out, never unauthenticated, while the token is missing", func() {
+			os.Setenv("AZMON_KSM_AUTH_FILTER_ENABLED", "true")
+			gomega.Expect(addKubeStateAuthIfEnabled()).To(gomega.BeFalse())
+			gomega.Expect(ksmScraperTokenPending).To(gomega.BeTrue())
+		})
+
+		ginkgo.It("signals the liveness probe once the missing token is mounted", func() {
+			os.Setenv("AZMON_KSM_AUTH_FILTER_ENABLED", "true")
+			gomega.Expect(addKubeStateAuthIfEnabled()).To(gomega.BeFalse())
+			liveness := writeTempFile(dir, "inotifyoutput.txt", "")
+			go waitForKSMScraperToken(liveness, 10*time.Millisecond)
+			gomega.Consistently(func() int64 {
+				info, err := os.Stat(liveness)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				return info.Size()
+			}, 100*time.Millisecond, 10*time.Millisecond).Should(gomega.BeZero())
+			writeTempFile(dir, "ksm-scraper-token", "token")
+			gomega.Eventually(func() int64 {
+				info, err := os.Stat(liveness)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				return info.Size()
+			}, 2*time.Second, 10*time.Millisecond).Should(gomega.BeNumerically(">", 0))
+		})
+
+		ginkgo.It("does not watch for the token when nothing is pending", func() {
+			liveness := writeTempFile(dir, "inotifyoutput.txt", "")
+			writeTempFile(dir, "ksm-scraper-token", "token")
+			WatchKSMScraperTokenIfPending(liveness)
+			gomega.Consistently(func() int64 {
+				info, err := os.Stat(liveness)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				return info.Size()
+			}, 100*time.Millisecond, 10*time.Millisecond).Should(gomega.BeZero())
 		})
 	})
 })
