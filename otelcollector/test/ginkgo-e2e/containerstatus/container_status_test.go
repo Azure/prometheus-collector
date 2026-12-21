@@ -1,8 +1,6 @@
 package containerstatus
 
 import (
-	"time"
-
 	"prometheus-collector/otelcollector/test/utils"
 
 	. "github.com/onsi/ginkgo/v2"
@@ -51,13 +49,13 @@ var _ = DescribeTable("The pods should be scheduled in all nodes",
  * The label and values are provided to get a list of pods only with that label.
  */
 var _ = DescribeTable("The pods should be scheduled in all Fips and ARM64 nodes",
-	func(namespace string, controllerLabelName string, controllerLabelValue string, nodeLabelKey string, nodeLabelValue string, nodeOS string) {
-		err := utils.CheckIfAllPodsScheduleOnSpecificNodesLabels(K8sClient, namespace, controllerLabelName, controllerLabelValue, nodeLabelKey, nodeLabelValue, nodeOS)
+	func(namespace string, controllerLabelName string, controllerLabelValue string, nodeLabelKey string, nodeLabelValue string) {
+		err := utils.CheckIfAllPodsScheduleOnSpecificNodesLabels(K8sClient, namespace, controllerLabelName, controllerLabelValue, nodeLabelKey, nodeLabelValue)
 		Expect(err).NotTo(HaveOccurred())
 	},
-	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", "kubernetes.azure.com/fips_enabled", "true", "linux", Label(utils.FIPSLabel)),
-	Entry("when checking the ama-metrics-win-node pod", "kube-system", "dsName", "ama-metrics-win-node", "kubernetes.azure.com/fips_enabled", "true", "windows", Label(utils.WindowsLabel), Label(utils.FIPSLabel)),
-	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", "kubernetes.io/arch", "arm64", "linux", Label(utils.ARM64Label)),
+	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", "kubernetes.azure.com/fips_enabled", "true", Label(utils.FIPSLabel)),
+	Entry("when checking the ama-metrics-win-node pod", "kube-system", "dsName", "ama-metrics-win-node", "kubernetes.azure.com/fips_enabled", "true", Label(utils.WindowsLabel), Label(utils.FIPSLabel)),
+	Entry("when checking the ama-metrics-node", "kube-system", "dsName", "ama-metrics-node", "kubernetes.io/arch", "arm64", Label(utils.ARM64Label)),
 )
 
 /*
@@ -66,10 +64,8 @@ var _ = DescribeTable("The pods should be scheduled in all Fips and ARM64 nodes"
  */
 var _ = DescribeTable("All processes are running",
 	func(namespace, labelName, labelValue, containerName string, processes []string) {
-		// The collector has no readiness probe; its processes start up to about a minute after the container.
-		Eventually(func() error {
-			return utils.CheckAllProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
-		}, 3*time.Minute, 10*time.Second).Should(Succeed())
+		err := utils.CheckAllProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
+		Expect(err).NotTo(HaveOccurred())
 	},
 	Entry("when checking the ama-metrics replica pod(s) with mdsd", "kube-system", "rsName", "ama-metrics", "prometheus-collector",
 		[]string{
@@ -141,9 +137,8 @@ var _ = DescribeTable("All processes are running",
  */
 var _ = DescribeTable("All processes are running",
 	func(namespace, labelName, labelValue, containerName string, processes []string) {
-		Eventually(func() error {
-			return utils.CheckAllWindowsProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
-		}, 3*time.Minute, 10*time.Second).Should(Succeed())
+		err := utils.CheckAllWindowsProcessesRunning(K8sClient, Cfg, labelName, labelValue, namespace, containerName, processes)
+		Expect(err).NotTo(HaveOccurred())
 	},
 	Entry("when checking the ama-metrics-win-node daemonset pods with MA", "kube-system", "dsName", "ama-metrics-win-node", "prometheus-collector",
 		[]string{
