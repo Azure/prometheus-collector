@@ -1,0 +1,38 @@
+kind: ConfigMap
+apiVersion: v1
+data:
+  schema-version:
+    v2
+  config-version:
+    ver1
+  cluster-metrics: |-
+    default-targets-scrape-enabled: |-
+      kubelet = true
+      coredns = true
+      cadvisor = true
+      kubeproxy = true
+      apiserver = false
+      kubestate = true
+      nodeexporter = true
+      windowsexporter = true
+      windowskubeproxy = true
+      kappiebasic = true
+      networkobservabilityRetina = true
+      networkobservabilityHubble = true
+      networkobservabilityCilium = true
+      acstor-capacity-provisioner = true
+      acstor-metrics-exporter = true
+      prometheuscollectorhealth = false
+      local-csi-driver = true
+    pod-annotation-based-scraping: |-
+      podannotationnamespaceregex = ".*"
+    minimal-ingestion-profile: |-
+      enabled = true
+  prometheus-collector-settings: |-
+    cluster_alias = ""
+    debug-mode = "false"
+  ksm-config: |-
+    auth_filter: true
+metadata:
+  name: ama-metrics-settings-configmap
+  namespace: kube-system

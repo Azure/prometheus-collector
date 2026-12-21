@@ -233,6 +233,9 @@ spec:
             - mountPath: /etc/config/settings/prometheus
               name: prometheus-config-vol
               readOnly: true
+            - mountPath: /etc/ama-metrics-ksm-scraper
+              name: ama-metrics-ksm-scraper-token
+              readOnly: true
             {{- if .Values.global.commonGlobals.endpointFQDN }}
             - mountPath: /var/run/secrets/ama-metrics
               name: mcp-metrics-ama-metrics-token
@@ -433,6 +436,13 @@ spec:
           secret:
             secretName: ama-metrics-mtls-secret
             optional: true
+        - name: ama-metrics-ksm-scraper-token
+          secret:
+            secretName: ama-metrics-ksm-scraper-token
+            optional: true
+            items:
+              - key: token
+                path: token
 {{- if .Values.AzureMonitorMetrics }}
 {{- if .Values.AzureMonitorMetrics.OperatorTargetsHttpsEnabled }}
         - name: ama-metrics-operator-targets-client-tls-secret-volume

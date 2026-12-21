@@ -227,6 +227,12 @@ func main() {
 		}
 	}
 
+	// Registered after the last shared.Inotify call above that (re)creates /opt/inotifyoutput.txt,
+	// so a restart request for a newly mounted kube-state-metrics scraper token is not truncated.
+	if ccpMetricsEnabled != "true" && osType == "linux" {
+		configmapsettings.WatchKSMScraperTokenIfPending("/opt/inotifyoutput.txt")
+	}
+
 	if ccpMetricsEnabled != "true" {
 		log.Println("startCommand prometheusui")
 		shared.StartCommand("/opt/microsoft/otelcollector/prometheusui")

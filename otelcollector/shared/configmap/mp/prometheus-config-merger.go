@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/prometheus-collector/shared"
 
@@ -27,6 +28,13 @@ const (
 var (
 	regexHash    = make(map[string]string)
 	intervalHash = make(map[string]string)
+
+	// ksmScraperTokenFilePath is where the ama-metrics-ksm-scraper token Secret is mounted.
+	ksmScraperTokenFilePath = "/etc/ama-metrics-ksm-scraper/token"
+	// ksmScraperTokenPending is set when auth_filter is enabled but the kube-state-metrics job was
+	// left out of the default configuration because the scraper token was not mounted yet.
+	ksmScraperTokenPending      = false
+	ksmScraperTokenPollInterval = 30 * time.Second
 )
 
 var mergedDefaultConfigs map[interface{}]interface{}
@@ -132,6 +140,97 @@ func UpdateScrapeIntervalConfig(yamlConfigFile string, scrapeIntervalSetting str
 		}
 	} else {
 		log.Printf("No 'scrape_configs' found in the YAML. The scrape interval will not be updated.\n")
+	}
+}
+
+// SetBearerTokenFileConfig makes every scrape config in yamlConfigFile authenticate with the
+// token in tokenFile. Used for the kube-state-metrics job when kube-state-metrics runs with
+// auth_filter enabled.
+func SetBearerTokenFileConfig(yamlConfigFile string, tokenFile string) error {
+	data, err := os.ReadFile(yamlConfigFile)
+	if err != nil {
+		return fmt.Errorf("error reading config file %s: %v", yamlConfigFile, err)
+	}
+	var config map[string]interface{}
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		return fmt.Errorf("error unmarshalling YAML for %s: %v", yamlConfigFile, err)
+	}
+	scrapeConfigs, ok := config["scrape_configs"].([]interface{})
+	if !ok || len(scrapeConfigs) == 0 {
+		return fmt.Errorf("no scrape_configs found in %s", yamlConfigFile)
+	}
+	for _, scfg := range scrapeConfigs {
+		scfgMap, ok := scfg.(map[interface{}]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected scrape config format in %s", yamlConfigFile)
+		}
+		scfgMap["bearer_token_file"] = tokenFile
+	}
+	out, err := yaml.Marshal(config)
+	if err != nil {
+		return fmt.Errorf("error marshalling YAML for %s: %v", yamlConfigFile, err)
+	}
+	return os.WriteFile(yamlConfigFile, out, fs.FileMode(0644))
+}
+
+// addKubeStateAuthIfEnabled adds the least-privilege ama-metrics-ksm-scraper token to the
+// kube-state-metrics job when the ksm-config options turn on kube-state-metrics' auth_filter.
+// The kube-state-metrics endpoint is plain HTTP, so the collector's own service account token
+// is never sent to it; the scraper identity can only GET the /metrics non-resource URL.
+// Without auth_filter the job is left unchanged.
+//
+// It returns false when the kube-state-metrics job must be left out of the default configuration:
+// auth_filter is enabled but the optional token Secret has not been populated yet. Referencing a
+// missing credentials file fails validation of the whole configuration, which would discard every
+// other default target, so the job is omitted and WatchKSMScraperTokenIfPending restarts the
+// container to add it, still authenticated, once the token is mounted.
+func addKubeStateAuthIfEnabled() bool {
+	ksmScraperTokenPending = false
+	if strings.ToLower(os.Getenv("AZMON_KSM_AUTH_FILTER_ENABLED")) != "true" {
+		return true
+	}
+	if _, err := os.Stat(ksmScraperTokenFilePath); err != nil {
+		log.Printf("kube-state-metrics auth_filter is enabled but the scraper token %s is not available yet; leaving the kube-state-metrics job out until it is mounted: %v\n", ksmScraperTokenFilePath, err)
+		ksmScraperTokenPending = true
+		return false
+	}
+	if err := SetBearerTokenFileConfig(kubeStateDefaultFile, ksmScraperTokenFilePath); err != nil {
+		log.Printf("kube-state-metrics auth_filter is enabled but the scrape job could not be updated with credentials; the target will report 401: %v\n", err)
+		return true
+	}
+	log.Println("kube-state-metrics auth_filter is enabled; scraping kube-state-metrics with the ama-metrics-ksm-scraper token")
+	return true
+}
+
+// WatchKSMScraperTokenIfPending waits in the background for the ama-metrics-ksm-scraper token when
+// the kube-state-metrics job was left out because the token was missing. Once the token is mounted
+// it appends to the container's liveness output file, so the liveness probe restarts the container
+// and the configuration is regenerated with the authenticated kube-state-metrics job.
+func WatchKSMScraperTokenIfPending(livenessOutputFile string) {
+	if !ksmScraperTokenPending {
+		return
+	}
+	log.Printf("Watching for the kube-state-metrics scraper token %s; the container restarts to add the kube-state-metrics job once it is mounted\n", ksmScraperTokenFilePath)
+	go waitForKSMScraperToken(livenessOutputFile, ksmScraperTokenPollInterval)
+}
+
+func waitForKSMScraperToken(livenessOutputFile string, interval time.Duration) {
+	for {
+		if _, err := os.Stat(ksmScraperTokenFilePath); err == nil {
+			f, err := os.OpenFile(livenessOutputFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+			if err == nil {
+				_, err = fmt.Fprintf(f, "kube-state-metrics scraper token mounted : %d\n", time.Now().Unix())
+				if closeErr := f.Close(); err == nil {
+					err = closeErr
+				}
+			}
+			if err == nil {
+				log.Println("kube-state-metrics scraper token is now mounted; requesting a container restart to add the kube-state-metrics job")
+				return
+			}
+			log.Printf("Error signalling the kube-state-metrics scraper token arrival through %s: %v\n", livenessOutputFile, err)
+		}
+		time.Sleep(interval)
 	}
 }
 
@@ -397,13 +496,15 @@ func populateDefaultPrometheusConfig() {
 		if exists && kubestateMetricsKeepListRegex != "" {
 			AppendMetricRelabelConfig(kubeStateDefaultFile, kubestateMetricsKeepListRegex)
 		}
-		contents, err := os.ReadFile(kubeStateDefaultFile)
-		if err == nil {
-			contents = []byte(strings.ReplaceAll(string(contents), "$$KUBE_STATE_NAME$$", os.Getenv("KUBE_STATE_NAME")))
-			contents = []byte(strings.ReplaceAll(string(contents), "$$POD_NAMESPACE$$", os.Getenv("POD_NAMESPACE")))
-			err = os.WriteFile(kubeStateDefaultFile, contents, 0644)
+		if addKubeStateAuthIfEnabled() {
+			contents, err := os.ReadFile(kubeStateDefaultFile)
 			if err == nil {
-				defaultConfigs = append(defaultConfigs, kubeStateDefaultFile)
+				contents = []byte(strings.ReplaceAll(string(contents), "$$KUBE_STATE_NAME$$", os.Getenv("KUBE_STATE_NAME")))
+				contents = []byte(strings.ReplaceAll(string(contents), "$$POD_NAMESPACE$$", os.Getenv("POD_NAMESPACE")))
+				err = os.WriteFile(kubeStateDefaultFile, contents, 0644)
+				if err == nil {
+					defaultConfigs = append(defaultConfigs, kubeStateDefaultFile)
+				}
 			}
 		}
 	}
@@ -967,13 +1068,15 @@ func populateDefaultPrometheusConfigWithOperator() {
 		if exists && kubestateMetricsKeepListRegex != "" {
 			AppendMetricRelabelConfig(kubeStateDefaultFile, kubestateMetricsKeepListRegex)
 		}
-		contents, err := os.ReadFile(kubeStateDefaultFile)
-		if err == nil {
-			contents = []byte(strings.ReplaceAll(string(contents), "$$KUBE_STATE_NAME$$", os.Getenv("KUBE_STATE_NAME")))
-			contents = []byte(strings.ReplaceAll(string(contents), "$$POD_NAMESPACE$$", os.Getenv("POD_NAMESPACE")))
-			err = os.WriteFile(kubeStateDefaultFile, contents, 0644)
+		if addKubeStateAuthIfEnabled() {
+			contents, err := os.ReadFile(kubeStateDefaultFile)
 			if err == nil {
-				defaultConfigs = append(defaultConfigs, kubeStateDefaultFile)
+				contents = []byte(strings.ReplaceAll(string(contents), "$$KUBE_STATE_NAME$$", os.Getenv("KUBE_STATE_NAME")))
+				contents = []byte(strings.ReplaceAll(string(contents), "$$POD_NAMESPACE$$", os.Getenv("POD_NAMESPACE")))
+				err = os.WriteFile(kubeStateDefaultFile, contents, 0644)
+				if err == nil {
+					defaultConfigs = append(defaultConfigs, kubeStateDefaultFile)
+				}
 			}
 		}
 	}
