@@ -112,6 +112,24 @@
         "config-processing-common-no-config-maps",
         "config-processing-no-config-maps"
       ]
+    },
+    {
+      "id": "ksm-auth-filter",
+      "workflow": "testkube-config-test-ksm-auth-filter-crs.yaml",
+      "description": "Opt-in kube-state-metrics auth_filter through ksm-config: unauthenticated callers get 401, probes stay open, and the replicaset scrapes with the least-privilege scraper token.",
+      "platforms": [
+        "linux"
+      ],
+      "requires": {
+        "clusterFeatures": []
+      },
+      "configmaps": [
+        "../../../test-cluster-yamls/configmaps/default-config-map/ama-metrics-settings-configmap-ksm-auth-filter.yaml"
+      ],
+      "customResources": [],
+      "ginkgoLabels": [
+        "config-processing-ksm-auth-filter"
+      ]
     }
   ],
   "lifecycle": {
