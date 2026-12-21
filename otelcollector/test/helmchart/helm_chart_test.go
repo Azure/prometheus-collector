@@ -357,4 +357,27 @@ func TestKSMScraperIdentityIsLeastPrivilege(t *testing.T) {
 			t.Errorf("ama-metrics-deployment.yaml is missing:\n%s", want)
 		}
 	}
+
+	// With auth_filter on, the config-reader sidecar merges the same kube-state-metrics job and its
+	// prom-config-validator stats the bearer_token_file; without this mount, validation falls back and
+	// the operator/target-allocator path loses its default targets.
+	targetAllocator, err := os.ReadFile(filepath.Join(chartDirectory(), "templates", "ama-metrics-targetallocator.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	configReader := string(targetAllocator)
+	if i := strings.Index(configReader, "- name: config-reader"); i < 0 {
+		t.Fatal("config-reader container not found in ama-metrics-targetallocator.yaml")
+	} else {
+		configReader = configReader[i:]
+	}
+	if i := strings.Index(configReader, "\n      dnsPolicy:"); i > 0 {
+		configReader = configReader[:i]
+	}
+	if !strings.Contains(configReader, "- mountPath: /etc/ama-metrics-ksm-scraper\n            name: ama-metrics-ksm-scraper-token\n            readOnly: true") {
+		t.Error("config-reader container does not mount the ama-metrics-ksm-scraper token at /etc/ama-metrics-ksm-scraper")
+	}
+	if !strings.Contains(string(targetAllocator), "- name: ama-metrics-ksm-scraper-token\n        secret:\n          secretName: ama-metrics-ksm-scraper-token\n          optional: true") {
+		t.Error("ama-metrics-targetallocator.yaml is missing the optional ama-metrics-ksm-scraper-token volume")
+	}
 }

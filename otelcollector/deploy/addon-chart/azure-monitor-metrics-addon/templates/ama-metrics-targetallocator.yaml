@@ -202,6 +202,9 @@ spec:
             readOnly: true
           - mountPath: /ta-configuration
             name: ta-config-shared
+          - mountPath: /etc/ama-metrics-ksm-scraper
+            name: ama-metrics-ksm-scraper-token
+            readOnly: true
 {{- if .Values.AzureMonitorMetrics.OperatorTargetsHttpsEnabled }}
           - mountPath: /etc/operator-targets/client/certs
             name: ama-metrics-operator-targets-client-tls-secret-volume
@@ -299,6 +302,13 @@ spec:
           secretName: ama-metrics-operator-targets-client-tls-secret
           optional: true
 {{- end }}
+      - name: ama-metrics-ksm-scraper-token
+        secret:
+          secretName: ama-metrics-ksm-scraper-token
+          optional: true
+          items:
+            - key: token
+              path: token
       - name: ta-config-shared
         emptyDir: {}
       {{- if .Values.global.commonGlobals.endpointFQDN }}
