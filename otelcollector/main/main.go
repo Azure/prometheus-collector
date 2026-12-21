@@ -89,9 +89,6 @@ func main() {
 		ccpconfigmapsettings.Configmapparserforccp()
 	} else {
 		configmapsettings.Configmapparser()
-		if osType == "linux" {
-			configmapsettings.WatchKSMScraperTokenIfPending("/opt/inotifyoutput.txt")
-		}
 	}
 
 	if ccpMetricsEnabled != "true" && osType == "linux" {
@@ -228,6 +225,12 @@ func main() {
 		if err != nil {
 			log.Printf("Error starting otelcollector: %v\n", err)
 		}
+	}
+
+	// Registered after the last shared.Inotify call above that (re)creates /opt/inotifyoutput.txt,
+	// so a restart request for a newly mounted kube-state-metrics scraper token is not truncated.
+	if ccpMetricsEnabled != "true" && osType == "linux" {
+		configmapsettings.WatchKSMScraperTokenIfPending("/opt/inotifyoutput.txt")
 	}
 
 	if ccpMetricsEnabled != "true" {
