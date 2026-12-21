@@ -1,0 +1,69 @@
+parameters:
+# stringList isn't allowed in templates; the root pipeline's queue-time list arrives as an object.
+- name: scenarios
+  type: object
+- name: runScenarios
+  type: boolean
+  default: false
+
+stages:
+- ${{ each scenario in parameters.scenarios }}:
+  - stage: Scenario_${{ replace(scenario, '-', '_') }}
+    displayName: Scenario ${{ scenario }}
+    lockBehavior: sequential
+    dependsOn:
+    - Build
+    condition: and(not(canceled()), eq(dependencies.Build.result, 'Succeeded'), or(eq(variables.IS_SRE_BRANCH, true), eq('${{ parameters.runScenarios }}', 'True')))
+    jobs:
+    - deployment: LockScenarioEnvironment
+      displayName: Acquire scenario environment lock
+      environment: Prometheus-Collector-${{ scenario }}
+      templateContext:
+        type: releaseJob
+        isProduction: false
+      pool:
+        name: Azure-Pipelines-CI-Test-EO
+        image: ci-1es-managed-ubuntu-2204
+        os: linux
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+            - bash: echo "Locked $(Environment.Name)"
+    - job: ScenarioTestkube
+      displayName: Test scenario ${{ scenario }}
+      dependsOn: LockScenarioEnvironment
+      timeoutInMinutes: 1680
+      cancelTimeoutInMinutes: 60
+      templateContext:
+        outputs:
+        - output: pipelineArtifact
+          displayName: Retain TestKube and resource evidence
+          condition: always()
+          targetPath: $(scenarioEvidence)
+          artifactName: scenario-e2e-$(scenarioAttempt)
+      variables:
+        IMAGE_TAG: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.SEMVER'] ]
+        IMAGE_TAG_WINDOWS: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.WINDOWS_IMAGE_TAG'] ]
+        IMAGE_TAG_TARGET_ALLOCATOR: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.TARGET_ALLOCATOR_IMAGE_TAG'] ]
+        IMAGE_TAG_CONFIG_READER: $[ stageDependencies.Build.Image_Tags_and_Ev2_Artifacts.outputs['setup.LINUX_CONFIG_READER_IMAGE_TAG'] ]
+        testRunnerImage: mcr.microsoft.com/oss/go/microsoft/golang:1.26-azurelinux3.0@sha256:f7943ea3d63774612cf7423c4cb1d7a0a4998235cf58777f302e298becebe60b
+        skipComponentGovernanceDetection: true
+        scenarioAttempt: $(Build.BuildId)-${{ scenario }}-$(System.StageAttempt)-$(System.JobAttempt)
+        scenarioEvidence: $(Agent.TempDirectory)/scenario-evidence-$(scenarioAttempt)
+        scenarioTools: $(Agent.TempDirectory)/scenario-tools-$(scenarioAttempt)
+        scenarioPython: $(Agent.TempDirectory)/scenario-python-$(scenarioAttempt)
+      pool:
+        ${{ if or(eq(scenario, 'proxy'), eq(scenario, 'proxy-custom-ca'), eq(scenario, 'ampls-proxy')) }}:
+          name: ama-e2e-private-${{ scenario }}
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+        ${{ else }}:
+          name: Azure-Pipelines-CI-Test-EO
+          image: ci-1es-managed-ubuntu-2204
+          os: linux
+      steps:
+      - template: /.pipelines/pr-e2e/templates/azure-template-scenario.yml@self
+        parameters:
+          scenario: ${{ scenario }}
+          azureSubscription: ContainerInsights_Build_Subscription(9b96ebbd-c57a-42d1-bbe9-b69296e4c7fb)
