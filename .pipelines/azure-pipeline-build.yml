@@ -30,7 +30,7 @@ variables:
   IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]
   BUILD_WINDOWS: true
   Codeql.Enabled: true
-  GOLANG_VERSION: '1.26.11'
+  GOLANG_VERSION: '1.26.12'
   FLUENTBIT_GOLANG_VERSION: '1.26.11'
   TESTKUBE_GOLANG_VERSION: '1.26.11'
   FLUENT_BIT_VERSION: '4.2.2'
