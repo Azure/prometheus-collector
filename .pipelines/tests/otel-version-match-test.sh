@@ -7,23 +7,35 @@ set -euo pipefail
 script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=${1:-"$script_dir/../.."}
 
-minor() { echo "$1" | cut -d. -f1,2; }
+otel=$(tr -d '\r' < "$root/OPENTELEMETRY_VERSION")
+ta=$(tr -d '\r' < "$root/TARGETALLOCATOR_VERSION")
 
-otel=$(tr -d '[:space:]' < "$root/OPENTELEMETRY_VERSION")
-ta=$(tr -d '[:space:]' < "$root/TARGETALLOCATOR_VERSION")
-
-if [ "$(minor "$otel")" != "$(minor "$ta")" ]; then
-    echo "Error: OPENTELEMETRY_VERSION is $otel but TARGETALLOCATOR_VERSION is $ta." >&2
-    echo "Upgrade the collector and target allocator together once opentelemetry-operator releases $(minor "$otel").x, using internal/otel-upgrade-scripts/check-otel-version.sh. See internal/docs/UpgradeotelCol.md." >&2
+fail() {
+    echo "Error: $1" >&2
+    echo "Wait for matching collector and operator releases, then run internal/otel-upgrade-scripts/upgrade.sh with both tags. Do not edit the version files alone. See internal/docs/UpgradeotelCol.md." >&2
     exit 1
+}
+
+version='^v[0-9]+\.[0-9]+\.[0-9]+$'
+if [[ ! $otel =~ $version || ! $ta =~ $version || ${otel%.*} != "${ta%.*}" ]]; then
+    fail "OPENTELEMETRY_VERSION is $otel but TARGETALLOCATOR_VERSION is $ta."
 fi
 
 # Make sure OPENTELEMETRY_VERSION matches the collector code that actually gets built.
 builder_gomod="$root/otelcollector/opentelemetry-collector-builder/go.mod"
-builder_versions=$(grep -oE '^[[:space:]]*github\.com/open-telemetry/opentelemetry-collector-contrib/[^[:space:]]+ v0\.[0-9]+\.[0-9]+' "$builder_gomod" | awk '{print $2}' | sort -u)
+builder_versions=$(awk '$1 ~ /^github\.com\/open-telemetry\/opentelemetry-collector-contrib\// && $2 ~ /^v0\./ {print $2}' "$builder_gomod" | sort -u)
 if [ "$builder_versions" != "$otel" ]; then
-    echo "Error: $builder_gomod uses opentelemetry-collector-contrib $(echo $builder_versions) but OPENTELEMETRY_VERSION is $otel." >&2
-    exit 1
+    fail "$builder_gomod uses opentelemetry-collector-contrib $builder_versions but OPENTELEMETRY_VERSION is $otel."
+fi
+
+allocator="$root/otelcollector/otel-allocator"
+if [[ ! -f "$allocator/main.go" || ! -f "$allocator/UPSTREAM" ]]; then
+    fail "Missing target allocator source or UPSTREAM record in $allocator."
+fi
+record=$(cat "$allocator/UPSTREAM")
+actual=$(bash "$script_dir/../../internal/otel-upgrade-scripts/target-allocator-source.sh" "$allocator" "$ta")
+if [[ "$record" != "$actual" ]]; then
+    fail "The vendored target allocator (recorded tag: ${record%% *}) does not match $ta or its recorded Go sources."
 fi
 
 echo "Collector $otel and target allocator $ta are on the same minor version."
