@@ -83,6 +83,8 @@ extends:
           submodules: true
         - bash: bash .pipelines/tests/windows-image-restore-test.sh
           displayName: "Build: test Windows image recovery"
+        - bash: bash .pipelines/tests/otel-version-match-test.sh
+          displayName: "Build: check collector and target allocator versions match"
         - bash: |
             set -euo pipefail
             release_file=$(mktemp)

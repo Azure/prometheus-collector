@@ -16,6 +16,13 @@ CURRENT_TA_VERSION=$5
 BRANCH_NAME="${TAG}"
 CURRENT_DIR=$(pwd)
 
+# The collector and target allocator must move together. See internal/docs/UpgradeotelCol.md.
+TA_EFFECTIVE_TAG=${TA_TAG:-$TAG}
+if [ "$(echo "$TAG" | cut -d. -f1,2)" != "$(echo "$TA_EFFECTIVE_TAG" | cut -d. -f1,2)" ]; then
+	echo "Error: collector $TAG and target allocator $TA_EFFECTIVE_TAG must be on the same minor version. Wait for the matching opentelemetry-operator release."
+	exit 1
+fi
+
 # Check for required tools for registry querying
 REGISTRY_TOOLS_AVAILABLE=true
 if ! command -v curl &> /dev/null; then

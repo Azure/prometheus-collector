@@ -55,7 +55,7 @@ Get latest release version and latest prometheusreceiver code:
 
 Get latest release version and latest prometheusreceiver code:
 
-01. Check for the latest release here: <https://github.com/open-telemetry/opentelemetry-operator/releases> (Pick the same version as opentelemetry-collector)
+01. Check for the latest release here: <https://github.com/open-telemetry/opentelemetry-operator/releases> (Pick the same version as opentelemetry-collector. `upgrade.sh` and the PR build, via `.pipelines/tests/otel-version-match-test.sh`, fail if the collector and target allocator minor versions differ.)
 02. git clone <https://github.com/open-telemetry/opentelemetry-operator.git>
 03. git checkout tags/<tag_name> -b <branch_name>   tag name will be in the format of v0.x.x and branch name is your local branch name.
 04. Copy the folder otel-allocator
