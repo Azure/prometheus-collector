@@ -33,14 +33,14 @@ The `otelcollector-upgrade.yml` GitHub action is an automated workflow that:
 ### `check-otel-version.sh`
 - Fetches the latest release information from the OpenTelemetry Operator GitHub repository
 - Compares current versions with the latest available versions
-- Updates `OPENTELEMETRY_VERSION` and `TARGETALLOCATOR_VERSION` files if newer versions are found
-- Calls other scripts to perform the actual upgrade process
+- Calls `upgrade.sh` if either the collector or the target allocator needs updating
 
 ### `upgrade.sh`
 - Performs the core upgrade logic by cloning and updating OpenTelemetry Collector components
 - Takes parameters for collector version, stable version, target allocator version, and current versions
 - Clones the `opentelemetry-collector-contrib` repository at the specified version
 - Updates various configuration files and dependencies throughout the codebase
+- Writes `OPENTELEMETRY_VERSION`, `TARGETALLOCATOR_VERSION` and the [allocator source record](../docs/UpgradeotelCol.md#targetallocator-update) after the upgrade succeeds
 
 ### `updatetrivyignore.sh`
 - Scans built binaries using Trivy security scanner

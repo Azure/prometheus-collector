@@ -79,15 +79,6 @@ if [ -z "$MAJOR_MINOR" ]; then
     exit 1
 fi
 
-echo "Writing TARGETALLOCATOR_VERSION to TARGETALLOCATOR_VERSION file..."
-echo "$VERSION_TAG" > TARGETALLOCATOR_VERSION
-if [ $? -ne 0 ]; then
-    echo "Error: Failed to write TARGETALLOCATOR_VERSION to file"
-    exit 1
-fi
-TA_VERSION=$(cat TARGETALLOCATOR_VERSION)
-echo "TARGETALLOCATOR_VERSION set to: $TA_VERSION"
-
 # Find the latest patch version for the matching major.minor version
 echo "Looking for the latest patch version matching major.minor version: $MAJOR_MINOR"
 
@@ -165,28 +156,16 @@ else
     echo "BETA_VERSION: $BETA_VERSION"
 fi
 
-# Check if the BETA_VERSION is the same as the CURRENT_VERSION
-if [ "$BETA_VERSION" = "$CURRENT_VERSION" ]; then
-    echo "The latest version ($BETA_VERSION) is already in use. No update needed."
+# A partial upgrade can already have the requested collector but still need the allocator.
+if [ "$BETA_VERSION" = "$CURRENT_VERSION" ] && [ "$VERSION_TAG" = "$CURRENT_TA_VERSION" ]; then
+    echo "Collector $BETA_VERSION and target allocator $VERSION_TAG are already in use."
     exit 0
 fi
 
-# Write BETA_VERSION to file
-echo "Writing BETA_VERSION to OPENTELEMETRY_VERSION file..."
-echo "$BETA_VERSION" > OPENTELEMETRY_VERSION
-if [ $? -eq 0 ]; then
-    echo "Successfully wrote version $BETA_VERSION to OPENTELEMETRY_VERSION file"
-else
-    echo "Error: Failed to write to OPENTELEMETRY_VERSION file"
+if ! printf '%s\n' "$CURRENT_VERSION" "$BETA_VERSION" | sort -V -C; then
+    echo "Error: operator $VERSION_TAG would downgrade collector $CURRENT_VERSION to $BETA_VERSION. Wait for a matching operator release." >&2
     exit 1
 fi
 
-# Run upgrade.sh with the parsed versions
-echo -e "\nRunning upgrade.sh with the parsed versions..."
-if [ -f "./internal/otel-upgrade-scripts/upgrade.sh" ]; then
-    ./internal/otel-upgrade-scripts/upgrade.sh "$BETA_VERSION" "$STABLE_VERSION" "$TA_VERSION" "$CURRENT_VERSION" "$CURRENT_TA_VERSION"
-else
-    echo "Warning: upgrade.sh not found in the current directory"
-    exit 1
-fi
+./internal/otel-upgrade-scripts/upgrade.sh "$BETA_VERSION" "$STABLE_VERSION" "$VERSION_TAG" "$CURRENT_VERSION" "$CURRENT_TA_VERSION"
 

@@ -3,18 +3,25 @@ set -e
 
 # Display usage
 if [ $# -ne 5 ]; then
-	echo "Usage: $0 <collector_tag_version> [stable_tag_version] [target_allocator_tag_version] [current_otel_version] [current_target_allocator_version]"
-	echo "Example: $0 v0.123.0 v1.29.0 v0.123.1"
+	echo "Usage: $0 <collector_tag_version> <stable_tag_version> <target_allocator_tag_version> <current_otel_version> <current_target_allocator_version>"
+	echo "Example: $0 v0.123.0 v1.29.0 v0.123.1 v0.122.0 v0.122.0"
 	exit 1
 fi
 
 TAG=$1
 STABLE_TAG=$2
-TA_TAG=$3
+TA_TAG=${3:-$TAG}
 CURRENT_OTEL_VERSION=$4
 CURRENT_TA_VERSION=$5
 BRANCH_NAME="${TAG}"
 CURRENT_DIR=$(pwd)
+
+# The collector and target allocator must move together. See internal/docs/UpgradeotelCol.md.
+version='^v[0-9]+\.[0-9]+\.[0-9]+$'
+if [[ ! $TAG =~ $version || ! $TA_TAG =~ $version || ${TAG%.*} != "${TA_TAG%.*}" ]]; then
+	echo "Error: collector $TAG and target allocator $TA_TAG must be on the same minor version. Wait for the matching opentelemetry-operator release."
+	exit 1
+fi
 
 # Check for required tools for registry querying
 REGISTRY_TOOLS_AVAILABLE=true
@@ -178,36 +185,16 @@ fi
 # Step 8: Update Target Allocator
 echo "Updating Target Allocator..."
 echo "Using tag for the TA: $TA_TAG"
-TAG=${TA_TAG:-$TAG}
-BRANCH_NAME="${TAG}"
-echo "TAG is now set to: $TAG"
 if [ ! -d "opentelemetry-operator" ]; then
-	git clone --depth 1 --branch $TAG https://github.com/open-telemetry/opentelemetry-operator.git
+	git clone --depth 1 --branch "$TA_TAG" https://github.com/open-telemetry/opentelemetry-operator.git
 else
-	# If directory exists, fetch only the specified tag
-	cd opentelemetry-operator
-	git fetch --depth 1 origin tag $TAG
-	cd "$CURRENT_DIR"
-	echo "Tag exists"
+	git -C opentelemetry-operator fetch --depth 1 origin tag "$TA_TAG"
 fi
-
-cd opentelemetry-operator
-echo "Changing into directory"
-# Check if branch already exists
-git branch | grep -q "$BRANCH_NAME" || true
-RETURN_CODE=$?
-echo "Return code: $RETURN_CODE"
-echo "Checking if branch $BRANCH_NAME exists for tag $TAG"
-if [ $RETURN_CODE -ne 0 ]; then
-	# Branch doesn't exist, safe to create it
-	echo "Creating new branch $BRANCH_NAME for tag $TAG"
-	git checkout tags/$TAG -b $BRANCH_NAME
-else
-	# Branch exists, just check out the existing branch
-	echo "Branch $BRANCH_NAME already exists, using existing branch"
-	git checkout $BRANCH_NAME
+git -C opentelemetry-operator checkout --detach "refs/tags/$TA_TAG"
+if [[ -n $(git -C opentelemetry-operator status --porcelain) ]]; then
+	echo "Error: refusing to copy a modified opentelemetry-operator checkout." >&2
+	exit 1
 fi
-cd "$CURRENT_DIR"
 
 # Backup existing Dockerfile and Makefile changes
 cp otelcollector/otel-allocator/Dockerfile otelcollector/Dockerfile.backup
@@ -323,7 +310,7 @@ cd "$CURRENT_DIR"
 # Get CHANGELOG.md from opentelemetry-operator
 echo "Fetching CHANGELOG.md from opentelemetry-operator..."
 if [ -f "opentelemetry-operator/CHANGELOG.md" ]; then
-	./internal/otel-upgrade-scripts/changelogsummary.sh -f ${CURRENT_TA_VERSION} -t ${TAG} -c opentelemetry-operator/CHANGELOG.md -o TargetAllocatorCHANGELOG.md --name "target-allocator"
+	./internal/otel-upgrade-scripts/changelogsummary.sh -f ${CURRENT_TA_VERSION} -t ${TA_TAG} -c opentelemetry-operator/CHANGELOG.md -o TargetAllocatorCHANGELOG.md --name "target-allocator"
 else
 	echo "CHANGELOG.md not found in opentelemetry-operator, skipping summary generation"
 fi
@@ -678,4 +665,9 @@ else
     fi
 fi
 
+# Publish the pins only after both source trees have been updated successfully.
+allocator=otelcollector/otel-allocator
+bash internal/otel-upgrade-scripts/target-allocator-source.sh "$allocator" "$TA_TAG" > "$allocator/UPSTREAM"
+printf '%s\n' "$TAG" > OPENTELEMETRY_VERSION
+printf '%s\n' "$TA_TAG" > TARGETALLOCATOR_VERSION
 echo "Upgrade process complete!"

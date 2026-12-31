@@ -30,8 +30,8 @@ variables:
   IS_OTEL_UPGRADE_BRANCH: $[startsWith(variables['Build.SourceBranch'], 'refs/heads/bot/otelcollector-upgrade-')]
   BUILD_WINDOWS: true
   Codeql.Enabled: true
-  GOLANG_VERSION: '1.26.11'
-  FLUENTBIT_GOLANG_VERSION: '1.26.11'
+  GOLANG_VERSION: '1.26.12'
+  FLUENTBIT_GOLANG_VERSION: '1.26.12'
   TESTKUBE_GOLANG_VERSION: '1.26.11'
   FLUENT_BIT_VERSION: '4.2.2'
   PROMETHEUS_VERSION: '3.2.1'
@@ -83,6 +83,8 @@ extends:
           submodules: true
         - bash: bash .pipelines/tests/windows-image-restore-test.sh
           displayName: "Build: test Windows image recovery"
+        - bash: bash .pipelines/tests/otel-version-match-test.sh
+          displayName: "Build: check collector and target allocator versions match"
         - bash: |
             set -euo pipefail
             release_file=$(mktemp)

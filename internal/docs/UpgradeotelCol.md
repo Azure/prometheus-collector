@@ -53,9 +53,16 @@ Get latest release version and latest prometheusreceiver code:
 
 ## TargetAllocator Update
 
-Get latest release version and latest prometheusreceiver code:
+Use the same major.minor for the collector and the [operator](https://github.com/open-telemetry/opentelemetry-operator/releases). Patch versions may differ. If the collector already moved ahead, wait for the matching operator release and run this from the repo root, using the **actual** previous versions for the last two arguments:
 
-01. Check for the latest release here: <https://github.com/open-telemetry/opentelemetry-operator/releases> (Pick the same version as opentelemetry-collector)
+```sh
+internal/otel-upgrade-scripts/upgrade.sh <collector-tag> <stable-tag> <operator-tag> <previous-collector-tag> <previous-operator-tag>
+bash .pipelines/tests/otel-version-match-test.sh
+```
+
+Do not bump the version files by hand. `upgrade.sh` writes both pins and `otelcollector/otel-allocator/UPSTREAM` after copying and patching the allocator. The PR build checks the collector builder's `go.mod` and the operator tag and Go source checksum in `UPSTREAM`. Dependency-only changes and tests do not change the checksum. For an intentional Azure source patch, preserve it in `upgrade.sh` and regenerate the record from the same operator tag.
+
+01. Check for the matching release here: <https://github.com/open-telemetry/opentelemetry-operator/releases>
 02. git clone <https://github.com/open-telemetry/opentelemetry-operator.git>
 03. git checkout tags/<tag_name> -b <branch_name>   tag name will be in the format of v0.x.x and branch name is your local branch name.
 04. Copy the folder otel-allocator
